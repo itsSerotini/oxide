@@ -124,6 +124,7 @@ impl Count<'_> {
         for p in parts {
             match p {
                 Part::Text(t) => text += t,
+                Part::Image(_) => {}
                 Part::Counter { name, join: None, style } => {
                     let value = self.counters.iter().rev().find(|c| c.name == *name).map_or(0, |c| c.value);
                     text += &self.written.text(value, style);
@@ -235,7 +236,8 @@ mod tests {
 
     #[test]
     fn list_items_have_the_marks_a_page_makes_up() {
-        let css = "@counter-style steps { system: cyclic; symbols: '>' '>>'; suffix: ':' } ol { list-style: steps inside } ul { list-style-type: '- ' }";
+        let css =
+            "@counter-style steps { system: cyclic; symbols: '>' '>>'; suffix: ':' } ol { list-style: steps } ul { list-style-type: '- ' }";
         assert_eq!(written("<ol><li>a<li>b<li>c</ol>", css), [">:", ">>:", ">:"]);
     }
 

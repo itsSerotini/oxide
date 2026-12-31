@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use oxide_css::container::ContainerType;
 use oxide_css::counters::CounterStyles;
+use oxide_css::look::LineStyle;
 use oxide_css::style::{
     Alignment, BorderStyle, BoxSizing, Clear, Display, FlexDirection, FlexWrap, Float, ListStylePosition, ListStyleType, Overflow,
     Position, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
@@ -20,7 +21,9 @@ use oxide_html::{Document, FormState, NodeId};
 
 use crate::Rect;
 use crate::boxes::{self, BoxKind, InlineItem, LayoutBox, Replaced};
-use crate::display::{self, Background, BorderPaint, DisplayList, Fit, Fragment, Hit, Item, Join, Layer, Source, StaticPosition};
+use crate::display::{
+    self, Background, BorderPaint, Deco, DisplayList, Fit, Fragment, Hit, Item, Join, Layer, Source, StaticPosition, TextPaint,
+};
 use crate::geometry::{Region, RegionKind};
 use crate::text::{FontSpec, TextMeasurer};
 
@@ -29,19 +32,19 @@ mod columns;
 mod control_tests;
 mod controls;
 mod field;
+mod flex;
 mod grid;
+mod lines;
 mod memo;
 
+use lines::{Lift, balanced, keeps_spaces};
 pub use memo::Layouter;
-use memo::{Given, Memo};
+use memo::{Clamp, Given, Memo, Tall};
 
 /// How long one layout may take. A page can ask for work that grows much faster than the
 /// page does, and the window lays all its pages out on one thread: past this, the boxes
 /// that are left stay empty.
 const MAX_TIME: Duration = Duration::from_secs(if cfg!(debug_assertions) { 60 } else { 10 });
-
-/// Columns a table can have; cells past them share the last one.
-const MAX_COLUMNS: usize = 10_000;
 
 /// Words longer than this many characters are split in parts before they are fitted
 /// into lines.
@@ -105,6 +108,7 @@ fn lay_out(
         return (DisplayList { revision: doc.revision, width: viewport_w, height: viewport_h, ..Default::default() }, stats);
     };
     root.number(&mut 0);
+    root.fit_letters(m);
     stats.boxes = root.count();
     // The root's `overflow`, or else the body's, is the viewport's (CSS Overflow §3.3).
     let is_body = |c: &&LayoutBox| c.node.and_then(|n| doc.element(n)).is_some_and(|e| &*e.name == "body");
@@ -127,6 +131,9 @@ fn lay_out(
         abs: Vec::new(),
         clamp: None,
         forced_h: None,
+        tall: Tall::default(),
+        tall_counts: false,
+        tops: HashMap::new(),
         subgrids: HashMap::new(),
         grid_areas: HashMap::new(),
         redoing: 0,
@@ -247,7 +254,7 @@ fn padding(s: &ComputedStyle, cb_w: f32) -> Edges {
     Edges { t: p.top.resolve(cb_w), r: p.right.resolve(cb_w), b: p.bottom.resolve(cb_w), l: p.left.resolve(cb_w) }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Margins {
     t: f32,
     r: f32,
@@ -321,14 +328,34 @@ fn height_by_ratio(b: &LayoutBox, w: f32, cb_w: f32) -> Option<f32> {
     Some(clamp_length((w - x).max(0.0) / r) + y)
 }
 
+/// Whether a picture has a shape but no size: an `<svg>` with nothing but a `viewBox`. It
+/// takes all the room there is, and asks for none where a box goes by what is in it.
+fn fills(b: &LayoutBox) -> bool {
+    matches!(b.kind, BoxKind::Replaced(Replaced::Image { fills: true, .. }))
+}
+
 /// The width a box gets from the height it says it has, if it says nothing of its width.
 fn width_by_height(b: &LayoutBox, cb_w: f32, cb_h: Option<f32>) -> Option<f32> {
     let s = &*b.style;
-    if let BoxKind::Replaced(Replaced::Image { ratio: Some(r), .. }) = b.kind {
-        // (Its own size goes by a height in px already.)
-        let share = s.height.lp().filter(|h| h.percent != 0.0 && s.width.is_auto())?;
-        let h = clamp_height(s, border_box_height(s, share.resolve(cb_h?), cb_w), cb_w, cb_h);
+    if let BoxKind::Replaced(Replaced::Image { ratio: Some(r), height, .. }) = b.kind {
+        // (Its own size goes by heights in px already.)
         let (bd, pd) = (border(s), padding(s, cb_w));
+        let percent = |l: &LP| l.percent != 0.0;
+        let own = match s.height.lp().filter(|_| s.width.is_auto()) {
+            Some(share) if percent(&share) => border_box_height(s, share.resolve(cb_h?), cb_w),
+            None if s.width.is_auto()
+                && height > 0.0
+                && (s.max_height.as_ref().is_some_and(percent) || s.min_height.lp().is_some_and(|l| percent(&l))) =>
+            {
+                let own = height + bd.v() + pd.v();
+                if (clamp_height(s, own, cb_w, Some(cb_h?)) - own).abs() < 0.5 {
+                    return None;
+                }
+                own
+            }
+            _ => return None,
+        };
+        let h = clamp_height(s, own, cb_w, cb_h);
         return Some(clamp_length((h - bd.v() - pd.v()).max(0.0) * r) + bd.h() + pd.h());
     }
     if !s.width.is_auto() || s.aspect_ratio.ratio.is_none() {
@@ -364,9 +391,12 @@ fn scrolls(overflow: Overflow) -> bool {
 }
 
 /// Whether a container may set this box's height. Tables and replaced elements have
-/// sizes of their own.
+/// sizes of their own, except for text fields.
 fn takes_height(b: &LayoutBox) -> bool {
-    !matches!(b.kind, BoxKind::Table | BoxKind::Replaced(_))
+    match &b.kind {
+        BoxKind::Replaced(r) => matches!(r, Replaced::Control { .. }),
+        kind => !matches!(kind, BoxKind::Table),
+    }
 }
 
 /// Where `justify-content` starts `n` items with `free` space left over, and the space
@@ -459,7 +489,7 @@ fn uses_height(b: &LayoutBox) -> bool {
         boxes_in(b).any(|c| c.is_out_of_flow() || (c.style.position == Position::Static && positions(c)))
     }
     let s = &b.style;
-    matches!(b.kind, BoxKind::Flex)
+    matches!(b.kind, BoxKind::Flex | BoxKind::Replaced(_))
         || s.overflow_x != Overflow::Visible
         || s.overflow_y != Overflow::Visible
         || shares_height(b)
@@ -584,6 +614,18 @@ fn radii(s: &ComputedStyle, w: f32) -> crate::display::Radii {
     s.border_radius.map(|r| r.resolve(w).max(0.0))
 }
 
+/// What browsers paint of a control that the page says nothing about: its own edges are
+/// thinner than the room for them.
+fn native_paint(f: &mut Fragment, s: &ComputedStyle) {
+    let radius = [if s.border_style.top == BorderStyle::Outset { 3.0 } else { 2.0 }; 4];
+    f.radius = radius;
+    if let Some(bg) = &mut f.background {
+        bg.radius = radius;
+    }
+    let edge = s.resolve_color(s.border_color.top);
+    f.border = Some(BorderPaint::plain(1.0, edge, radius));
+}
+
 fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
     let radius = radii(s, w);
     f.radius = radius;
@@ -594,51 +636,104 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
     let e = border(s);
     let bw = [e.t, e.r, e.b, e.l];
     let styles = [s.border_style.top, s.border_style.right, s.border_style.bottom, s.border_style.left];
-    if bw.iter().any(|w| *w > 0.0) {
-        let c = |cv, st: BorderStyle| {
-            let mut c = s.resolve_color(cv);
-            // 3D styles get a muted tone so `outset gray` table borders look right.
-            if matches!(st, BorderStyle::Inset | BorderStyle::Outset | BorderStyle::Groove | BorderStyle::Ridge) {
-                c = Rgba { a: c.a.min(160), ..c };
+    if s.native && bw.iter().all(|w| *w > 0.0) {
+        native_paint(f, s);
+    } else if bw.iter().any(|w| *w > 0.0) {
+        // `first`: a top or left side.
+        let c = |cv, st: BorderStyle, first: bool| {
+            let c = s.resolve_color(cv);
+            match st {
+                BorderStyle::Inset => shaded(c, first),
+                BorderStyle::Outset => shaded(c, !first),
+                // (Those are half of each.)
+                BorderStyle::Groove | BorderStyle::Ridge => Rgba { a: c.a.min(160), ..c },
+                _ => c,
             }
-            c
         };
         f.border = Some(BorderPaint {
             widths: bw,
             colors: [
-                c(s.border_color.top, styles[0]),
-                c(s.border_color.right, styles[1]),
-                c(s.border_color.bottom, styles[2]),
-                c(s.border_color.left, styles[3]),
+                c(s.border_color.top, styles[0], true),
+                c(s.border_color.right, styles[1], false),
+                c(s.border_color.bottom, styles[2], false),
+                c(s.border_color.left, styles[3], true),
             ],
             radius,
+            lines: styles.map(line_of),
         });
     }
     if !matches!(s.outline_style, BorderStyle::None | BorderStyle::Hidden) && s.outline_width > 0.0 {
         let c = s.resolve_color(s.outline_color);
-        f.outline = Some((BorderPaint { widths: [s.outline_width; 4], colors: [c; 4], radius }, s.outline_offset));
+        let paint = BorderPaint { lines: [line_of(s.outline_style); 4], ..BorderPaint::plain(s.outline_width, c, radius) };
+        f.outline = Some(Box::new((paint, s.outline_offset)));
     }
     f.visible = s.visibility == Visibility::Visible;
+    f.loose = f.node.is_none() || s.display == Display::Inline && s.position == Position::Static;
     f.no_hit = s.pointer_events == oxide_css::style::PointerEvents::None;
     f.backdrop_of = s.backdrop_of;
     // What the painter fades is opaque here.
     f.opacity = if s.composited.is_some_and(|c| c.fades) { 1.0 } else { s.opacity };
     f.effect = s.composited;
+    f.away = s.look.is_hidden();
+    f.no_bars = s.look.scrollbar == oxide_css::look::Scrollbar::None;
+    f.filter = s.filtered().map(Arc::new);
+    f.behind = s.behind().map(Arc::new);
+    f.fade = s.faded().map(|g| (g.clone(), s.color));
+    f.shape = match (&s.look.clip_path, s.look.clip) {
+        (Some(shape), _) => Some(display::Cutting::Shape(shape.clone())),
+        (None, Some(sides)) => Some(display::Cutting::Sides(sides)),
+        _ => None,
+    };
     if !s.box_shadow.is_empty() {
         f.shadows = Some((s.box_shadow.clone(), s.color));
     }
-    f.transform = s.whole_transform().filter(|t| *t != oxide_css::transform::Transform::IDENTITY).map(|t| (t, s.transform_origin));
+    f.transform = Some(s)
+        .filter(|s| s.is_transformed())
+        .and_then(|s| s.whole_transform())
+        .filter(|t| *t != oxide_css::transform::Transform::IDENTITY)
+        .map(|t| Box::new((t, s.transform_origin)));
+    use oxide_css::paint::Gradient;
     use oxide_css::paint::ImageSource;
-    use oxide_css::style::BgAttachment;
+    use oxide_css::style::{BgAttachment, BgBox};
+    use oxide_css::values::ColorValue;
     let boxes = |b| origin_box(b, bw, pd);
     if let Some(bg) = &mut f.background {
-        bg.inset = boxes(*s.background_clip.get(s.background_image.iter().count() - 1));
+        let clip = *s.background_clip.get(s.background_image.iter().count() - 1);
+        bg.inset = boxes(clip);
+        if clip == BgBox::Text {
+            // (Its text is painted in it.)
+            let stop = || oxide_css::paint::ColorStop { color: ColorValue::Rgba(bg.color), position: None };
+            let all = oxide_css::paint::GradientShape::Linear { angle: 0.0 };
+            let plain = Gradient { shape: all, stops: vec![stop(), stop()], ..Gradient::default() };
+            f.background = None;
+            f.text_fill = Some(Arc::new(Layer {
+                image: ImageSource::Gradient(Arc::new(plain)),
+                current: s.color,
+                size: oxide_css::style::BgSize::Auto,
+                position: Default::default(),
+                repeat: Default::default(),
+                fixed: false,
+                mask: None,
+                origin: [0.0; 4],
+                clip: [0.0; 4],
+            }));
+        }
     }
     if let Some(image) = &s.mask_image
         && image.url().is_some()
+        // (What pictures and gradients are cut isn't drawn: a picture stays whole.)
+        && !s.background_image.iter().flatten().any(|i| i.url().is_some())
     {
-        // Masked boxes show their background colour only through the mask.
-        let color = f.background.take().map(|b| b.color).unwrap_or(s.color);
+        // Masked boxes show their background colour only through the mask; those with a
+        // gradient its first one.
+        let gradient = s.background_image.iter().flatten().find_map(|i| match i {
+            ImageSource::Gradient(g) => g.stops.first().map(|stop| match stop.color {
+                oxide_css::values::ColorValue::Rgba(c) => c,
+                oxide_css::values::ColorValue::CurrentColor => s.color,
+            }),
+            _ => None,
+        });
+        let Some(color) = f.background.take().map(|b| b.color).or(gradient) else { return };
         f.layers = vec![Arc::new(Layer {
             image: image.clone(),
             current: s.color,
@@ -665,14 +760,43 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
             clip: boxes(*s.background_clip.get(i)),
         }))
     };
-    f.layers = s.background_image.iter().enumerate().filter_map(layer).collect();
+    let in_text = |i: usize| *s.background_clip.get(i) == BgBox::Text;
+    f.layers = s.background_image.iter().enumerate().filter(|(i, _)| !in_text(*i)).filter_map(layer).collect();
+    let first = s.background_image.iter().enumerate().filter(|(i, _)| in_text(*i)).find_map(layer);
+    f.text_fill = first.or(f.text_fill.take());
+}
+
+/// The colour of a side of something raised or sunk, in the dark or in the light.
+fn shaded(c: Rgba, dark: bool) -> Rgba {
+    let top = f32::from(c.r.max(c.g).max(c.b)) / 255.0;
+    let far = |from: u8, than: u8| {
+        [c.r, c.g, c.b].iter().map(|v| i32::from(v.abs_diff(from)).pow(2)).sum::<i32>() > 3 * i32::from(from.abs_diff(than)).pow(2)
+    };
+    let by = match dark {
+        true if far(0, 0x20) => (top - 0.33) / top,
+        false if top == 0.0 => return Rgba { r: 0x54, g: 0x54, b: 0x54, ..c },
+        false if far(255, 0xeb) => ((top + 0.33) / top).min(1.0 / top),
+        _ => return c,
+    };
+    let v = |v: u8| (f32::from(v) * by.max(0.0)) as u8;
+    Rgba { r: v(c.r), g: v(c.g), b: v(c.b), ..c }
+}
+
+/// How a side is drawn, apart from its shades.
+fn line_of(s: BorderStyle) -> LineStyle {
+    match s {
+        BorderStyle::Dotted => LineStyle::Dotted,
+        BorderStyle::Dashed => LineStyle::Dashed,
+        BorderStyle::Double => LineStyle::Double,
+        _ => LineStyle::Solid,
+    }
 }
 
 /// How far inside a border box one of its boxes is.
 fn origin_box(b: oxide_css::style::BgBox, border: [f32; 4], padding: [f32; 4]) -> [f32; 4] {
     use oxide_css::style::BgBox;
     match b {
-        BgBox::Border => [0.0; 4],
+        BgBox::Border | BgBox::Text => [0.0; 4],
         BgBox::Padding => border,
         BgBox::Content => std::array::from_fn(|i| border[i] + padding[i]),
     }
@@ -724,6 +848,13 @@ impl Bfc {
             }
         }
         (l, r.max(l))
+    }
+
+    /// Where the first float ends that takes room beside `y..y+h`: what doesn't fit beside
+    /// the floats goes there.
+    fn next_end(&self, y: f32, h: f32) -> Option<f32> {
+        let beside = self.floats.iter().filter(|f| f.rect.y < y + h.max(1.0) && f.rect.bottom() > y);
+        beside.map(|f| f.rect.bottom()).min_by(f32::total_cmp)
     }
 
     fn place(&mut self, w: f32, h: f32, left: bool, y_min: f32, x0: f32, x1: f32) -> (f32, f32) {
@@ -784,7 +915,7 @@ enum Piece {
         w: f32,
         style: Arc<ComputedStyle>,
         link: Hit,
-        deco: (u8, Rgba),
+        deco: Deco,
         of: Of,
     },
     Space {
@@ -792,13 +923,19 @@ enum Piece {
         style: Arc<ComputedStyle>,
         link: Hit,
         breakable: bool,
-        deco: (u8, Rgba),
+        deco: Deco,
         of: Of,
     },
     Break,
-    /// A zero-width break opportunity inside a word (`word-break: break-all`).
-    Soft,
+    /// A zero-width break opportunity inside a word; a line that ends there may get a hyphen.
+    Soft {
+        hyphen: bool,
+    },
     Atomic {
+        idx: usize,
+    },
+    /// Where a box out of flow would be.
+    Out {
         idx: usize,
     },
     Start {
@@ -889,6 +1026,30 @@ struct Slot<'t> {
     rowspan: usize,
 }
 
+/// What the cells of a column say about its width.
+#[derive(Debug, Clone, Copy)]
+enum Told {
+    Nothing,
+    Width,
+    /// Of the table's: 1 is all of it.
+    Share(f32),
+}
+
+impl Told {
+    /// A share counts more than a width, and the largest one most.
+    fn with(self, other: Self) -> Self {
+        match (self, other) {
+            (Told::Share(a), Told::Share(b)) => Told::Share(a.max(b)),
+            (Told::Share(p), _) | (_, Told::Share(p)) => Told::Share(p),
+            (Told::Width, _) | (_, Told::Width) => Told::Width,
+            _ => Told::Nothing,
+        }
+    }
+}
+
+/// How wide a table can want to be: some of what its columns say needs one without end.
+const MAX_WISH: f32 = 1e6;
+
 /// Absolutely positioned boxes waiting for their containing block to be laid out.
 #[derive(Default)]
 struct AbsFrame<'t> {
@@ -903,10 +1064,16 @@ struct Ctx<'t, 'm> {
     memos: Vec<Memo>,
     by_order: Vec<&'t LayoutBox>,
     abs: Vec<AbsFrame<'t>>,
-    /// Lines left to show in the `-webkit-line-clamp` box being laid out.
-    clamp: Option<u32>,
+    /// The `-webkit-line-clamp` box being laid out.
+    clamp: Option<Clamp>,
     /// The border-box height the next [`Ctx::block`] call gives its box.
     forced_h: Option<f32>,
+    /// What is known of heights while intrinsic widths are looked for (else nothing), and
+    /// whether that has counted.
+    tall: Tall,
+    tall_counts: bool,
+    /// By box and the width around it: [`Ctx::collapsed_top`]. Asked at every level.
+    tops: HashMap<(u32, u32), (f32, bool)>,
     /// The tracks that subgrids get, by the number of their box.
     subgrids: HashMap<u32, std::rc::Rc<grid::Around>>,
     /// Where the lines are that absolutely positioned children of a grid name (top, right,
@@ -926,7 +1093,7 @@ struct Ctx<'t, 'm> {
     late: bool,
 }
 
-/// A text run being accumulated on a line: (text, x, width, style, link, decoration).
+/// A text run being accumulated on a line.
 type Run = Option<Running>;
 
 struct Running {
@@ -937,11 +1104,12 @@ struct Running {
     w: f32,
     style: Arc<ComputedStyle>,
     link: Hit,
-    deco: (u8, Rgba),
+    deco: Deco,
     /// Where it starts, and where it stops going together with its node.
     of: Of,
     jumps: Vec<(u32, u32)>,
     before: Join,
+    lift: Lift,
 }
 
 impl Running {
@@ -963,6 +1131,23 @@ impl Running {
     }
 }
 
+/// How much of a line's free space goes before its text.
+fn line_share(a: TextAlign) -> f32 {
+    match a {
+        TextAlign::Center | TextAlign::WebkitCenter => 0.5,
+        TextAlign::Right | TextAlign::End => 1.0,
+        _ => 0.0,
+    }
+}
+
+/// A positioned inline element, the containing block of what is out of flow in it.
+struct Around<'t> {
+    style: Arc<ComputedStyle>,
+    /// Its padding box: from its start on its first line to its end on its last.
+    rect: Rect,
+    pending: Vec<&'t LayoutBox>,
+}
+
 fn atomic_box(items: &[InlineItem], idx: usize) -> &LayoutBox {
     match &items[idx] {
         InlineItem::Atomic { lbox, .. } => lbox,
@@ -971,6 +1156,12 @@ fn atomic_box(items: &[InlineItem], idx: usize) -> &LayoutBox {
 }
 
 impl<'t> Ctx<'t, '_> {
+    /// [`Ctx::is_late`], looking at the clock only now and then: for what is asked at every line.
+    fn runs_late(&mut self) -> bool {
+        self.blocks += 1;
+        self.late || self.blocks.is_multiple_of(16) && self.is_late()
+    }
+
     /// Whether the layout has taken too long: what is left is to stay empty.
     fn is_late(&mut self) -> bool {
         self.late = self.late || Instant::now() > self.until;
@@ -981,19 +1172,21 @@ impl<'t> Ctx<'t, '_> {
 
     /// What a `width`, `min-width` or `max-width` other than `auto` makes of the border box.
     fn width_of(&mut self, b: &'t LayoutBox, l: LPA, cb_w: f32) -> Option<f32> {
+        let room = || {
+            let mg = margins(&b.style, cb_w);
+            (cb_w - mg.l - mg.r).max(0.0)
+        };
         let size = match l {
             LPA::Auto => return None,
             LPA::Lp(l) => return Some(border_box_width(&b.style, l, cb_w)),
+            LPA::Content(ContentSize::Fill) => return Some(room()),
             LPA::Content(size) => size,
         };
         let (min, max) = self.content_intrinsic(b);
         Some(match size {
             ContentSize::Min => min,
             ContentSize::Max => max,
-            ContentSize::Fit => {
-                let mg = margins(&b.style, cb_w);
-                max.min((cb_w - mg.l - mg.r).max(0.0)).max(min)
-            }
+            ContentSize::Fit | ContentSize::Fill => max.min(room()).max(min),
         })
     }
 
@@ -1011,7 +1204,7 @@ impl<'t> Ctx<'t, '_> {
         let known = |l: LPA| match l {
             LPA::Lp(l) if l.percent != 0.0 => LPA::Auto,
             // (Whatever fits into any width.)
-            LPA::Content(ContentSize::Fit) => LPA::Auto,
+            LPA::Content(ContentSize::Fit | ContentSize::Fill) => LPA::Auto,
             l => l,
         };
         let w = self.width_of(b, known(b.style.max_width), 0.0).map_or(w, |max| w.min(max));
@@ -1069,10 +1262,11 @@ impl<'t> Ctx<'t, '_> {
             BoxKind::Replaced(Replaced::Check { .. }) => Some((13.0, 13.0)),
             BoxKind::Replaced(Replaced::Slider { .. }) => Some((129.0, controls::THUMB)),
             BoxKind::Replaced(Replaced::Swatch { .. }) => Some((44.0, 21.0)),
+            BoxKind::Replaced(Replaced::Gauge(g)) => Some(controls::gauge_size(g, s)),
             BoxKind::Replaced(Replaced::Files { many, .. }) => Some(self.file_size(*many, s)),
-            BoxKind::Replaced(Replaced::Control { text, width, rows, .. }) => {
-                let font = FontSpec::from_style(s);
-                let tw = if *width > 0.0 { *width } else { self.m.width(text, &font) + font.size };
+            BoxKind::Replaced(Replaced::Control { text, width, rows, picker, .. }) => {
+                let font = FontSpec::of(s, self.m);
+                let tw = if *width > 0.0 { *width } else { self.m.width(text, &font) + controls::around(*picker) };
                 Some((tw, font.line_height * (*rows).max(1) as f32))
             }
             _ => None,
@@ -1081,7 +1275,11 @@ impl<'t> Ctx<'t, '_> {
             Some(w) => w,
             None => match (s.width.lp(), replaced_size) {
                 (Some(w), _) => border_box_width(s, w, cb_w),
-                (None, Some((rw, _))) => width_by_height(b, cb_w, cb_h).unwrap_or(rw + bd.h() + pd.h()),
+                _ if s.width == LPA::Content(ContentSize::Fill) => (cb_w - mg.l - mg.r).max(0.0),
+                (None, Some((rw, _))) => width_by_height(b, cb_w, cb_h).unwrap_or(match fills(b) {
+                    true => (cb_w - mg.l - mg.r).max(0.0),
+                    false => rw + bd.h() + pd.h(),
+                }),
                 (None, None) if matches!(s.width, LPA::Content(_)) => self.shrink_to_fit(b, (cb_w - mg.l - mg.r).max(0.0), (cb_w, cb_h)),
                 (None, None) => width_by_height(b, cb_w, cb_h).unwrap_or((cb_w - mg.l - mg.r).max(0.0)),
             },
@@ -1113,7 +1311,7 @@ impl<'t> Ctx<'t, '_> {
         let spec_h = spec_h.or(by_ratio);
 
         // What is transformed, or moved by the painter, is a containing block too.
-        let transformed = s.is_transformed() || s.composited.is_some_and(|c| c.moves);
+        let transformed = s.is_transformed() || s.composited.is_some_and(|c| c.moves) || s.holds_by_filter() || s.faded().is_some();
         let positioned = s.position != Position::Static || transformed;
         if positioned {
             self.abs.push(AbsFrame { pending: Vec::new(), fixed: transformed });
@@ -1122,8 +1320,11 @@ impl<'t> Ctx<'t, '_> {
 
         let off = (bd.l + pd.l, bd.t + pd.t);
         // Boxes with a formatting context of their own don't count for an outer clamp.
-        let outer_clamp =
-            new_bfc.then(|| std::mem::replace(&mut self.clamp, s.line_clamp.filter(|_| s.legacy_box && s.legacy_box_vertical)));
+        let outer_clamp = new_bfc.then(|| {
+            let lines = s.line_clamp.filter(|_| s.legacy_box && s.legacy_box_vertical);
+            let more = given.clamp.is_some_and(|c| c.more);
+            std::mem::replace(&mut self.clamp, lines.map(|left| Clamp { left, more, ..Clamp::default() }))
+        });
         let mut content_h = match &b.kind {
             _ if columns::has_columns(b) => {
                 let most = definite(s.max_height.map_or(LPA::Auto, LPA::Lp), cb_h).map(content_of);
@@ -1182,6 +1383,10 @@ impl<'t> Ctx<'t, '_> {
                     Replaced::Image { ratio: Some(r), .. } if (content_w - rw).abs() > 0.5 => clamp_length(content_w / r),
                     _ => rh,
                 });
+                let h = match (r, forced_h) {
+                    (Replaced::Image { .. }, None) => (clamp_height(s, h + bd.v() + pd.v(), cb_w, cb_h) - bd.v() - pd.v()).max(0.0),
+                    _ => h,
+                };
                 match r {
                     Replaced::Image { by_node: true, node, .. } => {
                         frag.inside().items.push(Item::Image {
@@ -1197,10 +1402,15 @@ impl<'t> Ctx<'t, '_> {
                     Replaced::Image { .. } if content_w >= 8.0 && h >= 8.0 => {
                         frag.inside().items.push(Item::Placeholder { rect: Rect::new(off.0, off.1, content_w, h) });
                     }
+                    // (A page that draws its own says so.)
+                    Replaced::Check { .. } if !s.appearance => {}
                     Replaced::Check { checked, radio, mixed } => {
                         self.check(b, s, (*checked, *radio, *mixed), Rect::new(off.0, off.1, content_w, h), &mut frag);
                     }
-                    Replaced::Slider { place } => self.slider(*place, b.attrs.disabled, Rect::new(off.0, off.1, content_w, h), &mut frag),
+                    Replaced::Slider { place } => {
+                        self.slider(s, *place, b.attrs.disabled, Rect::new(off.0, off.1, content_w, h), &mut frag)
+                    }
+                    Replaced::Gauge(g) => self.gauge(s, g, Rect::new(off.0, off.1, content_w, h), &mut frag),
                     Replaced::Swatch { color } => self.swatch(*color, Rect::new(off.0, off.1, content_w, h), &mut frag),
                     Replaced::Files { name, many } => {
                         clip_content = true;
@@ -1227,8 +1437,21 @@ impl<'t> Ctx<'t, '_> {
                 h
             }
         };
-        if let Some(outer) = outer_clamp {
-            self.clamp = outer;
+        if let Some(outer) = outer_clamp
+            && let Some(c) = std::mem::replace(&mut self.clamp, outer)
+            && c.skipped
+        {
+            // What follows the last line is in another block: only now is it known that
+            // the line has to end in an ellipsis.
+            if !c.more && self.may_redo() {
+                if positioned {
+                    self.abs.pop();
+                }
+                let given = Given { clamp: Some(Clamp { more: true, ..c }), ..*given };
+                return self.redo(|l| l.block_anew(b, &given, true, &mut Bfc::default(), at));
+            }
+            // It is as high as the lines it shows.
+            content_h = content_h.min(c.end - bd.t - pd.t);
         }
         if new_bfc {
             // Formatting-context roots contain their floats.
@@ -1240,6 +1463,8 @@ impl<'t> Ctx<'t, '_> {
         }
         let mut h = match by_ratio {
             Some(h) if s.min_height.is_auto() && !scrolls(s.overflow_y) => h.max(content_h),
+            // A cell is never less high than what is in it.
+            _ if matches!(b.kind, BoxKind::TableCell) => spec_h.unwrap_or(0.0).max(content_h),
             _ => spec_h.unwrap_or(content_h),
         };
         if forced_h.is_none() {
@@ -1261,11 +1486,16 @@ impl<'t> Ctx<'t, '_> {
 
         frag.border_widths = [bd.t, bd.r, bd.b, bd.l];
         frag.padding = [pd.t, pd.r, pd.b, pd.l];
+        frag.zoom = if s.zoom == 1.0 { 0.0 } else { s.zoom };
         frag.container = (container != ContainerType::Normal).then_some((content_w, h));
         let (ox, oy) = (s.overflow_x, s.overflow_y);
         let overflow = (ox, oy) != (Overflow::Visible, Overflow::Visible) && (b.node.is_none() || b.node != self.viewport_overflow);
         if clip_content || overflow {
             frag.clip = Some(Rect::new(bd.l, bd.t, bb_w - bd.h(), frag.rect.h - bd.v()));
+            // (An item that sticks out can't have the line stand on what isn't seen.)
+            if matches!(b.kind, BoxKind::Flex) {
+                frag.baseline = frag.baseline.map(|bl| bl.clamp(0.0, frag.rect.h));
+            }
             if overflow && (scrolls(ox) || scrolls(oy)) {
                 // Beside an axis that scrolls, `visible` is `auto` (CSS Overflow §3.1).
                 let user = |o| matches!(o, Overflow::Visible | Overflow::Auto | Overflow::Scroll);
@@ -1275,7 +1505,8 @@ impl<'t> Ctx<'t, '_> {
         if s.display == Display::ListItem {
             self.marker(b, &mut frag, off);
         }
-        if s.composited.is_some() {
+        let mixed = s.look.blend != oxide_css::look::Blend::Normal || s.look.isolated;
+        if s.composited.is_some() || s.look.clip_path.is_some() || mixed {
             (frag.positioned, frag.stacks) = (true, true);
         }
         if positioned {
@@ -1296,7 +1527,10 @@ impl<'t> Ctx<'t, '_> {
             if s.position == Position::Sticky {
                 let px = |l: LPA| definite(l, None);
                 let inset = [px(s.inset.top), px(s.inset.right), px(s.inset.bottom), px(s.inset.left)];
-                frag.sticky = inset.iter().any(Option::is_some).then_some(inset);
+                frag.sticky = inset.iter().any(Option::is_some).then(|| Box::new(inset));
+            }
+            if s.position == Position::Fixed {
+                (frag.cut_by, frag.stacked_in) = (b.attrs.cut_by, b.attrs.stacked_in);
             }
             if s.position == Position::Relative {
                 let dx = match (s.inset.left.lp(), s.inset.right.lp()) {
@@ -1376,19 +1610,51 @@ impl<'t> Ctx<'t, '_> {
         }
     }
 
-    /// The top margin of `b` after collapsing with its first in-flow child's.
-    fn collapsed_top(&self, b: &LayoutBox, cb_w: f32) -> f32 {
-        let s = &b.style;
-        let mut m = margins(s, cb_w).t;
-        if !establishes_bfc(b)
-            && border(s).t + padding(s, cb_w).t == 0.0
-            && matches!(b.kind, BoxKind::Block)
-            && let Some(first) = b.children.iter().find(|c| !c.is_out_of_flow() && !c.is_float())
-            && (!matches!(first.kind, BoxKind::Inline(_)) || first.node.is_some())
-        {
-            m = collapse(m, self.collapsed_top(first, cb_w));
+    /// The top margin of `b` after collapsing with its first in-flow child's. Of one with
+    /// nothing in it, all its margins. And whether nothing is between the top and the bottom
+    /// margin of `b`, so that they are one (CSS 2 §8.3.1).
+    fn collapsed_top(&mut self, b: &LayoutBox, cb_w: f32) -> (f32, bool) {
+        let own = margins(&b.style, cb_w);
+        if !Self::can_absorb_top(b, cb_w) {
+            return (own.t, false);
         }
-        m
+        if b.children.is_empty() {
+            let nothing = Self::ends_where_it_starts(b, cb_w);
+            return (if nothing { collapse(own.t, own.b) } else { own.t }, nothing);
+        }
+        let key = (b.order, cb_w.to_bits());
+        if let Some(known) = self.tops.get(&key) {
+            return *known;
+        }
+        let (mut m, mut nothing) = (own.t, true);
+        for c in b.children.iter().filter(|c| !c.is_out_of_flow() && !c.is_float()) {
+            if matches!(c.kind, BoxKind::Inline(_)) && c.node.is_none() {
+                nothing = false;
+                break;
+            }
+            let (top, none) = self.collapsed_top(c, cb_w);
+            m = collapse(m, top);
+            if !none {
+                nothing = false;
+                break;
+            }
+        }
+        nothing = nothing && Self::ends_where_it_starts(b, cb_w);
+        let all = (if nothing { collapse(m, own.b) } else { m }, nothing);
+        self.tops.insert(key, all);
+        all
+    }
+
+    /// Whether `b` itself has no height, whatever is in it.
+    fn ends_where_it_starts(b: &LayoutBox, cb_w: f32) -> bool {
+        let s = &b.style;
+        let none = |l: LPA| l.is_auto() || l.lp().is_some_and(|l| l.px == 0.0 && l.percent == 0.0);
+        border(s).b + padding(s, cb_w).b == 0.0
+            && none(s.height)
+            && none(s.min_height)
+            && s.clear == Clear::None
+            && s.display == Display::Block
+            && s.aspect_ratio.ratio.is_none()
     }
 
     fn can_absorb_top(b: &LayoutBox, cb_w: f32) -> bool {
@@ -1416,7 +1682,8 @@ impl<'t> Ctx<'t, '_> {
         let center_children = b.style.text_align == TextAlign::WebkitCenter;
         for child in children {
             if child.is_out_of_flow() {
-                let rect = Rect::new(off.0, off.1 + y + pending, 0.0, 0.0);
+                let share = if child.style.from_line { line_share(b.style.text_align) } else { 0.0 };
+                let rect = Rect::new(off.0 + content_w * share, off.1 + y + pending, 0.0, 0.0);
                 self.defer_absolute(child, StaticPosition { of: child.order, rect, align: (0.0, 0.0) }, frag);
                 continue;
             }
@@ -1426,8 +1693,9 @@ impl<'t> Ctx<'t, '_> {
                 continue;
             }
             let mg = margins(&child.style, content_w);
-            let top = self.collapsed_top(child, content_w);
-            let mut gap = if first && absorb_top { 0.0 } else { collapse(pending, top) };
+            let (top, nothing) = self.collapsed_top(child, content_w);
+            let absorbed = first && absorb_top;
+            let mut gap = if absorbed { 0.0 } else { collapse(pending, top) };
             if child.style.clear != Clear::None {
                 let cy = bfc.clear_y(origin.1 + y + gap, child.style.clear) - origin.1;
                 if y + gap < cy {
@@ -1437,9 +1705,20 @@ impl<'t> Ctx<'t, '_> {
             y += gap;
             first = false;
             let absorb = Self::can_absorb_top(child, content_w);
-            // A box with its own formatting context must not overlap floats: narrow it.
-            let (band_x, band_w) =
-                if establishes_bfc(child) { bfc.line_space(origin.1 + y, 1.0, origin.0, content_w) } else { (0.0, content_w) };
+            // A box with its own formatting context must not overlap floats: narrow it, or
+            // go below them.
+            let own = establishes_bfc(child);
+            let (mut band_x, mut band_w) = if own { bfc.line_space(origin.1 + y, 1.0, origin.0, content_w) } else { (0.0, content_w) };
+            if band_w < content_w && !child.style.width.is_auto() {
+                let w = self.shrink_to_fit(child, 0.0, (content_w, content_h)) + mg.l + mg.r;
+                while w > band_w + 0.01
+                    && band_w < content_w
+                    && let Some(end) = bfc.next_end(origin.1 + y, 1.0)
+                {
+                    y = end - origin.1;
+                    (band_x, band_w) = bfc.line_space(end, 1.0, origin.0, content_w);
+                }
+            }
             let mut forced = (band_w < content_w && child.style.width.is_auto() && !matches!(child.kind, BoxKind::Table))
                 .then(|| (band_w - mg.l - mg.r).max(0.0));
             // A button is as wide as its contents, whatever its `display` (HTML, "button layout").
@@ -1463,8 +1742,13 @@ impl<'t> Ctx<'t, '_> {
             };
             f.rect.x = off.0 + band_x + x;
             f.rect.y = off.1 + y;
-            y += f.rect.h;
-            pending = collapse(mg.b, f.collapsed_bottom.unwrap_or(0.0));
+            if f.rect.h == 0.0 && (top != 0.0 || absorbed) && nothing {
+                // Its margins are one with those around them.
+                (y, pending, first) = (y - gap, gap, absorbed);
+            } else {
+                y += f.rect.h;
+                pending = collapse(mg.b, f.collapsed_bottom.unwrap_or(0.0));
+            }
             if frag.baseline.is_none()
                 && let Some(bl) = f.baseline
             {
@@ -1503,16 +1787,28 @@ impl<'t> Ctx<'t, '_> {
         if let Some(w) = b.style.width.lp() {
             return self.clamp_width(b, border_box_width(&b.style, w, cb_w), cb_w);
         }
+        if b.style.width == LPA::Content(ContentSize::Fill) {
+            return self.clamp_width(b, avail, cb_w);
+        }
         if let Some(w) = width_by_height(b, cb_w, cb_h) {
             return self.clamp_width(b, w, cb_w);
         }
-        let (min, max) = self.intrinsic(b);
+        let (min, max) = if fills(b) { (0.0, avail) } else { self.intrinsic_in(b, Tall { around: cb_h, own: None }) };
         let w = match b.style.width {
             LPA::Content(ContentSize::Min) => min,
             LPA::Content(ContentSize::Max) => max,
             _ => max.min(avail).max(min),
         };
         self.clamp_width(b, w, cb_w)
+    }
+
+    /// Items of flex and grid containers have a place in the stack without being positioned.
+    fn stack_item(b: &LayoutBox, f: &mut Fragment) {
+        if let Some(z) = b.style.z_index
+            && b.style.position == Position::Static
+        {
+            (f.positioned, f.stacks, f.z) = (true, true, z);
+        }
     }
 
     /// Leaves an absolutely positioned child of `frag`'s box to its containing block,
@@ -1642,29 +1938,45 @@ impl<'t> Ctx<'t, '_> {
 
     fn marker(&mut self, b: &LayoutBox, frag: &mut Fragment, off: (f32, f32)) {
         let s = &b.style;
+        // One inside is part of the text.
+        if s.list_style_position == ListStylePosition::Inside {
+            return;
+        }
         let text = match (&b.attrs.marker, &s.list_style_type) {
             (_, ListStyleType::None) => return,
+            _ if s.look.no_marker => return,
             (Some(marker), _) => marker.to_string(),
             (None, style) => CounterStyles::default().marker(1, style),
         };
-        let font = FontSpec::from_style(s);
+        let font = FontSpec::of(s, self.m);
         let w = self.m.width(&text, &font);
         let base = self.m.baseline(&font);
         let line_base = frag.baseline.unwrap_or(off.1 + base);
-        let x = match s.list_style_position {
-            ListStylePosition::Outside => off.0 - w - font.size * 0.5,
-            ListStylePosition::Inside => off.0,
-        };
+        let color = s.look.marker.map_or(s.color, |c| s.resolve_color(c));
+        if matches!(s.list_style_type, ListStyleType::Disc | ListStyleType::Circle | ListStyleType::Square) {
+            // Browsers draw these signs themselves, by how high letters are.
+            let high = self.m.extent(&FontSpec::from_style(s)).0.round();
+            let rise = (high * 2.0 / 3.0).floor();
+            let side = ((rise + 1.0) / 2.0).floor().max(1.0);
+            let rect = Rect::new(off.0 - rise - 7.0, line_base - high + (3.0 * (high - rise) / 2.0).floor(), side, side);
+            let round = [if s.list_style_type == ListStyleType::Square { 0.0 } else { side / 2.0 }; 4];
+            frag.inside().items.push(if s.list_style_type == ListStyleType::Circle {
+                Item::Border { rect, paint: BorderPaint::plain(1.0, color, round) }
+            } else {
+                Item::Rect { rect, color, radius: round }
+            });
+            return;
+        }
         frag.inside().items.push(Item::Text {
-            x,
+            x: off.0 - w - font.size * 0.5,
             y: line_base - base,
             width: w,
             text,
             font,
-            color: s.color,
+            color,
             baseline: base,
-            decoration: 0,
-            decoration_color: s.color,
+            deco: Deco::NONE,
+            look: None,
             link: Hit { link: None, node: b.node },
             source: None,
             before: Join::Break,
@@ -1679,13 +1991,14 @@ impl<'t> Ctx<'t, '_> {
         }
         let mut out = Vec::new();
         let mut last_space = true; // drop leading collapsible spaces
-        let mut deco: Vec<(u8, Rgba)> = vec![(b.style.text_decoration_line, b.style.resolve_color(b.style.text_decoration_color))];
+        let mut deco: Vec<Deco> = vec![Deco::of(&b.style)];
         let mut cap_start = true;
         for (idx, it) in items.iter().enumerate() {
             match it {
                 InlineItem::Text { text, style, link, node } => {
-                    let font = FontSpec::from_style(style);
-                    let d = deco.iter().fold((0u8, style.color), |acc, (bits, c)| if *bits != 0 { (acc.0 | bits, *c) } else { acc });
+                    let font = FontSpec::of(style, self.m);
+                    let d =
+                        deco.iter().fold(Deco::NONE, |all, d| if d.lines != 0 { Deco { lines: all.lines | d.lines, ..*d } } else { all });
                     let raw = text;
                     let text = transform(raw, style.text_transform, &mut cap_start);
                     let of_chars = if style.text_transform == TextTransform::None { None } else { chars_after_transform(raw, &text) };
@@ -1747,7 +2060,7 @@ impl<'t> Ctx<'t, '_> {
                                 if !word.is_empty() && style.word_break_all && breakable {
                                     for (ci, ch) in word.chars().enumerate() {
                                         if ci > 0 {
-                                            out.push(Piece::Soft);
+                                            out.push(Piece::Soft { hyphen: false });
                                         }
                                         let text = ch.to_string();
                                         let w = self.m.width(&text, &font);
@@ -1756,9 +2069,14 @@ impl<'t> Ctx<'t, '_> {
                                     }
                                     last_space = false;
                                 } else if !word.is_empty() {
-                                    for (text, from) in parts_of(word, at, of_chars.as_deref()) {
-                                        let (style, w) = (style.clone(), self.m.width(text, &font));
-                                        out.push(Piece::Word { text: text.into(), w, style, link: *link, deco: d, of: of(from) });
+                                    for (word, at, soft) in lines::divide(word, at, breakable) {
+                                        if let Some(hyphen) = soft {
+                                            out.push(Piece::Soft { hyphen });
+                                        }
+                                        for (text, from) in parts_of(word, at, of_chars.as_deref()) {
+                                            let (style, w) = (style.clone(), self.m.width(text, &font));
+                                            out.push(Piece::Word { text: text.into(), w, style, link: *link, deco: d, of: of(from) });
+                                        }
                                     }
                                     last_space = false;
                                 }
@@ -1770,7 +2088,7 @@ impl<'t> Ctx<'t, '_> {
                 InlineItem::Start { style, .. } => {
                     let cbw = 0.0;
                     let w = margins(style, cbw).l + style.border_width.left + style.padding.left.px;
-                    deco.push((style.text_decoration_line, style.resolve_color(style.text_decoration_color)));
+                    deco.push(Deco::of(style));
                     out.push(Piece::Start { style: style.clone(), w });
                     if w > 0.0 {
                         last_space = false;
@@ -1784,6 +2102,7 @@ impl<'t> Ctx<'t, '_> {
                         last_space = false;
                     }
                 }
+                InlineItem::Atomic { lbox, .. } if lbox.is_out_of_flow() => out.push(Piece::Out { idx }),
                 InlineItem::Atomic { .. } => {
                     out.push(Piece::Atomic { idx });
                     last_space = false;
@@ -1806,7 +2125,7 @@ impl<'t> Ctx<'t, '_> {
     /// Shortens a line until an ellipsis fits after it within `avail` (at least one
     /// character stays), and puts one there. Returns the line's width.
     fn end_in_ellipsis(&mut self, b: &LayoutBox, pieces: &mut Vec<Piece>, line: &mut Vec<(usize, f32)>, avail: f32) -> f32 {
-        let font = FontSpec::from_style(&b.style);
+        let font = FontSpec::of(&b.style, self.m);
         let dots = self.m.width("…", &font);
         let room = (avail - dots).max(0.0);
         let mut w = 0.0;
@@ -1821,7 +2140,7 @@ impl<'t> Ctx<'t, '_> {
                     edges.push((pi, 0.0));
                 } else if !full && let Piece::Word { text, style, link, deco, of, .. } = &pieces[pi] {
                     let (style, link, deco, of) = (style.clone(), *link, *deco, *of);
-                    let word = FontSpec::from_style(&style);
+                    let word = FontSpec::of(&style, self.m);
                     let mut head = text.clone();
                     let mut hw = pw;
                     while hw > room - w && head.pop().is_some() && !(head.chars().count() <= 1 && kept.is_empty()) {
@@ -1847,10 +2166,29 @@ impl<'t> Ctx<'t, '_> {
         }
         kept.push((pieces.len(), dots));
         let link = Hit { link: b.link, node: b.node };
-        pieces.push(Piece::Word { text: "…".into(), w: dots, style: b.style.clone(), link, deco: (0, Rgba::rgb(0)), of: None });
+        pieces.push(Piece::Word { text: "…".into(), w: dots, style: b.style.clone(), link, deco: Deco::NONE, of: None });
         kept.append(&mut edges);
         *line = kept;
         w + dots
+    }
+
+    /// Leaves a box out of flow, whose place in a line is `at`, to its containing block.
+    fn mark(&mut self, child: &'t LayoutBox, at: (f32, f32), around: &mut [Around<'t>], frag: &mut Fragment) {
+        let at = StaticPosition { of: child.order, rect: Rect::new(at.0, at.1, 0.0, 0.0), align: (0.0, 0.0) };
+        match around.last_mut() {
+            Some(a) if child.style.position == Position::Absolute => {
+                a.pending.push(child);
+                frag.statics.push(at);
+            }
+            _ => self.defer_absolute(child, at, frag),
+        }
+    }
+
+    /// The edge of an inline element's padding box at `x`: a rectangle without width.
+    fn span_edge(&mut self, s: &Arc<ComputedStyle>, x: f32, baseline: f32, lift: Lift, off: (f32, f32)) -> Rect {
+        let (above, below) = self.m.extent(&FontSpec::from_style(s));
+        let (top, bottom) = (s.padding.top.px, s.padding.bottom.px);
+        Rect::new(off.0 + x + lift.by.0, off.1 + baseline - lift.up - above - top + lift.by.1, 0.0, above + below + top + bottom)
     }
 
     /// Lays out an inline formatting context. Returns (height, first baseline).
@@ -1870,7 +2208,7 @@ impl<'t> Ctx<'t, '_> {
         let shared = self.pieces(b, items);
         // Copied only if `overflow-wrap` has to split a word.
         let mut pieces: std::borrow::Cow<'_, [Piece]> = std::borrow::Cow::Borrowed(&shared[..]);
-        let strut = FontSpec::from_style(s);
+        let strut = FontSpec::of(s, self.m);
         let strut_a = self.m.baseline(&strut);
         let strut_d = strut.line_height - strut_a;
         let indent = s.text_indent.resolve(content_w);
@@ -1889,20 +2227,29 @@ impl<'t> Ctx<'t, '_> {
         let mut texts: Vec<Item> = Vec::new();
         // What the next run of text comes after.
         let mut before = Join::Break;
-        // Inline spans open across line boundaries: (style, start x on current line).
-        let mut open_spans: Vec<Arc<ComputedStyle>> = Vec::new();
+        // Inline spans open across line boundaries, and where they put their text.
+        let mut open_spans: Vec<(Arc<ComputedStyle>, Lift)> = Vec::new();
+        let balanced = if s.text_balance && wraps { balanced(&pieces, content_w - indent) } else { None };
 
+        // What is out of flow in the lines: which of it has been met, and the elements around.
+        let has_marks = pieces.iter().any(|p| matches!(p, Piece::Out { .. }));
+        let mut marked: Vec<usize> = Vec::new();
+        let mut around: Vec<Around<'t>> = Vec::new();
         // An overflowing line of a clipping box ends in an ellipsis.
         let ellipsis = s.text_ellipsis && (b.node.is_none() || s.overflow_x != Overflow::Visible);
-        while i < n {
+        'lines: while i < n {
             // Skip collapsible spaces at the start of a line.
-            while i < n
-                && matches!(&pieces[i], Piece::Space { style, .. } if !matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces))
-            {
+            while i < n && matches!(&pieces[i], Piece::Space { style, .. } if !keeps_spaces(style)) {
                 i += 1;
                 before = before.and(Join::Space);
             }
-            if i >= n || self.clamp == Some(0) || self.is_late() {
+            if i >= n || self.runs_late() {
+                break;
+            }
+            if let Some(c) = &mut self.clamp
+                && c.left == 0
+            {
+                c.skipped |= pieces[i..n].iter().any(|p| matches!(p, Piece::Word { .. } | Piece::Atomic { .. }));
                 break;
             }
             let (lx0, space) = bfc.line_space(origin.1 + y, strut.line_height, origin.0, content_w);
@@ -1912,6 +2259,8 @@ impl<'t> Ctx<'t, '_> {
             let mut w = 0.0f32;
             let mut last_break: Option<usize> = None;
             let mut forced = false;
+            // Whether there is more on it than marks of what is out of flow.
+            let mut begun = false;
             while i < n {
                 let pw = match &pieces[i] {
                     Piece::Break => {
@@ -1920,7 +2269,12 @@ impl<'t> Ctx<'t, '_> {
                         break;
                     }
                     Piece::Word { w, .. } | Piece::Space { w, .. } | Piece::Start { w, .. } | Piece::End { w, .. } => *w,
-                    Piece::Soft => 0.0,
+                    Piece::Soft { .. } => 0.0,
+                    Piece::Out { .. } => {
+                        line.push((i, 0.0));
+                        i += 1;
+                        continue;
+                    }
                     Piece::Atomic { idx, .. } => {
                         let idx = *idx;
                         atomics.entry(idx).or_insert_with(|| {
@@ -1936,9 +2290,21 @@ impl<'t> Ctx<'t, '_> {
                         f.rect.w + mg.l + mg.r
                     }
                 };
+                // What doesn't fit beside floats, not even alone, goes below them.
+                if space < content_w
+                    && w + pw > avail + 0.01
+                    && last_break.is_none()
+                    && !matches!(pieces[i], Piece::Space { .. })
+                    && let Some(end) = bfc.next_end(origin.1 + y, strut.line_height)
+                    && end - origin.1 > y
+                {
+                    y = end - origin.1;
+                    i = line.first().map_or(i, |l| l.0);
+                    continue 'lines;
+                }
                 // `overflow-wrap`: a word too long for a line of its own is split where it
                 // stops fitting.
-                if line.is_empty()
+                if !begun
                     && wraps
                     && pw > avail + 0.01
                     && let Piece::Word { text, style, link, deco, of, .. } = &pieces[i]
@@ -1947,7 +2313,7 @@ impl<'t> Ctx<'t, '_> {
                 {
                     let (text, style, link, deco, of) = (text.clone(), style.clone(), *link, *deco, *of);
                     let later = |chars: usize| of.map(|(node, at)| (node, at + chars as u32));
-                    let font = FontSpec::from_style(&style);
+                    let font = FontSpec::of(&style, self.m);
                     let bounds: Vec<usize> = text.char_indices().map(|(b, _)| b).skip(1).collect();
                     // Every line measures what is left of the word: a huge one goes in parts.
                     if bounds.len() > LONG_WORD {
@@ -1960,13 +2326,12 @@ impl<'t> Ctx<'t, '_> {
                             let count = part.chars().count();
                             parts.push(Piece::Word { text: part, w, style: style.clone(), link, deco, of: later(chars) });
                             chars += count;
-                            parts.push(Piece::Soft);
+                            parts.push(Piece::Soft { hyphen: false });
                             from = to;
                         }
                         parts.pop();
-                        let v = pieces.to_mut();
-                        v.splice(i..=i, parts);
-                        n = v.len();
+                        n += parts.len() - 1;
+                        pieces.to_mut().splice(i..=i, parts);
                         continue;
                     }
                     // The longest prefix that fits (at least one character).
@@ -1980,19 +2345,23 @@ impl<'t> Ctx<'t, '_> {
                     let (hw, tw) = (self.m.width(&head, &font), self.m.width(&tail, &font));
                     let v = pieces.to_mut();
                     v[i] = Piece::Word { text: head, w: hw, style: style.clone(), link, deco, of };
-                    v.insert(i + 1, Piece::Soft);
+                    v.insert(i + 1, Piece::Soft { hyphen: false });
                     v.insert(i + 2, Piece::Word { text: tail, w: tw, style, link, deco, of: later(lo + 1) });
-                    n = v.len();
+                    n += 2;
                     continue;
                 }
                 let is_space = matches!(pieces[i], Piece::Space { .. });
                 // Atomic inlines are soft wrap opportunities on both sides (UAX #14 class ID).
                 let is_atomic = matches!(pieces[i], Piece::Atomic { .. });
-                if is_atomic && wraps && !line.is_empty() {
-                    last_break = Some(line.len());
+                if is_atomic && wraps && begun {
+                    // (The margin and padding of elements that begin before it stay with it.)
+                    let starts = line.iter().rev().take_while(|(p, _)| matches!(pieces[*p], Piece::Start { .. })).count();
+                    if starts < line.len() {
+                        last_break = Some(line.len() - starts);
+                    }
                 }
-                if w + pw > avail + 0.01
-                    && !line.is_empty()
+                if w + pw > balanced.unwrap_or(avail).min(avail) + 0.01
+                    && begun
                     && !is_space
                     && let Some(bp) = last_break
                 {
@@ -2003,11 +2372,12 @@ impl<'t> Ctx<'t, '_> {
                     break;
                 }
                 line.push((i, pw));
+                begun = true;
                 w += pw;
                 if let Piece::Space { breakable: true, .. } = pieces[i] {
                     last_break = Some(line.len());
                 }
-                if matches!(pieces[i], Piece::Soft) && wraps {
+                if matches!(pieces[i], Piece::Soft { .. }) && wraps {
                     last_break = Some(line.len());
                 }
                 if is_atomic && wraps {
@@ -2015,29 +2385,52 @@ impl<'t> Ctx<'t, '_> {
                 }
                 i += 1;
             }
+            // A word that was divided at a soft hyphen shows one.
+            if !forced
+                && i < n
+                && let Some(&(pi, _)) = line.last()
+                && matches!(pieces[pi], Piece::Soft { hyphen: true })
+                && let Some(Piece::Word { style, link, deco, .. }) =
+                    line.iter().rev().map(|&(p, _)| &pieces[p]).find(|p| matches!(p, Piece::Word { .. }))
+            {
+                let (style, link, deco) = (style.clone(), *link, *deco);
+                let font = FontSpec::of(&style, self.m);
+                let hw = self.m.width("-", &font);
+                line.push((pieces.len(), hw));
+                w += hw;
+                pieces.to_mut().push(Piece::Word { text: "-".into(), w: hw, style, link, deco, of: None });
+            }
             // Trailing collapsible spaces don't count.
             let mut after = if forced { Join::Break } else { Join::Nothing };
-            while let Some(&(pi, pw)) = line.last() {
-                if matches!(&pieces[pi], Piece::Space { style, .. } if !matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::BreakSpaces))
-                {
-                    line.pop();
-                    w -= pw;
-                    after = after.and(Join::Space);
-                } else {
-                    break;
+            for at in (0..line.len()).rev() {
+                match &pieces[line[at].0] {
+                    Piece::Space { style, .. } if !keeps_spaces(style) => {
+                        w -= line.remove(at).1;
+                        after = after.and(Join::Space);
+                    }
+                    Piece::Out { .. } => {}
+                    _ => break,
                 }
             }
             let cut = match &mut self.clamp {
-                Some(left) => {
-                    *left -= 1;
-                    *left == 0 && pieces[i..n].iter().any(|p| matches!(p, Piece::Word { .. } | Piece::Atomic { .. }))
+                Some(c) => {
+                    c.left -= 1;
+                    c.more |= c.left == 0 && pieces[i..n].iter().any(|p| matches!(p, Piece::Word { .. } | Piece::Atomic { .. }));
+                    c.left == 0 && c.more
                 }
                 None => false,
             };
             if cut || ellipsis && w > avail + 0.5 {
                 w = self.end_in_ellipsis(b, pieces.to_mut(), &mut line, avail);
             }
-            if line.is_empty() {
+            if line.iter().all(|(pi, _)| matches!(pieces[*pi], Piece::Out { .. })) {
+                for (pi, _) in line {
+                    let Piece::Out { idx } = pieces[pi] else { continue };
+                    let child = atomic_box(items, idx);
+                    let x = if child.style.from_line { lx0 + line_indent + avail * line_share(s.text_align) } else { 0.0 };
+                    marked.push(idx);
+                    self.mark(child, (off.0 + x, off.1 + y), &mut around, frag);
+                }
                 if forced {
                     y += strut.line_height;
                 }
@@ -2046,40 +2439,75 @@ impl<'t> Ctx<'t, '_> {
                 continue;
             }
 
-            // Vertical metrics.
+            // Vertical metrics, and how far each piece is above the baseline of the block.
             let (mut max_a, mut max_d) = (strut_a, strut_d);
+            let mut lifts: Vec<Lift> = Vec::with_capacity(line.len());
+            let mut spans = open_spans.clone();
+            // Those that go to the top or the bottom of the line, whatever it is.
+            let mut to_edges: Vec<(usize, f32, bool)> = Vec::new();
+            // The style of the text before and its place: words of one say nothing new.
+            let mut met: Option<(&Arc<ComputedStyle>, f32)> = None;
             for &(pi, _) in &line {
-                let (a, d) = match &pieces[pi] {
-                    Piece::Word { style, .. } | Piece::Space { style, .. } | Piece::Start { style, .. } | Piece::End { style, .. } => {
-                        let f = FontSpec::from_style(style);
+                let (around, at) = spans.last().map_or((s, Lift::NONE), |(s, l)| (&**s, *l));
+                let mut lift = at;
+                match &pieces[pi] {
+                    Piece::Word { style, .. } | Piece::Space { style, .. }
+                        if met.is_some_and(|(s, up)| Arc::ptr_eq(s, style) && up == at.up) => {}
+                    Piece::Word { style, .. } | Piece::Space { style, .. } => {
+                        met = Some((style, at.up));
+                        let f = FontSpec::of(style, self.m);
                         let a = self.m.baseline(&f);
-                        let shift = match style.vertical_align {
-                            VerticalAlign::Super => -style.font_size * 0.4,
-                            VerticalAlign::Sub => style.font_size * 0.2,
-                            _ => 0.0,
-                        };
-                        (a - shift, f.line_height - a + shift)
+                        max_a = max_a.max(a + at.up);
+                        max_d = max_d.max(f.line_height - a - at.up);
+                    }
+                    Piece::Start { style, .. } => {
+                        let f = FontSpec::of(style, self.m);
+                        let a = self.m.baseline(&f);
+                        lift = at.of_span(style, content_w, content_h);
+                        lift.up += self.lift(style, around, (a, f.line_height - a), f.line_height);
+                        max_a = max_a.max(a + lift.up);
+                        max_d = max_d.max(f.line_height - a - lift.up);
+                        spans.push((style.clone(), lift));
+                    }
+                    Piece::End { style, .. } => {
+                        if let Some(pos) = spans.iter().rposition(|(s, _)| Arc::ptr_eq(s, style)) {
+                            spans.remove(pos);
+                        }
                     }
                     Piece::Atomic { idx, .. } => {
                         let (f, mg) = &atomics[idx];
                         let h = f.rect.h + mg.t + mg.b;
                         let ab = atomic_box(items, *idx);
+                        let a = match f.baseline {
+                            // (Only of blocks that cut off what is in them it is the bottom.)
+                            Some(bl) if f.clip.is_none() || matches!(ab.kind, BoxKind::Flex) => mg.t + bl,
+                            _ => h,
+                        };
                         match ab.style.vertical_align {
-                            VerticalAlign::Middle => (h / 2.0 + strut.size * 0.25, h / 2.0 - strut.size * 0.25),
-                            VerticalAlign::Top | VerticalAlign::TextTop => (strut_a, (h - strut_a).max(0.0)),
+                            VerticalAlign::Top => to_edges.push((lifts.len(), h, true)),
+                            VerticalAlign::Bottom => to_edges.push((lifts.len(), h, false)),
                             _ => {
-                                let a = match f.baseline {
-                                    Some(bl) if f.clip.is_none() => mg.t + bl,
-                                    _ => h,
+                                let lh = if matches!(ab.style.vertical_align, VerticalAlign::Raised(l) if l.percent != 0.0) {
+                                    FontSpec::of(&ab.style, self.m).line_height
+                                } else {
+                                    0.0
                                 };
-                                (a, h - a)
+                                lift.up += a + self.lift(&ab.style, around, (a, h - a), lh);
+                                max_a = max_a.max(lift.up);
+                                max_d = max_d.max(h - lift.up);
                             }
                         }
                     }
-                    Piece::Break | Piece::Soft => (0.0, 0.0),
-                };
-                max_a = max_a.max(a);
-                max_d = max_d.max(d);
+                    Piece::Break | Piece::Soft { .. } | Piece::Out { .. } => {}
+                }
+                lifts.push(lift);
+            }
+            for &(_, h, top) in &to_edges {
+                let more = (h - max_a - max_d).max(0.0);
+                if top { max_d += more } else { max_a += more }
+            }
+            for (at, h, top) in to_edges {
+                lifts[at].up = if top { max_a } else { h - max_d };
             }
             let line_h = max_a + max_d;
             let baseline = y + max_a;
@@ -2087,12 +2515,7 @@ impl<'t> Ctx<'t, '_> {
                 first_baseline = Some(off.1 + baseline);
             }
 
-            let align = match s.text_align {
-                TextAlign::Center | TextAlign::WebkitCenter => (avail - w) / 2.0,
-                TextAlign::Right | TextAlign::End => avail - w,
-                _ => 0.0,
-            }
-            .max(0.0);
+            let align = ((avail - w) * line_share(s.text_align)).max(0.0);
             // `justify`: every line but the last (and those ending in a forced break) gets
             // the free space spread over its breakable spaces.
             let justify_extra = if s.text_align == TextAlign::Justify && !forced && i < n && wraps {
@@ -2104,22 +2527,18 @@ impl<'t> Ctx<'t, '_> {
             let mut x = lx0 + line_indent + align;
 
             // Spans continuing from the previous line start at the line's left edge.
-            let mut span_starts: Vec<(Arc<ComputedStyle>, f32)> = open_spans.iter().map(|s| (s.clone(), x)).collect();
+            let mut span_starts: Vec<(Arc<ComputedStyle>, f32, Lift, bool)> =
+                open_spans.iter().map(|(s, l)| (s.clone(), x, *l, false)).collect();
             // Merge words/spaces of the same style and link into one text item.
             let mut run: Run = None;
             let flush = |run: &mut Run, texts: &mut Vec<Item>, m: &mut dyn TextMeasurer, next: &mut Join| {
-                if let Some(Running { text, x: rx, w: rw, style, link, deco, of, jumps, before, .. }) = run.take() {
+                if let Some(Running { text, x: rx, w: rw, style, link, deco, of, jumps, before, lift, .. }) = run.take() {
                     if style.visibility != Visibility::Visible {
                         *next = before.and(Join::Space);
                         return;
                     }
-                    let font = FontSpec::from_style(&style);
+                    let font = FontSpec::of(&style, m);
                     let a = m.baseline(&font);
-                    let shift = match style.vertical_align {
-                        VerticalAlign::Super => -style.font_size * 0.4,
-                        VerticalAlign::Sub => style.font_size * 0.2,
-                        _ => 0.0,
-                    };
                     let shown = text.trim_end();
                     *next = if shown.is_empty() { before } else { Join::Nothing };
                     if shown.len() < text.len() {
@@ -2130,22 +2549,22 @@ impl<'t> Ctx<'t, '_> {
                         return;
                     }
                     texts.push(Item::Text {
-                        x: off.0 + rx,
-                        y: off.1 + baseline - a + shift,
+                        x: off.0 + rx + lift.by.0,
+                        y: off.1 + baseline - a - lift.up + lift.by.1,
                         width: rw,
                         text,
                         font,
-                        color: style.color,
+                        color: lift.fade(style.text_color()),
                         baseline: a,
-                        decoration: deco.0,
-                        decoration_color: deco.1,
+                        deco: Deco { color: lift.fade(deco.color), ..deco },
+                        look: TextPaint::of(&style, lift.opacity),
                         link,
                         source: of.map(|(node, at)| Source::new(node, at, jumps)),
                         before,
                     });
                 }
             };
-            let begin = |x: f32, style: &Arc<ComputedStyle>, link: &Hit, deco: &(u8, Rgba), of: &Of, before: Join| Running {
+            let begin = |x: f32, style: &Arc<ComputedStyle>, link: &Hit, deco: &Deco, of: &Of, before: Join, lift: Lift| Running {
                 text: String::new(),
                 chars: 0,
                 x,
@@ -2156,9 +2575,21 @@ impl<'t> Ctx<'t, '_> {
                 of: *of,
                 jumps: Vec::new(),
                 before,
+                lift,
             };
-            for &(pi, pw) in &line {
+            let mut begun = false;
+            for (&(pi, pw), &lift) in line.iter().zip(&lifts) {
                 match &pieces[pi] {
+                    Piece::Out { idx } => {
+                        let child = atomic_box(items, *idx);
+                        // (A block would be below what is there of the line.)
+                        let at = match child.style.from_line {
+                            true => (x + lift.by.0, y + lift.by.1),
+                            false => (0.0, if begun { y + line_h } else { y }),
+                        };
+                        marked.push(*idx);
+                        self.mark(child, (off.0 + at.0, off.1 + at.1), &mut around, frag);
+                    }
                     // Justified spaces end the run, so each word is placed on its own.
                     Piece::Space { breakable: true, .. } if justify_extra > 0.0 => {
                         flush(&mut run, &mut texts, self.m, &mut before);
@@ -2168,7 +2599,7 @@ impl<'t> Ctx<'t, '_> {
                     p @ (Piece::Word { style, link, deco, of, .. } | Piece::Space { style, link, deco, of, .. }) => {
                         if !run.as_ref().is_some_and(|r| r.goes_on(style, link, of)) {
                             flush(&mut run, &mut texts, self.m, &mut before);
-                            run = Some(begin(x, style, link, deco, of, before));
+                            run = Some(begin(x, style, link, deco, of, before, lift));
                         }
                         let text = if let Piece::Word { text, .. } = p { text } else { " " };
                         run.as_mut().expect("just made").add(text, pw, *of);
@@ -2177,326 +2608,78 @@ impl<'t> Ctx<'t, '_> {
                         flush(&mut run, &mut texts, self.m, &mut before);
                         before = before.and(Join::Object);
                         if let Some((mut f, mg)) = atomics.remove(idx) {
-                            let h = f.rect.h + mg.t + mg.b;
-                            let ab = atomic_box(items, *idx);
-                            let a = match ab.style.vertical_align {
-                                VerticalAlign::Middle => h / 2.0 + strut.size * 0.25,
-                                VerticalAlign::Top | VerticalAlign::TextTop => max_a,
-                                _ => match f.baseline {
-                                    Some(bl) if f.clip.is_none() => mg.t + bl,
-                                    _ => h,
-                                },
-                            };
-                            f.rect.x = off.0 + x + mg.l;
-                            f.rect.y = off.1 + baseline - a + mg.t;
+                            f.rect.x = off.0 + x + mg.l + lift.by.0;
+                            f.rect.y = off.1 + baseline - lift.up + mg.t + lift.by.1;
+                            f.opacity *= lift.opacity;
                             frag.inside().children.push(f);
                         }
                     }
                     Piece::Start { style, .. } => {
                         flush(&mut run, &mut texts, self.m, &mut before);
-                        span_starts.push((style.clone(), x));
-                        open_spans.push(style.clone());
+                        let start = x + margins(style, content_w).l;
+                        span_starts.push((style.clone(), start, lift, true));
+                        open_spans.push((style.clone(), lift));
+                        if has_marks && style.position != Position::Static {
+                            let edge = self.span_edge(style, start + style.border_width.left, baseline, lift, off);
+                            around.push(Around { style: style.clone(), rect: edge, pending: Vec::new() });
+                        }
                     }
                     Piece::End { style, .. } => {
                         flush(&mut run, &mut texts, self.m, &mut before);
-                        if let Some(pos) = span_starts.iter().rposition(|(s, _)| Arc::ptr_eq(s, style)) {
-                            let (ss, sx) = span_starts.remove(pos);
-                            span_rect(&ss, sx, x + pw, baseline, off, &mut bgs, &mut rings);
+                        if let Some(pos) = span_starts.iter().rposition(|(s, ..)| Arc::ptr_eq(s, style)) {
+                            let (ss, sx, lift, starts) = span_starts.remove(pos);
+                            let end = x + pw - margins(style, content_w).r;
+                            self.span_box(&ss, (sx, end), (starts, true), baseline, lift, off, &mut bgs, &mut rings);
+                            if let Some(at) = around.iter().rposition(|a| Arc::ptr_eq(&a.style, style)) {
+                                let mut a = around.remove(at);
+                                let edge = self.span_edge(style, end - style.border_width.right, baseline, lift, off);
+                                (a.rect.w, a.rect.h) = ((edge.x - a.rect.x).max(0.0), (edge.bottom() - a.rect.y).max(0.0));
+                                self.absolutes(a.pending, a.rect, frag);
+                            }
                         }
-                        if let Some(pos) = open_spans.iter().rposition(|s| Arc::ptr_eq(s, style)) {
+                        if let Some(pos) = open_spans.iter().rposition(|(s, _)| Arc::ptr_eq(s, style)) {
                             open_spans.remove(pos);
                         }
                     }
-                    Piece::Break | Piece::Soft => {}
+                    Piece::Break | Piece::Soft { .. } => {}
                 }
+                begun |= pw > 0.0;
                 x += pw;
             }
             flush(&mut run, &mut texts, self.m, &mut before);
             before = before.and(after);
             // Spans still open at the end of the line paint up to here.
-            for (ss, sx) in span_starts {
-                span_rect(&ss, sx, x, baseline, off, &mut bgs, &mut rings);
+            for (ss, sx, lift, starts) in span_starts {
+                self.span_box(&ss, (sx, x), (starts, false), baseline, lift, off, &mut bgs, &mut rings);
             }
             y += line_h;
+            if let Some(c) = &mut self.clamp
+                && c.left == 0
+            {
+                c.end = origin.1 + y;
+            }
             first_line = false;
+        }
+        // What is out of flow in lines that aren't shown, or in elements that don't end.
+        for p in pieces.iter().filter(|_| has_marks) {
+            if let Piece::Out { idx } = p
+                && !marked.contains(idx)
+            {
+                self.defer_absolute(
+                    atomic_box(items, *idx),
+                    StaticPosition { of: atomic_box(items, *idx).order, rect: Rect::new(off.0, off.1 + y, 0.0, 0.0), align: (0.0, 0.0) },
+                    frag,
+                );
+            }
+        }
+        for a in around {
+            self.absolutes(a.pending, a.rect, frag);
         }
         // Backgrounds of inline elements go under all text.
         frag.inside().items.extend(bgs);
         frag.inside().items.extend(texts);
         frag.inside().items.extend(rings);
         (y, first_baseline)
-    }
-
-    // ---- flexbox -----------------------------------------------------------------------
-
-    fn flex(&mut self, b: &'t LayoutBox, content_w: f32, spec_h: Option<f32>, off: (f32, f32), frag: &mut Fragment) -> f32 {
-        let s = &*b.style;
-        let mut items: Vec<&'t LayoutBox> = Vec::new();
-        for c in &b.children {
-            if c.is_out_of_flow() {
-                continue;
-            }
-            items.push(c);
-        }
-        items.sort_by_key(|c| c.style.order);
-        let row = matches!(s.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
-        let reverse = matches!(s.flex_direction, FlexDirection::RowReverse | FlexDirection::ColumnReverse);
-        let col_gap = gap(s.column_gap).resolve(content_w);
-        let row_gap = gap(s.row_gap).resolve(spec_h.unwrap_or(0.0));
-        let wrap = s.flex_wrap != FlexWrap::Nowrap;
-
-        if row {
-            // Hypothetical main sizes.
-            struct It<'a> {
-                b: &'a LayoutBox,
-                mg: Margins,
-                hyp: f32,
-                min: f32,
-                max: f32,
-                target: f32,
-            }
-            let by_line = |c: &LayoutBox, mg: &Margins| {
-                let align = match c.style.align_self {
-                    Alignment::Auto => s.align_items,
-                    a => a,
-                };
-                let h = spec_h.filter(|_| !wrap && c.style.height.is_auto() && !mg.auto_t && !mg.auto_b)?;
-                let stretched = matches!(align, Alignment::Normal | Alignment::Stretch);
-                stretched.then(|| width_by_ratio(c, clamp_height(&c.style, h - mg.t - mg.b, content_w, spec_h), content_w))?
-            };
-            let mut its: Vec<It> = Vec::new();
-            for c in items {
-                let mg = margins(&c.style, content_w);
-                let (imin, imax) = self.intrinsic(c);
-                let by_height = width_by_height(c, content_w, spec_h);
-                let basis = match self.width_of(c, c.style.flex_basis, content_w) {
-                    Some(w) => w,
-                    None => match c.style.width.lp() {
-                        Some(w) => border_box_width(&c.style, w, content_w),
-                        // By its `aspect-ratio`, from the height it has or will be stretched to.
-                        None => by_height.or_else(|| by_line(c, &mg)).unwrap_or(imax),
-                    },
-                };
-                let min = match self.width_of(c, c.style.min_width, content_w) {
-                    Some(w) => w,
-                    None if !scrolls(c.style.overflow_x) => {
-                        // Automatic minimum size: the smaller of the specified width and the
-                        // min-content width of the contents (not the item's own width).
-                        let fixed = c.style.width.lp().is_some_and(|w| w.percent == 0.0) || c.style.aspect_ratio.ratio.is_some();
-                        let content = if fixed { self.content_intrinsic(c).0 } else { imin };
-                        // (A picture's own size counts for no more than its height makes of it.)
-                        let content = content.min(by_height.filter(|_| matches!(c.kind, BoxKind::Replaced(_))).unwrap_or(f32::MAX));
-                        content.min(c.style.width.lp().map_or(f32::MAX, |w| border_box_width(&c.style, w, content_w)))
-                    }
-                    None => 0.0,
-                };
-                let max = self.width_of(c, c.style.max_width, content_w).unwrap_or(f32::MAX);
-                let hyp = basis.min(max).max(min);
-                its.push(It { b: c, mg, hyp, min, max, target: hyp });
-            }
-            // Line breaking.
-            let mut lines: Vec<std::ops::Range<usize>> = Vec::new();
-            let mut start = 0;
-            let mut used = 0.0;
-            for (k, it) in its.iter().enumerate() {
-                let outer = it.hyp + it.mg.l + it.mg.r;
-                if wrap && k > start && used + col_gap + outer > content_w {
-                    lines.push(start..k);
-                    start = k;
-                    used = 0.0;
-                }
-                used += if k > start { col_gap } else { 0.0 } + outer;
-            }
-            if start < its.len() {
-                lines.push(start..its.len());
-            }
-            let single_line = lines.len() == 1;
-            let mut y = 0.0;
-            // Each line's children (by index in `frag.children`), for `align-content`.
-            let mut line_children: Vec<std::ops::Range<usize>> = Vec::new();
-            for (li, range) in lines.iter().enumerate() {
-                let gaps = col_gap * (range.len().saturating_sub(1)) as f32;
-                let sum: f32 = its[range.clone()].iter().map(|i| i.hyp + i.mg.l + i.mg.r).sum();
-                let free = content_w - sum - gaps;
-                // Resolve flexible lengths (one pass, then clamp).
-                if free > 0.0 {
-                    let grow: f32 = its[range.clone()].iter().map(|i| i.b.style.flex_grow).sum();
-                    for it in &mut its[range.clone()] {
-                        it.target =
-                            if grow > 0.0 { (it.hyp + free * it.b.style.flex_grow / grow.max(1.0).max(grow)).min(it.max) } else { it.hyp };
-                        if grow > 0.0 && grow < 1.0 {
-                            it.target = (it.hyp + free * it.b.style.flex_grow).min(it.max);
-                        }
-                    }
-                } else if free < 0.0 {
-                    let scaled: f32 = its[range.clone()].iter().map(|i| i.b.style.flex_shrink * i.hyp).sum();
-                    for it in &mut its[range.clone()] {
-                        it.target =
-                            if scaled > 0.0 { (it.hyp + free * it.b.style.flex_shrink * it.hyp / scaled).max(it.min) } else { it.hyp };
-                    }
-                }
-                // Lay out items at their main sizes.
-                let mut frags: Vec<Fragment> = Vec::new();
-                let mut cross = 0.0f32;
-                let stretches = |b: &LayoutBox, mg: &Margins| {
-                    let align = match b.style.align_self {
-                        Alignment::Auto => s.align_items,
-                        a => a,
-                    };
-                    matches!(align, Alignment::Normal | Alignment::Stretch) && b.style.height.is_auto() && !mg.auto_t && !mg.auto_b
-                };
-                for it in &its[range.clone()] {
-                    let w = Some(it.target.max(0.0));
-                    let f = match spec_h.filter(|_| single_line && takes_height(it.b) && stretches(it.b, &it.mg)) {
-                        Some(h) => {
-                            let h = clamp_height(&it.b.style, h - it.mg.t - it.mg.b, content_w, spec_h);
-                            self.block_at_height(it.b, (content_w, spec_h), w, h)
-                        }
-                        None => self.block(it.b, content_w, spec_h, &mut Bfc::default(), (0.0, 0.0), w, false),
-                    };
-                    cross = cross.max(f.rect.h + it.mg.t + it.mg.b);
-                    frags.push(f);
-                }
-                if single_line && let Some(h) = spec_h {
-                    cross = h;
-                }
-                // Main-axis placement: auto margins first, then justify-content.
-                let used: f32 = frags.iter().zip(&its[range.clone()]).map(|(f, i)| f.rect.w + i.mg.l + i.mg.r).sum::<f32>() + gaps;
-                // Negative when the items overflow: centred ones do so on both sides.
-                let mut free = content_w - used;
-                let autos: usize = its[range.clone()].iter().map(|i| i.mg.auto_l as usize + i.mg.auto_r as usize).sum();
-                let auto_share = if autos > 0 { free.max(0.0) / autos as f32 } else { 0.0 };
-                if autos > 0 && free > 0.0 {
-                    free = 0.0;
-                }
-                let (mut x, between) = distribute(s.justify_content, free, frags.len());
-                for (f, it) in frags.iter_mut().zip(&its[range.clone()]) {
-                    x += it.mg.l + if it.mg.auto_l { auto_share } else { 0.0 };
-                    let align = match it.b.style.align_self {
-                        Alignment::Auto => s.align_items,
-                        a => a,
-                    };
-                    let item_cross = f.rect.h + it.mg.t + it.mg.b;
-                    let cy = match align {
-                        Alignment::Center => (cross - item_cross) / 2.0,
-                        Alignment::FlexEnd | Alignment::End | Alignment::SelfEnd => cross - item_cross,
-                        // Laid out at this height already.
-                        _ if single_line && spec_h.is_some() && takes_height(it.b) && stretches(it.b, &it.mg) => 0.0,
-                        _ if stretches(it.b, &it.mg) => {
-                            let h = clamp_height(&it.b.style, cross - it.mg.t - it.mg.b, content_w, spec_h);
-                            self.set_height(it.b, (content_w, spec_h), Some(it.target.max(0.0)), f, h);
-                            0.0
-                        }
-                        _ => 0.0,
-                    };
-                    let fx = if reverse { content_w - x - f.rect.w } else { x };
-                    f.rect.x = off.0 + fx;
-                    f.rect.y = off.1 + y + it.mg.t + cy;
-                    x += f.rect.w + it.mg.r + if it.mg.auto_r { auto_share } else { 0.0 } + col_gap + between;
-                    if frag.baseline.is_none() {
-                        frag.baseline = f.baseline.map(|bl| f.rect.y + bl);
-                    }
-                }
-                let first_child = frag.children().len();
-                frag.inside().children.extend(frags);
-                line_children.push(first_child..frag.children().len());
-                y += cross;
-                if li + 1 < lines.len() {
-                    y += row_gap;
-                }
-            }
-            // align-content: distribute a definite height's free space among the lines.
-            if let Some(h) = spec_h
-                && line_children.len() > 1
-                && h > y
-            {
-                let (free, k) = (h - y, line_children.len() as f32);
-                let (start, between) = match s.align_content {
-                    Alignment::Center => (free / 2.0, 0.0),
-                    Alignment::FlexEnd | Alignment::End => (free, 0.0),
-                    Alignment::SpaceBetween => (0.0, free / (k - 1.0)),
-                    Alignment::SpaceAround => (free / (2.0 * k), free / k),
-                    Alignment::SpaceEvenly => (free / (k + 1.0), free / (k + 1.0)),
-                    _ => (0.0, 0.0),
-                };
-                for (li, range) in line_children.into_iter().enumerate() {
-                    let dy = start + between * li as f32;
-                    for c in &mut frag.inside().children[range] {
-                        c.rect.y += dy;
-                    }
-                }
-            }
-            y
-        } else {
-            // Column direction.
-            let mut frags: Vec<(Fragment, Margins, &'t LayoutBox)> = Vec::new();
-            let mut flexible: Vec<Flexible> = Vec::new();
-            for c in items {
-                let mg = margins(&c.style, content_w);
-                let align = match c.style.align_self {
-                    Alignment::Auto => s.align_items,
-                    a => a,
-                };
-                let stretch =
-                    matches!(align, Alignment::Normal | Alignment::Stretch) && c.style.width.is_auto() && !mg.auto_l && !mg.auto_r;
-                let w = if stretch {
-                    (content_w - mg.l - mg.r).max(0.0)
-                } else {
-                    self.shrink_to_fit(c, (content_w - mg.l - mg.r).max(0.0), (content_w, spec_h))
-                };
-                let f = self.block(c, content_w, spec_h, &mut Bfc::default(), (0.0, 0.0), Some(w), false);
-                let st = &c.style;
-                let outer = |l: LPA| definite(l, spec_h).map(|h| border_box_height(st, h, content_w));
-                // The automatic minimum is the content's height; an item with a height of
-                // its own keeps that (its content isn't measured apart).
-                let min = outer(st.min_height).unwrap_or(if scrolls(st.overflow_y) { 0.0 } else { f.rect.h });
-                flexible.push(Flexible {
-                    base: outer(st.flex_basis).filter(|_| spec_h.is_some()).unwrap_or(f.rect.h),
-                    min,
-                    max: outer(st.max_height.map_or(LPA::Auto, LPA::Lp)).unwrap_or(f32::MAX).max(min),
-                    grow: st.flex_grow,
-                    shrink: st.flex_shrink,
-                });
-                frags.push((f, mg, c));
-            }
-            let gaps = row_gap * frags.len().saturating_sub(1) as f32;
-            if let Some(h) = spec_h {
-                let around: f32 = frags.iter().map(|(_, mg, _)| mg.t + mg.b).sum();
-                for ((f, _, c), size) in frags.iter_mut().zip(flex_sizes(&flexible, h - gaps - around)) {
-                    let w = f.rect.w;
-                    self.set_height(c, (content_w, spec_h), Some(w), f, size);
-                }
-            }
-            let sum: f32 = frags.iter().map(|(f, mg, _)| f.rect.h + mg.t + mg.b).sum::<f32>() + gaps;
-            let free = spec_h.map_or(0.0, |h| h - sum);
-            let (mut y, between) = distribute(s.justify_content, free, frags.len());
-            for (mut f, mg, c) in frags {
-                let align = match c.style.align_self {
-                    Alignment::Auto => s.align_items,
-                    a => a,
-                };
-                let spare = content_w - f.rect.w - mg.l - mg.r;
-                let x = if mg.auto_l && mg.auto_r {
-                    mg.l + spare.max(0.0) / 2.0
-                } else {
-                    match align {
-                        Alignment::Center => mg.l + spare / 2.0,
-                        Alignment::FlexEnd | Alignment::End | Alignment::SelfEnd => mg.l + spare,
-                        _ => mg.l,
-                    }
-                };
-                y += mg.t;
-                f.rect.x = off.0 + x;
-                f.rect.y = off.1 + y;
-                y += f.rect.h + mg.b + row_gap + between;
-                if frag.baseline.is_none() {
-                    frag.baseline = f.baseline.map(|bl| f.rect.y + bl);
-                }
-                frag.inside().children.push(f);
-            }
-            let content = (y - row_gap - between).max(0.0);
-            spec_h.unwrap_or(content)
-        }
     }
 
     // ---- tables ------------------------------------------------------------------------
@@ -2541,52 +2724,36 @@ impl<'t> Ctx<'t, '_> {
         (rows, captions)
     }
 
-    /// Places cells on the table grid: each takes the first column not covered by a
-    /// `rowspan` from a row above. Returns the slots and the column count.
+    /// Places cells on the table grid. Returns the slots and the column count.
     fn table_slots(&self, rows: &[(&'t LayoutBox, Vec<&'t LayoutBox>)]) -> (Vec<Slot<'t>>, usize) {
-        let nrows = rows.len();
-        // The first row below the cells above, for each column.
-        let mut free_from: Vec<usize> = Vec::new();
-        let mut slots = Vec::new();
-        let mut ncols = 0;
-        for (r, (_, cells)) in rows.iter().enumerate() {
-            let mut col = 0;
-            for &cell in cells {
-                while free_from.get(col).is_some_and(|&row| row > r) {
-                    col += 1;
-                }
-                col = col.min(MAX_COLUMNS - 1);
-                let colspan = cell.attrs.colspan.min(MAX_COLUMNS - col);
-                let rowspan = match cell.attrs.rowspan {
-                    0 => nrows - r,
-                    n => n.min(nrows - r),
-                }
-                .max(1);
-                free_from.resize(free_from.len().max(col + colspan), 0);
-                free_from[col..col + colspan].iter_mut().for_each(|row| *row = (*row).max(r + rowspan));
-                slots.push(Slot { cell, row: r, col, colspan, rowspan });
-                col += colspan;
-                ncols = ncols.max(col);
-            }
-        }
-        (slots, ncols)
+        let spans: Vec<Vec<_>> = rows.iter().map(|(_, c)| c.iter().map(|c| (c.attrs.colspan, c.attrs.rowspan)).collect()).collect();
+        let (places, ncols) = crate::collapse::places(&spans);
+        let cells = rows.iter().flat_map(|(_, cells)| cells.iter().copied());
+        let slot = |(cell, p): (_, crate::collapse::Place)| Slot { cell, row: p.row, col: p.col, colspan: p.cols, rowspan: p.rows };
+        (cells.zip(places).map(slot).collect(), ncols)
     }
 
-    /// Column min/max widths (border-box, without spacing).
-    fn table_columns(&mut self, slots: &[Slot<'t>], ncols: usize) -> (Vec<f32>, Vec<f32>) {
+    /// Column min/max widths (border-box, without spacing), and what they are told to be.
+    fn table_columns(&mut self, slots: &[Slot<'t>], ncols: usize) -> (Vec<f32>, Vec<f32>, Vec<Told>) {
         let mut mins = vec![0.0f32; ncols];
         let mut maxs = vec![0.0f32; ncols];
+        let mut told = vec![Told::Nothing; ncols];
         let mut spanning = Vec::new();
         for sl in slots {
             let c = sl.cell;
             let (mut mn, mut mx) = self.intrinsic(c);
-            if let Some(w) = c.style.width.lp().filter(|w| w.percent == 0.0) {
-                let w = border_box_width(&c.style, w, 0.0);
-                // A fixed cell width is a floor for both, as in browsers.
-                mn = mn.max(w.min(mn.max(w)));
-                mx = w.max(mn);
+            let mut says = Told::Nothing;
+            if let Some(w) = c.style.width.lp() {
+                says = if w.percent > 0.0 { Told::Share((w.percent / 100.0).min(1.0)) } else { Told::Width };
+                if w.percent == 0.0 {
+                    // It is never narrower than its longest word, whatever it says.
+                    mn = self.content_intrinsic(c).0;
+                    mn = self.clamp_intrinsic_width(c, mn);
+                    mx = border_box_width(&c.style, w, 0.0).max(mn);
+                }
             }
             if sl.colspan == 1 {
+                told[sl.col] = told[sl.col].with(says);
                 mins[sl.col] = mins[sl.col].max(mn);
                 maxs[sl.col] = maxs[sl.col].max(mx);
             } else {
@@ -2612,7 +2779,71 @@ impl<'t> Ctx<'t, '_> {
         for i in 0..ncols {
             maxs[i] = maxs[i].max(mins[i]);
         }
-        (mins, maxs)
+        // All shares together are no more than everything.
+        let mut left = 1.0;
+        for t in &mut told {
+            if let Told::Share(p) = t {
+                *p = p.min(left);
+                left -= *p;
+            }
+        }
+        (mins, maxs, told)
+    }
+
+    /// How wide columns want to be together: wide enough for each share to hold its column.
+    fn columns_wish(maxs: &[f32], told: &[Told]) -> f32 {
+        let (mut wish, mut rest, mut shares) = (maxs.iter().sum::<f32>(), 0.0, 0.0);
+        for (max, t) in maxs.iter().zip(told) {
+            match t {
+                Told::Share(p) => {
+                    shares += p;
+                    wish = wish.max(max / p.max(0.001));
+                }
+                _ => rest += max,
+            }
+        }
+        if rest > 0.0 && shares > 0.0 { wish.max(rest / (1.0 - shares).max(0.001)) } else { wish }.min(MAX_WISH)
+    }
+
+    /// Shares `target` px among columns (CSS Tables 3 §4.5.2): each gets what it needs at
+    /// least, then shares get what they say, then those told a width have it, then the others
+    /// what they want; what is left goes to those told nothing.
+    fn sized_columns(mins: &[f32], maxs: &[f32], told: &[Told], target: f32) -> Vec<f32> {
+        let guess = |k: usize| -> Vec<f32> {
+            let of = |i: usize| match told[i] {
+                Told::Share(p) if k >= 1 => (p * target).max(mins[i]),
+                Told::Width if k >= 2 => maxs[i],
+                Told::Nothing if k >= 3 => maxs[i],
+                _ => mins[i],
+            };
+            (0..mins.len()).map(of).collect()
+        };
+        let sum = |v: &[f32]| v.iter().sum::<f32>();
+        let mut low = guess(0);
+        if sum(&low) >= target {
+            return low;
+        }
+        for k in 1..=3 {
+            let high = guess(k);
+            let (a, b) = (sum(&low), sum(&high));
+            if b >= target {
+                let part = (target - a) / (b - a).max(0.001);
+                return low.iter().zip(&high).map(|(l, h)| l + (h - l) * part).collect();
+            }
+            low = high;
+        }
+        let free = target - sum(&low);
+        for kind in [Told::Nothing, Told::Width, Told::Share(0.0)] {
+            let takes: Vec<f32> = (0..low.len())
+                .map(|i| if std::mem::discriminant(&told[i]) == std::mem::discriminant(&kind) { maxs[i] } else { 0.0 })
+                .collect();
+            let all = sum(&takes);
+            if all > 0.0 {
+                return low.iter().zip(&takes).map(|(l, t)| l + free * t / all).collect();
+            }
+        }
+        // Nothing in any of them.
+        low.iter().map(|l| l + free / mins.len() as f32).collect()
     }
 
     /// The widths of `table-layout: fixed` columns in `target` px: from the `<col>`s, then
@@ -2662,14 +2893,12 @@ impl<'t> Ctx<'t, '_> {
     fn table(&mut self, b: &'t LayoutBox, cb_w: f32, avail_w: f32, width_fixed: bool, off: (f32, f32), frag: &mut Fragment) -> (f32, f32) {
         let s = &*b.style;
         let (rows, captions) = Self::table_rows(b);
-        // Collapsed borders: no spacing, and neighbouring cells share one border.
+        // Collapsed borders: no spacing. (Whose they are is known already.)
         let collapse = s.border_collapse;
         let spacing = if collapse { 0.0 } else { s.border_spacing };
         let (slots, ncols) = self.table_slots(&rows);
-        let (mins, maxs) = self.table_columns(&slots, ncols);
+        let (mins, maxs, told) = self.table_columns(&slots, ncols);
         let spacing_total = spacing * (ncols as f32 + 1.0);
-        let sum_min: f32 = mins.iter().sum();
-        let sum_max: f32 = maxs.iter().sum();
         let bdpd = border(s).h() + padding(s, cb_w).h();
         let avail = if width_fixed { avail_w } else { (cb_w - bdpd - margins(s, cb_w).l - margins(s, cb_w).r).max(0.0) };
         let target = (avail - spacing_total).max(0.0);
@@ -2677,19 +2906,9 @@ impl<'t> Ctx<'t, '_> {
             Vec::new()
         } else if s.table_layout_fixed && s.width.lp().is_some() {
             self.fixed_columns(b, &slots, ncols, target)
-        } else if sum_max <= target {
-            if width_fixed && sum_max > 0.0 {
-                maxs.iter().map(|m| m + (target - sum_max) * m / sum_max).collect()
-            } else if width_fixed {
-                vec![target / ncols as f32; ncols]
-            } else {
-                maxs.clone()
-            }
-        } else if sum_min < target {
-            let k = (target - sum_min) / (sum_max - sum_min).max(0.001);
-            mins.iter().zip(&maxs).map(|(mn, mx)| mn + (mx - mn) * k).collect()
         } else {
-            mins.clone()
+            let wish = if width_fixed { target } else { target.min(Self::columns_wish(&maxs, &told)) };
+            Self::sized_columns(&mins, &maxs, &told, wish)
         };
         let mut table_w = cols.iter().sum::<f32>() + if ncols > 0 { spacing_total } else { 0.0 };
         let caption_w = self.captions_width(&captions) - bdpd;
@@ -2733,15 +2952,6 @@ impl<'t> Ctx<'t, '_> {
             if let Some(h) = definite(sl.cell.style.height, None) {
                 f.rect.h = f.rect.h.max(border_box_height(&sl.cell.style, h, content_w));
             }
-            if collapse && let Some(bd) = &mut f.border {
-                // The cell above / to the left already drew the shared border.
-                if sl.row > 0 {
-                    bd.widths[0] = 0.0;
-                }
-                if sl.col > 0 {
-                    bd.widths[3] = 0.0;
-                }
-            }
             cell_frags.push(f);
         }
         // Row heights: single-row cells first, then spanning cells extend their last row.
@@ -2761,10 +2971,15 @@ impl<'t> Ctx<'t, '_> {
             }
         }
         let mut row_y = Vec::with_capacity(rows.len());
+        // The backgrounds of groups, for their rows.
+        let groups = b.children.iter().map(|g| (g, g.style.background())).filter(|g| g.1.a > 0);
+        let behind: HashMap<_, _> = groups.flat_map(|(g, bg)| g.children.iter().map(move |r| (std::ptr::from_ref(r), bg))).collect();
         for (r, (row, _)) in rows.iter().enumerate() {
             row_y.push(y);
-            if !std::ptr::eq(*row, b) {
-                let bg = row.style.background();
+            // What is behind the cells: that of the group they are in, then that of the row.
+            let row = Some(*row).filter(|row| !std::ptr::eq(*row, b));
+            let group = row.and_then(|row| behind.get(&std::ptr::from_ref(row)));
+            for bg in group.copied().into_iter().chain(row.map(|b| b.style.background())) {
                 if bg.a > 0 {
                     frag.inside().items.push(Item::Rect {
                         rect: Rect::new(off.0 + spacing, off.1 + y, content_w - 2.0 * spacing, row_h[r]),
@@ -2816,15 +3031,36 @@ impl<'t> Ctx<'t, '_> {
 
     // ---- intrinsic sizes ---------------------------------------------------------------
 
+    /// [`Ctx::intrinsic`] of a box in one of a known height: that decides how wide a
+    /// picture with `height: 100%` is.
+    fn intrinsic_in(&mut self, b: &'t LayoutBox, tall: Tall) -> (f32, f32) {
+        let was = std::mem::replace(&mut self.tall, tall);
+        let counts = self.tall_counts;
+        let result = self.intrinsic(b);
+        (self.tall, self.tall_counts) = (was, counts);
+        result
+    }
+
     /// (min-content, max-content) border-box widths.
     fn intrinsic(&mut self, b: &'t LayoutBox) -> (f32, f32) {
-        if let Some(v) = self.memos[b.order as usize].intrinsic {
+        let memo = &self.memos[b.order as usize];
+        if let Some(v) = memo.intrinsic
+            && memo.intrinsic_at.is_none_or(|at| at == self.tall)
+        {
+            self.tall_counts |= memo.intrinsic_at.is_some();
             return v;
         }
+        let counted = std::mem::take(&mut self.tall_counts);
         let s = &*b.style;
+        let percent = |l: LPA| l.lp().is_some_and(|l| l.percent != 0.0);
         let fixed = s.width.lp().filter(|w| w.percent == 0.0).map(|w| border_box_width(s, w, 0.0));
-        let fixed = fixed.or_else(|| width_by_height(b, 0.0, None));
+        let fixed = fixed.or_else(|| {
+            self.tall_counts |= follows_height(s, false);
+            width_by_height(b, 0.0, self.tall.around)
+        });
         let result = match fixed {
+            // (A picture gives way to a `max-width` in percent.)
+            Some(w) if matches!(b.kind, BoxKind::Replaced(_)) && percent(s.max_width) => (0.0, w),
             Some(w) => (w, w),
             None => {
                 let (min, max) = self.content_intrinsic(b);
@@ -2836,13 +3072,34 @@ impl<'t> Ctx<'t, '_> {
             }
         };
         let result = (self.clamp_intrinsic_width(b, result.0), self.clamp_intrinsic_width(b, result.1));
-        self.memos[b.order as usize].intrinsic = Some(result);
+        let memo = &mut self.memos[b.order as usize];
+        (memo.intrinsic, memo.intrinsic_at) = (Some(result), self.tall_counts.then_some(self.tall));
+        self.tall_counts |= counted;
         result
     }
 
     /// The min- and max-content widths of a box's contents plus its padding and border,
     /// whatever its own `width` says (a flex item's automatic minimum size needs this).
     fn content_intrinsic(&mut self, b: &'t LayoutBox) -> (f32, f32) {
+        let s = &*b.style;
+        // How high the containing block of its content is, and whether that comes from around.
+        let (tall, counted) = (self.tall, std::mem::take(&mut self.tall_counts));
+        let (height, follows) = if b.node.is_none() && s.height.is_auto() && tall.own.is_none() {
+            (tall.around, true)
+        } else {
+            let own = definite(s.height, tall.around).map(|h| clamp_height(s, border_box_height(s, h, 0.0), 0.0, tall.around));
+            let edges = border(s).v() + padding(s, 0.0).v();
+            (own.or(tall.own).map(|h| (h - edges).max(0.0)), follows_height(s, false) || tall.own.is_some())
+        };
+        self.tall = Tall { around: height, own: None };
+        let result = self.content_intrinsic_at(b, height);
+        self.tall = tall;
+        self.tall_counts = counted || self.tall_counts && follows;
+        result
+    }
+
+    /// The same with `height` for the containing block of its content.
+    fn content_intrinsic_at(&mut self, b: &'t LayoutBox, height: Option<f32>) -> (f32, f32) {
         let s = &*b.style;
         let edges = border(s).h() + s.padding.left.px + s.padding.right.px;
         if contained(b) != ContainerType::Normal {
@@ -2853,12 +3110,14 @@ impl<'t> Ctx<'t, '_> {
                 // A replaced element sized in percent is "compressible" (CSS Sizing 3 §5.2.2):
                 // its min-content contribution is 0, so a flex item holding a `width: 100%` icon
                 // can shrink to its container (YouTube's 24 px icon boxes in 12 px badges).
+                BoxKind::Replaced(Replaced::Image { fills: true, .. }) => (0.0, 0.0),
                 BoxKind::Replaced(Replaced::Image { width, .. })
                     if s.width.lp().is_some_and(|w| w.percent != 0.0) || s.max_width.lp().is_some_and(|m| m.percent != 0.0) =>
                 {
                     (0.0, *width)
                 }
                 BoxKind::Replaced(Replaced::Image { width, .. }) => (*width, *width),
+                BoxKind::Replaced(Replaced::Gauge(g)) => (controls::gauge_size(g, s).0, controls::gauge_size(g, s).0),
                 BoxKind::Replaced(Replaced::Check { .. }) => (13.0, 13.0),
                 BoxKind::Replaced(Replaced::Slider { .. }) => (129.0, 129.0),
                 BoxKind::Replaced(Replaced::Swatch { .. }) => (44.0, 44.0),
@@ -2866,9 +3125,9 @@ impl<'t> Ctx<'t, '_> {
                     let (w, _) = self.file_size(*many, s);
                     (w, w)
                 }
-                BoxKind::Replaced(Replaced::Control { text, width, .. }) => {
-                    let font = FontSpec::from_style(s);
-                    let w = if *width > 0.0 { *width } else { self.m.width(text, &font) + font.size };
+                BoxKind::Replaced(Replaced::Control { text, width, picker, .. }) => {
+                    let font = FontSpec::of(s, self.m);
+                    let w = if *width > 0.0 { *width } else { self.m.width(text, &font) + controls::around(*picker) };
                     (w, w)
                 }
                 BoxKind::Inline(items) => self.inline_intrinsic(b, items),
@@ -2904,8 +3163,11 @@ impl<'t> Ctx<'t, '_> {
                         if c.is_out_of_flow() {
                             continue;
                         }
-                        let (mut cmn, mut cmx) = self.intrinsic(c);
                         let m = margins(&c.style, 0.0);
+                        if row {
+                            self.tall.own = flex::stretched_to(c, s, &m, 0.0, height);
+                        }
+                        let (mut cmn, mut cmx) = self.intrinsic(c);
                         // It never gets smaller than what it starts with. (What a share comes
                         // to isn't known here.)
                         let share = |l: LPA| l.lp().is_some_and(|l| l.percent != 0.0);
@@ -2934,13 +3196,16 @@ impl<'t> Ctx<'t, '_> {
                 BoxKind::Table => {
                     let (rows, captions) = Self::table_rows(b);
                     let (slots, ncols) = self.table_slots(&rows);
-                    let (mins, maxs) = self.table_columns(&slots, ncols);
+                    let (mins, maxs, told) = self.table_columns(&slots, ncols);
                     let spacing = if s.border_collapse { 0.0 } else { s.border_spacing };
                     let sp = spacing * (mins.len() as f32 + 1.0);
                     let least = self.captions_width(&captions) - edges;
-                    ((mins.iter().sum::<f32>() + sp).max(least), (maxs.iter().sum::<f32>() + sp).max(least))
+                    ((mins.iter().sum::<f32>() + sp).max(least), (Self::columns_wish(&maxs, &told) + sp).max(least))
                 }
             };
+            // Fields in percent are compressible, too: search boxes make room for their buttons.
+            let gives_way = matches!(b.kind, BoxKind::Replaced(_)) && s.width.lp().is_some_and(|w| w.percent != 0.0);
+            let mn = if gives_way { 0.0 } else { mn };
             let (mn, mx) = if columns::has_columns(b) { self.columns_intrinsic(b, (mn, mx)) } else { (mn, mx) };
             (mn + edges, mx + edges)
         }
@@ -2955,9 +3220,17 @@ impl<'t> Ctx<'t, '_> {
         let mut word = 0.0f32; // unbreakable run
         for p in pieces.iter() {
             let (w, breakable) = match p {
+                Piece::Word { text, w, style, .. } if style.wrap_anywhere && wraps => {
+                    // It may break between any two characters: the longest takes the place of the word.
+                    mn = mn.max(word).max(*w / text.chars().count().max(1) as f32);
+                    word = 0.0;
+                    line += w;
+                    continue;
+                }
                 Piece::Word { w, .. } | Piece::Start { w, .. } | Piece::End { w, .. } => (*w, false),
                 Piece::Space { w, breakable, .. } => (*w, *breakable),
-                Piece::Soft => (0.0, wraps),
+                Piece::Soft { .. } => (0.0, wraps),
+                Piece::Out { .. } => continue,
                 Piece::Atomic { idx, .. } => {
                     let ab = atomic_box(items, *idx);
                     let m = margins(&ab.style, 0.0);
@@ -2992,55 +3265,65 @@ impl<'t> Ctx<'t, '_> {
     }
 }
 
-/// Background/border rectangle of an inline element's span on one line, and its
-/// outline (the focus ring of a focused link, say), which paints over the text.
-fn span_rect(s: &ComputedStyle, x0: f32, x1: f32, baseline: f32, off: (f32, f32), out: &mut Vec<Item>, over: &mut Vec<Item>) {
-    let bg = s.background();
-    let has_border = s.border_width.top > 0.0 || s.border_width.bottom > 0.0;
-    let outline = !matches!(s.outline_style, BorderStyle::None | BorderStyle::Hidden) && s.outline_width > 0.0;
-    if bg.a == 0 && !has_border && !outline {
-        return;
-    }
-    let top = baseline - s.font_size * 0.92 - s.padding.top.px - s.border_width.top;
-    let bottom = baseline + s.font_size * 0.26 + s.padding.bottom.px + s.border_width.bottom;
-    let r = Rect::new(off.0 + x0, off.1 + top, (x1 - x0).max(0.0), bottom - top);
-    let radius = radii(s, r.w);
-    if bg.a > 0 {
-        out.push(Item::Rect { rect: r, color: bg, radius });
-    }
-    if has_border {
-        out.push(Item::Border {
-            rect: r,
-            paint: BorderPaint {
-                widths: [s.border_width.top, s.border_width.right, s.border_width.bottom, s.border_width.left],
-                colors: [
-                    s.resolve_color(s.border_color.top),
-                    s.resolve_color(s.border_color.right),
-                    s.resolve_color(s.border_color.bottom),
-                    s.resolve_color(s.border_color.left),
-                ],
-                radius,
-            },
-        });
-    }
-    if outline && r.w > 0.0 {
-        let d = s.outline_offset + s.outline_width;
-        let c = s.resolve_color(s.outline_color);
-        let ring = Rect::new(r.x - d, r.y - d, r.w + 2.0 * d, r.h + 2.0 * d);
-        let radius = radius.map(|x| if x > 0.0 { x + d.max(0.0) } else { x });
-        over.push(Item::Border { rect: ring, paint: BorderPaint { widths: [s.outline_width; 4], colors: [c; 4], radius } });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::display::PaintItem;
     use crate::text::FixedMeasurer;
     use oxide_css::{StyleContext, compute_styles, parse_stylesheet};
-    use oxide_html::NodeId;
+
+    fn shown(html: &str, css: &str, width: f32) -> (Document, DisplayList) {
+        let doc = oxide_html::parse(html);
+        let styles = compute_styles(&doc, &[&parse_stylesheet(css)], &StyleContext::default());
+        let list = layout_document(&doc, &styles, width, 600.0, &mut FixedMeasurer, &|_| None).0;
+        (doc, list)
+    }
+
+    /// Where the elements with an `id` are.
+    pub(super) fn boxes(html: &str, css: &str, width: f32) -> HashMap<String, Rect> {
+        let (doc, list) = shown(html, css, width);
+        boxes_by_id(&doc, &list)
+    }
+
+    /// The runs of text that are seen, and where they are.
+    pub(super) fn runs(html: &str, css: &str, width: f32) -> Vec<(f32, f32, String)> {
+        text_lines(&shown(html, css, width).1)
+    }
 
     /// The page's background is that of `<html>`, or of `<body>` if that has none.
+    #[test]
+    fn markers_inside_are_part_of_the_text() {
+        let css = "ul,ol{margin:0;padding:0;list-style-position:inside} li::marker{color:red}";
+        let list = lay("<ul><li>a</ul><ol start=3><li><b>b</b></ol><ol><li><p>c</p></ol>", css, 400.0);
+        let mut texts =
+            list.items.iter().filter_map(|i| if let PaintItem::Text { x, y, text, .. } = i { Some((*x, *y, text.trim())) } else { None });
+        let (sign, a) = (texts.next().unwrap(), texts.next().unwrap());
+        assert!(sign.2 == "•" && a.2 == "a" && a.0 > sign.0 && a.1 == sign.1, "{sign:?} {a:?}");
+        let (sign, b) = (texts.next().unwrap(), texts.next().unwrap());
+        assert!(sign.2 == "3." && b.2 == "b" && b.0 > sign.0 && b.1 == sign.1, "{sign:?} {b:?}");
+        let (sign, c) = (texts.next().unwrap(), texts.next().unwrap());
+        assert!(sign.2 == "1." && c.2 == "c" && c.1 > sign.1, "{sign:?} {c:?}");
+    }
+
+    /// The sizes are Edge's.
+    #[test]
+    fn the_size_of_svgs_is_what_they_say_themselves() {
+        let html = "<div class=a><svg viewBox='0 0 24 24' width=24px height=24px></svg></div>
+            <div class='a f'><svg viewBox='0 0 24 24' width=24px height=24px></svg></div>
+            <div class=a><svg viewBox='0 0 48 24' width=24px></svg></div><div class=a><svg viewBox='0 0 48 24' height=24px></svg></div>
+            <div class=a><svg width=24px height=30></svg></div><div class=h><svg viewBox='0 0 48 24' width=100 height=100></svg></div>
+            <div class=a style='width:80px'><svg viewBox='0 0 48 24' width=50% height=50%></svg></div>
+            <div class='a f'><svg viewBox='0 0 48 24' width=2em height=1em></svg></div>
+            <div><svg viewBox='0 0 48 24'></svg></div><div class=f><svg viewBox='0 0 48 24'></svg></div>";
+        let css = "body{margin:0;width:800px;font:12px/14px a} .a svg{width:auto;height:auto} .h svg{height:auto} .f{display:flex}";
+        let list = lay(html, css, 800.0);
+        let sizes: Vec<_> =
+            list.items.iter().filter_map(|i| if let PaintItem::Image { rect, .. } = i { Some((rect.w, rect.h)) } else { None }).collect();
+        let edge =
+            [(24., 24.), (24., 24.), (24., 12.), (48., 24.), (24., 30.), (100., 100.), (80., 40.), (24., 12.), (800., 400.), (800., 400.)];
+        assert_eq!(sizes, edge);
+    }
+
     #[test]
     fn the_background_of_the_body_fills_the_page() {
         let of = |html: &str| {
@@ -3051,6 +3334,51 @@ mod tests {
         assert_eq!(of("<body style='background:#010203'>x"), Some((1, 2, 3)));
         assert_eq!(of("<html style='background:#040506'><body style='background:#010203'>x"), Some((4, 5, 6)));
         assert_eq!(of("<body>x"), None);
+    }
+
+    #[test]
+    fn looks_of_text_and_lines_reach_the_display_list() {
+        use crate::display::BorderPaint;
+        use oxide_css::look::LineStyle::{Dashed, Solid, Wavy};
+        let (_, d) = shown(
+            "<p id=a>one</p><p id=b>two</p><p id=c>three</p>",
+            "p { margin: 0 } #a { border: 2px dashed red; border-left-style: solid; text-shadow: 1px 2px 3px red, 0 0 1px blue }
+             #b { background: linear-gradient(red, blue); -webkit-background-clip: text; color: transparent }
+             #c { text-decoration: underline wavy green 2px; filter: blur(2px) }",
+            400.0,
+        );
+        let borders: Vec<&BorderPaint> =
+            d.items.iter().filter_map(|i| if let PaintItem::Border { paint, .. } = i { Some(paint) } else { None }).collect();
+        assert_eq!(borders.iter().map(|b| b.lines).collect::<Vec<_>>(), [[Dashed, Dashed, Dashed, Solid], [Wavy; 4]]);
+        let look = |t: &str| {
+            d.items.iter().find_map(|i| match i {
+                PaintItem::Text { text, look, .. } if text == t => Some(look.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(look("one").unwrap().unwrap().shadows.len(), 2);
+        assert!(look("two").unwrap().unwrap().fill.is_some());
+        assert!(!d.items.iter().any(|i| matches!(i, PaintItem::BackgroundImage { .. })), "it is only in the text");
+        assert_eq!((look("three").unwrap().is_none(), d.filters.len()), (true, 1));
+    }
+
+    #[test]
+    fn what_shows_its_back_is_not_seen() {
+        let back = "transform: rotateY(180deg); backface-visibility: hidden";
+        let (_, d) = shown("<div id=a>front</div><div id=b>back</div>", &format!("#b {{ {back} }}"), 400.0);
+        let texts: Vec<_> =
+            d.items.iter().filter_map(|i| if let PaintItem::Text { text, .. } = i { Some(&**text) } else { None }).collect();
+        assert_eq!(texts, ["front"]);
+    }
+
+    #[test]
+    fn widths_of_the_smaller_or_larger_of_two() {
+        let b = boxes(
+            "<div id=a>x</div><div id=b>x</div><div id=c>x</div>",
+            "#a { width: min(100%, 200px) } #b { width: max(50%, 100px) } #c { width: clamp(100px, 50%, 150px) }",
+            400.0,
+        );
+        assert_eq!(["a", "b", "c"].map(|i| b[i].w), [200.0, 192.0, 150.0]);
     }
 
     #[test]
@@ -3077,6 +3405,25 @@ mod tests {
             _ => None,
         });
         assert_eq!(grad.map(|(r, rad)| (r.w, rad)), Some((200.0, [2.0, 4.0, 6.0, 8.0])));
+    }
+
+    #[test]
+    fn what_is_behind_comes_first_and_what_is_mixed_is_apart() {
+        let list = lay(
+            r#"<body style="margin:0"><div style="height:20px; background:#010000"></div>
+               <div style="position:fixed; top:0; width:100px; height:30px; background:#020000; border-radius:4px; backdrop-filter:blur(8px)"></div>
+               <div style="height:20px; background:#030000; mix-blend-mode:multiply"></div>"#,
+            "",
+            200.0,
+        );
+        let seen = list.items.iter().filter_map(|i| match i {
+            PaintItem::Behind { rect, radius, filter, opacity } => Some(format!("{} {} {} {opacity}", rect.w, radius[0], filter.blur)),
+            PaintItem::Rect { color, .. } => Some(format!("#{}", color.r)),
+            _ => None,
+        });
+        assert_eq!(seen.collect::<Vec<_>>(), ["#1", "100 4 8 1", "#2", "#3"]);
+        let mixed: Vec<_> = list.filters.values().map(|f| f.blend).collect();
+        assert_eq!(mixed, [oxide_css::look::Blend::Multiply]);
     }
 
     #[test]
@@ -3268,7 +3615,7 @@ mod tests {
         let html = "<!doctype html><body style='margin:0'><div class=g><p id=a style='grid-column:span 2;width:300px;height:80px;grid-row:span 2'></p>\
                     <p id=b>b</p><p id=c style='grid-column:1'>c</p><p id=d>d</p></div>";
         let p = places(html, "p{margin:0;min-width:0} .g{display:grid;grid-template-columns:auto auto 50px;justify-content:start}", 600.0);
-        assert_eq!((p["b"].0, p["b"].3.round()), (300.0, 50.0), "both rows get as much more");
+        assert_eq!((p["b"].0, p["b"].3.round()), (300.0, 19.0), "the row nothing is in alone gets it all");
         assert_eq!((p["c"].2, p["d"].0), (150.0, 150.0), "and both columns as wide");
     }
 
@@ -3326,6 +3673,25 @@ mod tests {
     }
 
     #[test]
+    fn a_box_can_ask_for_all_the_room_there_is() {
+        let w = |around: &str, css: &str| {
+            let html = format!(
+                "<!doctype html><body style='margin:0'><div style='width:400px;position:relative;{around}'><p id=a style='{css}'>a</p>b</div>"
+            );
+            places(&html, "p{margin:0 0 0 10px;width:-webkit-fill-available}", 800.0)["a"].2
+        };
+        assert_eq!(w("", ""), 390.0);
+        assert_eq!(w("", "display:inline-block"), 390.0);
+        assert_eq!(w("", "float:left"), 390.0);
+        assert_eq!(w("", "position:absolute;left:20px"), 370.0);
+        assert_eq!(w("", "width:900px;max-width:stretch"), 390.0);
+        // (The other item gives way no further than its text.)
+        assert!(w("display:flex", "") > 350.0);
+        assert_eq!(w("display:flex;flex-direction:column;align-items:center", ""), 390.0);
+        assert_eq!(w("display:grid;justify-items:start", ""), 390.0);
+    }
+
+    #[test]
     fn text_goes_into_columns() {
         let html = "<!doctype html><body style='margin:0'><div id=c><p id=a>a</p><p id=b>b</p><h2 id=h>h</h2><p id=d>d</p><p id=e>e</p><p id=f>f</p></div>";
         let css = "p,h2{margin:0;height:20px} #c{columns:2;gap:20px} #h{column-span:all}";
@@ -3363,6 +3729,124 @@ mod tests {
         // Sparse placement never goes back: the hole left in row 1 stays empty.
         assert_eq!(at("c"), (233.0, 40.0, 117.0));
         assert_eq!(at("d"), (0.0, 80.0, 117.0), "an implicit third row");
+    }
+
+    #[test]
+    fn items_of_a_grid_are_no_wider_than_they_may_be() {
+        let css = "body{margin:0}.g{display:grid;grid-template-columns:400px 200px;width:600px}h1{margin:0;max-width:300px}p{margin:0;max-width:25%;min-width:80px}";
+        let p = places(
+            "<div class=g><h1 id=a>x</h1><p id=b>x</p><p id=c style='justify-self:start;padding-left:300px'>x</p></div>",
+            css,
+            800.0,
+        );
+        let w = |id: &str| p[id].2;
+        assert_eq!((w("a"), w("b"), w("c")), (300.0, 80.0, 380.0));
+    }
+
+    #[test]
+    fn grids_fit_their_tracks_to_what_is_in_them() {
+        let one = |css: &str, a: &str, b: &str| {
+            let html = format!(
+                "<!doctype html><body style='margin:0'><div class=g style='{css}'><p id=a style='{a}'></p><p id=b style='{b}'></p></div>"
+            );
+            let p = places(&html, ".g{display:grid;width:600px} p{margin:0;min-height:20px}", 800.0);
+            (p["a"], p["b"])
+        };
+        let row = |x: f32, w: f32| (x, 0.0, w, 20.0);
+        // (As Edge has them.) Tracks of `auto-fit` that nothing is in go away, with their gaps.
+        assert_eq!(one("grid-template-columns:repeat(auto-fit,minmax(100px,1fr))", "", ""), (row(0.0, 300.0), row(300.0, 300.0)));
+        assert_eq!(
+            one("grid-template-columns:repeat(auto-fit,90px);gap:10px;justify-content:center", "", ""),
+            (row(205.0, 90.0), row(305.0, 90.0))
+        );
+        assert_eq!(one("grid-template-columns:repeat(auto-fit,100px)", "", "grid-column:4"), (row(0.0, 100.0), row(100.0, 100.0)));
+        assert_eq!(
+            one("grid-template-columns:repeat(auto-fill,100px);justify-content:center", "", ""),
+            (row(0.0, 100.0), row(100.0, 100.0))
+        );
+        // As wide as the content, up to a limit.
+        let (a, b) = one("grid-template-columns:fit-content(150px) fit-content(150px)", "padding-left:18px", "padding-left:400px");
+        assert_eq!((a.2, b.0), (18.0, 18.0));
+        let wide = "<!doctype html><body style='margin:0'><div class=g><p id=a>a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a a</p></div>";
+        assert_eq!(places(wide, ".g{display:grid;width:600px;grid-template-columns:fit-content(150px)}", 800.0)["a"].2, 150.0);
+        // Before the first line.
+        let css = "grid-template-columns:100px 200px;grid-auto-columns:40px 50px";
+        assert_eq!(one(css, "grid-column:-5/-4", "grid-column:1"), (row(0.0, 40.0), (90.0, 0.0, 100.0, 20.0)));
+        // The auto-placement cursor goes as far as items that say where they are.
+        assert_eq!(one(css, "grid-column:3;grid-row:2", "grid-column:span 3").1, row(0.0, 340.0));
+    }
+
+    #[test]
+    fn what_is_out_of_flow_keeps_its_place_in_the_line() {
+        let css =
+            format!("{RESET} b, i, u, a {{ font-weight: 400; font-style: normal }} b {{ position: absolute }} a {{ position: relative }}");
+        let at = |html: &str| {
+            let d = lay(html, &css, 200.0);
+            move |s: &str| {
+                texts(&d).into_iter().find(|t| t.0 == s).map(|t| (t.1, t.2)).unwrap_or_else(|| panic!("no {s} in {:?}", texts(&d)))
+            }
+        };
+        // After the word before it, without the space there.
+        let t = at("<div>word <b>abs</b></div>");
+        assert_eq!((t("abs").1, t("abs").0 > t("word").0), (t("word").1, true));
+        // Before the text that follows, which it doesn't push away.
+        let t = at("<div><b>abs</b>text</div>");
+        assert_eq!(t("abs"), t("text"));
+        // An inline element with one in it stays in the line (`<sup>2<span class=hidden>`).
+        let t = at("<div>one<u>two<b>abs</b></u>three</div>");
+        assert_eq!((t("one").1, t("two").1), (t("three").1, t("three").1));
+        assert_eq!(t("abs").0, t("three").0);
+        // A block would be below the line, or at its top if it comes first.
+        let t = at("<div>text<div style='position:absolute'>abs</div></div>");
+        assert!(t("abs").0 == t("text").0 && t("abs").1 > t("text").1);
+        let t = at("<div><div style='position:absolute'>abs</div>text</div>");
+        assert_eq!(t("abs"), t("text"));
+        // In the middle, with a line's text or without any.
+        let t = at("<div style='text-align:center'><b>abs</b></div><div style='text-align:center'><b>two</b></div>");
+        assert_eq!((t("abs").0, t("two")), (100.0, t("abs")));
+        // They take no room, not even as the only thing of a line after a break.
+        let t = at("<div>text<br><b>abs</b></div><div>next</div>");
+        assert_eq!(t("abs").1, t("next").1);
+        // What hides lines hides none of them.
+        let t = at(
+            "<div style='display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:1;overflow:hidden'>a<br>c<b style='position:fixed'>abs</b></div>",
+        );
+        t("abs");
+    }
+
+    #[test]
+    fn inline_elements_hold_what_is_out_of_flow_in_them() {
+        let css = format!(
+            "{RESET} b, a {{ font-weight: 400 }} b {{ position: absolute; right: 0; top: 0; width: 10px; height: 100% }} a {{ position: relative; padding: 0 5px }}"
+        );
+        let html = "<div>some <a>words<b id=in></b></a>more</div>";
+        let (r, more) = (boxes(html, &css, 400.0)["in"], texts(&lay(html, &css, 400.0)).pop().unwrap());
+        assert_eq!((r.w, r.right(), more.0.as_str()), (10.0, more.1, "more"));
+        assert!(r.h > 10.0 && r.h < 30.0, "{r:?}");
+        // One that is fixed is the window's.
+        let r = boxes("<div>some <a>words<b id=in style='position:fixed'></b></a>more</div>", &css, 400.0)["in"];
+        assert_eq!((r.right(), r.h), (400.0, 600.0));
+    }
+
+    #[test]
+    fn items_of_flex_and_grid_containers_have_a_place_in_the_stack() {
+        for (display, z, over) in [("grid", "3", true), ("flex", "3", true), ("block", "3", false), ("flex", "auto", false)] {
+            let css = format!(
+                "{RESET} div {{ display: {display}; position: relative }} b {{ z-index: {z} }} i {{ position: absolute; inset: 0 }}"
+            );
+            let d = lay("<div><b>item</b><i>cover</i></div>", &css, 200.0);
+            let order: Vec<String> = texts(&d).into_iter().map(|t| t.0).collect();
+            assert_eq!(order == ["cover", "item"], over, "{display} {z}: {order:?}");
+        }
+    }
+
+    #[test]
+    fn grid_items_line_up_by_their_baselines() {
+        let html = "<!doctype html><body style='margin:0'><div class=g><p id=a>x</p><p id=b>x</p><p id=c>x</p><p id=d>x</p></div>";
+        let css = ".g{display:grid;grid-template-columns:1fr 1fr;align-items:baseline;font:10px/10px a} p{margin:0} #b{padding-top:30px} #c{align-self:start}";
+        let p = places(html, css, 200.0);
+        assert_eq!((p["a"].1, p["b"].1, p["b"].3), (30.0, 0.0, 40.0));
+        assert_eq!((p["c"].1, p["d"].1), (40.0, 40.0));
     }
 
     fn text_lines(d: &DisplayList) -> Vec<(f32, f32, String)> {
@@ -3562,6 +4046,50 @@ mod tests {
     }
 
     #[test]
+    fn columns_are_as_wide_as_so_many_letters() {
+        struct Wide;
+        impl TextMeasurer for Wide {
+            fn width(&mut self, text: &str, font: &FontSpec) -> f32 {
+                text.chars().count() as f32 * font.size * 0.7
+            }
+            fn baseline(&mut self, font: &FontSpec) -> f32 {
+                font.size
+            }
+        }
+        let html = "<body><p id=a style='max-width:20ch'>x</p><p id=b style='width:calc(100px + 2ch)'>x</p><p id=c style='max-width:9ch;max-width:none'>x</p>";
+        let doc = oxide_html::parse(html);
+        let sheet = parse_stylesheet("body{margin:0}p{margin:0;font-size:10px}");
+        let styles = compute_styles(&doc, &[&sheet], &StyleContext::default());
+        let d = layout_document(&doc, &styles, 800.0, 600.0, &mut Wide, &|_| None).0;
+        let boxes = boxes_by_id(&doc, &d);
+        let w = ["a", "b", "c"].map(|id| boxes[id].w.round());
+        assert_eq!(w, [140.0, 114.0, 800.0]);
+    }
+
+    #[test]
+    fn items_of_a_column_are_no_wider_than_they_may_be() {
+        let css = "body,p{margin:0}.f{display:flex;flex-direction:column;width:600px}";
+        let html = "<div class=f><p id=a style='max-width:300px;padding-right:40px'>x</p><p id=b style='max-width:50%'>x</p><p id=c>x</p>";
+        let p = places(html, css, 800.0);
+        assert_eq!(["a", "b", "c"].map(|id| p[id].2), [340.0, 300.0, 600.0]);
+    }
+
+    #[test]
+    fn margins_of_what_has_nothing_in_it_are_one() {
+        let css = "body,p,div{margin:0}.own{display:flow-root}.e{margin:24px 0}b{display:block;height:10px}";
+        let of = |html: &str| {
+            let p = places(html, css, 100.0);
+            let y = |id: &str| p.get(id).map_or(-1.0, |p| p.1);
+            (y("x"), p["o"].3)
+        };
+        assert_eq!(of("<div class=own id=o><div class=e><div></div></div></div>"), (-1.0, 24.0));
+        assert_eq!(of("<div class=own id=o><b></b><div class=e></div><p style='margin:30px 0 5px'></p><b id=x></b></div>"), (40.0, 50.0));
+        assert_eq!(of("<div class=own id=o><div><p class=e></p><b id=x style='margin-top:9px'></b></div></div>"), (24.0, 34.0));
+        assert_eq!(of("<div class=own id=o><b></b><p class=e style='padding-top:1px'></p><b id=x></b></div>"), (59.0, 69.0));
+        assert_eq!(of("<div class=own id=o><b></b><p style='margin-bottom:-4px'></p><b id=x></b></div>"), (6.0, 16.0));
+    }
+
+    #[test]
     fn margins_collapse_between_siblings_and_through_parents() {
         let d = lay(
             "<div class=a>x</div><div class=b><p>y</p></div>",
@@ -3598,6 +4126,25 @@ mod tests {
         let t = texts(&d);
         // 150px wide paragraph minus 100px float leaves 50px: one word per line… "aaaa bbbb" is 45px → fits.
         assert_eq!(t[0].1, 100.0);
+    }
+
+    #[test]
+    fn what_does_not_fit_beside_a_float_goes_below_it() {
+        let css = "body{margin:0} div{width:100px} .f{float:left;width:80px;height:30px} .b{display:inline-block;width:50px;height:10px;background:red} .o{overflow:hidden;width:60px;height:10px;background:red}";
+        let at = |html: &str| {
+            let d = lay(&format!("<div><i class=f></i>{html}</div>"), css, 300.0);
+            d.items.iter().find_map(|i| if let PaintItem::Rect { rect, .. } = i { Some((rect.x, rect.y >= 25.0)) } else { None }).unwrap()
+        };
+        assert_eq!(at("<b class=b></b>"), (0.0, true));
+        assert_eq!(at("<span style='margin-left:20px'><b class=b></b></span>"), (20.0, true));
+        assert_eq!(at("<span style='margin-left:20px'><b class=b style='width:90px'></b></span>"), (20.0, true));
+        assert_eq!(at("<b class=b style='width:20px'></b>"), (80.0, false));
+        assert_eq!(at("<b class=b style='width:120px'></b>"), (0.0, true));
+        assert_eq!(at("<p class=o style='margin:0'></p>"), (0.0, true));
+        assert_eq!(at("<p class=o style='margin:0;width:20px'></p>"), (80.0, false));
+        // Text too.
+        assert_eq!(at("<b style='background:red'>aaaaaaaa</b>"), (0.0, true));
+        assert!(!at("<b style='background:red'>a aaaaaaaa</b>").1);
     }
 
     #[test]
@@ -3669,6 +4216,100 @@ mod tests {
         let t = texts(&d);
         assert_eq!(t[0].1, 0.0);
         assert_eq!(t[1].1, 195.0);
+    }
+
+    #[test]
+    fn cells_hold_what_is_in_them_whatever_they_are_told() {
+        let css = format!("{RESET}table{{border-spacing:0}}td{{padding:0}}img{{width:50px;height:30px}}");
+        let widths = |table: &str, cells: &str| {
+            let r = by_red(&lay(&format!("<!doctype html><table style='{table}'><tr>{cells}</table>"), &css, 400.0));
+            let mut keys: Vec<_> = r.keys().copied().collect();
+            keys.sort_unstable();
+            keys.iter().map(|k| (r[k].w.round(), r[k].h.round())).collect::<Vec<_>>()
+        };
+        let a = "<td style='width:10px;height:10px;background:#010000'><img>";
+        // Microsoft's sign beside its note about cookies.
+        let r = widths("", &format!("{a}<td style='background:#020000'>aa"));
+        assert_eq!(r.iter().map(|r| r.0).collect::<Vec<_>>(), [50.0, 10.0]);
+        assert!(r[0].1 >= 30.0 && r[0].1 == r[1].1, "{r:?}");
+        // What is left goes to those that are told nothing.
+        assert_eq!(widths("width:100%", &format!("{a}<td style='background:#020000'>aa"))[1].0, 350.0);
+        // Shares, and what a table has to be for them.
+        let share = |p: u32, n: u8| format!("<td style='width:{p}%;background:#0{n}0000'>aa");
+        assert_eq!(
+            widths("width:100%", &format!("{}{}", share(25, 1), share(75, 2))).iter().map(|r| r.0).collect::<Vec<_>>(),
+            [100.0, 300.0]
+        );
+        assert_eq!(
+            widths("", &format!("<td style='background:#010000'>aa{}", share(80, 2))).iter().map(|r| r.0).collect::<Vec<_>>(),
+            [10.0, 40.0]
+        );
+        assert_eq!(
+            widths("", &format!("<td style='background:#010000'>aa{}", share(100, 2))).iter().map(|r| r.0).collect::<Vec<_>>(),
+            [10.0, 390.0]
+        );
+    }
+
+    #[test]
+    fn items_of_a_column_start_with_their_basis_whatever_its_height_is() {
+        // The products on Amazon's cards.
+        let html = "<!doctype html><body style='margin:0'><div class=c><p id=a><b></b></p><p id=b>x</p></div>";
+        let css = |a: &str| {
+            format!("p{{margin:0}} b{{display:block;height:50px}} .c{{display:flex;flex-direction:column;width:100px}} #a{{{a}}}")
+        };
+        let b = |a: &str| places(html, &css(a), 400.0)["b"].1;
+        assert_eq!(b("flex:1 1 0;min-height:0"), 0.0);
+        assert_eq!(b("flex:1 1 0"), 50.0, "at least the contents");
+        assert_eq!(b("flex:1;min-height:0"), 50.0, "a share of what isn't known");
+        assert_eq!(b("flex:0 0 80px"), 80.0);
+    }
+
+    #[test]
+    fn objects_without_data_show_what_is_in_them() {
+        // The links in Reddit's posts.
+        let d = lay("<!doctype html><p>aa <object role=none><a href=x>bb</a></object> cc <object data=x></object>", RESET, 400.0);
+        let at = |s: &str| texts(&d).iter().find(|t| t.0.trim() == s).unwrap().1;
+        assert_eq!([at("aa"), at("bb"), at("cc")], [0.0, 15.0, 25.0]);
+    }
+
+    #[test]
+    fn row_groups_have_a_background() {
+        let r = by_red(&lay(
+            "<!doctype html><table><thead style='background:#010000'><tr><td>aa<tbody><tr style='background:#020000'><td>aa</table>",
+            &format!("{RESET}table{{border-spacing:0}}td{{padding:0}}"),
+            400.0,
+        ));
+        assert_eq!([(r[&1].y, r[&1].h), (r[&2].y, r[&2].h)], [(0.0, 20.0), (20.0, 20.0)]);
+    }
+
+    #[test]
+    fn collapsed_borders_are_shared() {
+        let css = format!(
+            "{RESET}table{{border-collapse:collapse}}td{{padding:0;width:20px;height:10px;box-sizing:content-box}}i{{display:block;width:20px;height:10px}}"
+        );
+        let red = |n: u8| format!("<i style='background:#0{n}0000'></i>");
+        let page =
+            |css2: &str, html: String| by_red(&lay(&format!("<!doctype html><table>{html}</table>"), &format!("{css}{css2}"), 400.0));
+        let cells = format!("<tr><td>{}<td>{}<tr class=b><td>{}<td>{}", red(1), red(2), red(3), red(4));
+        let at = |css2: &str| {
+            let r = page(css2, cells.clone());
+            [1, 2, 3, 4].map(|n| (r[&n].x, r[&n].y))
+        };
+        assert_eq!(at(""), [(0.0, 0.0), (20.0, 0.0), (0.0, 10.0), (20.0, 10.0)]);
+        assert_eq!(at("td{border:1px solid}"), [(1.0, 1.0), (22.0, 1.0), (1.0, 12.0), (22.0, 12.0)], "one line between two");
+        // Wikipedia's lines between the parts of a table are those of single rows.
+        assert_eq!(at(".b td{border-top:3px solid}"), [(0.0, 0.0), (20.0, 0.0), (0.0, 13.0), (20.0, 13.0)]);
+        assert_eq!(
+            at(".b{border-top:3px solid}td{border-bottom:1px solid}"),
+            [(0.0, 0.0), (20.0, 0.0), (0.0, 13.0), (20.0, 13.0)],
+            "the wider one"
+        );
+        assert_eq!(at("table{border:2px solid}td{border:1px solid}"), [(2.0, 2.0), (23.0, 2.0), (2.0, 13.0), (23.0, 13.0)]);
+        assert_eq!(at("tbody{border:2px solid}"), [(2.0, 2.0), (22.0, 2.0), (2.0, 12.0), (22.0, 12.0)]);
+        assert_eq!(at("table{border:2px solid}td{border-style:hidden}"), [(0.0, 0.0), (20.0, 0.0), (0.0, 10.0), (20.0, 10.0)]);
+        // A row without all its cells: the table keeps its line there.
+        let r = page("table{border:2px solid}", format!("<tr><td>{}<td>{}<tr><td>{}", red(1), red(2), red(3)));
+        assert_eq!([1, 2, 3].map(|n| (r[&n].x, r[&n].y)), [(2.0, 2.0), (22.0, 2.0), (2.0, 12.0)]);
     }
 
     #[test]
@@ -3939,6 +4580,10 @@ mod tests {
         let (t, h) = shown(clamp, "aaaa bbbb <b>cccc dddddd</b> eeee ffff");
         assert_eq!((t.concat(), h), ("aaaa bbbbcccc…".into(), Some(40.0)));
         assert_eq!(shown(clamp, "aaaa bbbb cccc").0.concat(), "aaaa bbbbcccc", "it fits");
+        // The shortened posts on Reddit: what follows is in other blocks.
+        let (t, h) = shown(clamp, "<p>aaaa<p>bbbb<p>cccc<ul><li>dddd</ul>");
+        assert_eq!((t.concat(), h), ("aaaabbbb…".into(), Some(60.0)), "with a margin above each");
+        assert_eq!(shown(clamp, "<p>aaaa<p>bbbb<p></p>").0.concat(), "aaaabbbb", "nothing follows");
         let plain = clamp.replace("display:-webkit-box", "display:block");
         assert_eq!(shown(&plain, "aaaa bbbb cccc dddd eeee").0.concat(), "aaaa bbbbcccc ddddeeee", "only in the old flexbox");
         assert_eq!(shown(line, "aaaa <b>bbbb</b> cccc").0.concat(), "aaaabbbb…");
@@ -4058,12 +4703,28 @@ mod tests {
     }
 
     #[test]
+    fn pictures_keep_to_their_least_and_greatest_heights() {
+        let css = "body{margin:0}div{width:100px}img{display:block;object-fit:cover}";
+        let html = "<div><img id=a style='width:100%;min-height:80px'></div><div><img id=b style='width:100%;max-height:20px'></div>\
+             <div style='height:30px'><img id=c style='max-width:100%;max-height:100%'></div>\
+             <div style='height:300px'><img id=d style='max-width:100%;max-height:100%'></div>";
+        let doc = oxide_html::parse(html);
+        let styles = compute_styles(&doc, &[&parse_stylesheet(css)], &StyleContext::default());
+        let list = layout_document(&doc, &styles, 400.0, 600.0, &mut FixedMeasurer, &|_| Some((200.0, 100.0))).0;
+        let b = boxes_by_id(&doc, &list);
+        let sizes = ["a", "b", "c", "d"].map(|n| (b[n].w, b[n].h));
+        assert_eq!(sizes, [(100.0, 80.0), (100.0, 20.0), (60.0, 30.0), (100.0, 50.0)]);
+        let drawn = list.items.iter().filter_map(|i| if let PaintItem::Image { rect, .. } = i { Some((rect.w, rect.h)) } else { None });
+        assert_eq!(drawn.collect::<Vec<_>>(), sizes);
+    }
+
+    #[test]
     fn images_use_intrinsic_size_and_keep_aspect_ratio() {
         let doc =
             oxide_html::parse("<body style='margin:0'><img src=a.png><img src=b.png style='max-width:100px'><div class=m></div></body>");
         let sheet = parse_stylesheet(".m { width: 16px; height: 16px; background-color: red; mask-image: url(i.svg) }");
         let styles = compute_styles(&doc, &[&sheet], &StyleContext::default());
-        let sizes = |_n: NodeId| Some((200.0, 100.0));
+        let sizes = |_: boxes::Pictured<'_>| Some((200.0, 100.0));
         let d = layout_document(&doc, &styles, 800.0, 600.0, &mut FixedMeasurer, &sizes).0;
         let imgs: Vec<Rect> = d
             .items

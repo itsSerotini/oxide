@@ -1,7 +1,7 @@
 //! Browser-window state that is not part of the browser model: layout, appearance,
 //! palette and scroll positions. Applies [`Action`]s produced by the chrome.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use oxide_core::{Browser, GroupId, TabId};
@@ -224,6 +224,8 @@ pub struct Shell {
     /// How far sideways, and how wide a page is.
     pub page_scroll_x: HashMap<TabId, f32>,
     pub page_width: HashMap<TabId, f32>,
+    /// Pages that the user can't scroll sideways, though they are wider than the window.
+    pub no_bar_x: HashSet<TabId>,
     /// The page of the window's own in front is to give its search field the keyboard.
     pub focus_search: bool,
     /// What the user looks for in pages.
@@ -259,6 +261,10 @@ pub struct Shell {
     pub select: Option<crate::select_popup::SelectPopup>,
     /// The open picker of a colour or date, if any.
     pub picker: Option<crate::pickers::Picker>,
+    /// What became of something the user asked for, and since when that is being said.
+    pub said: Option<(String, std::time::Instant)>,
+    /// What is wrong with a field of the page, if that is being said.
+    pub complaint: Option<crate::complaint::Complaint>,
     /// Where each page (tab or frame) was drawn this frame, and its scroll.
     pub views: HashMap<TabId, (oxide_gfx::Rect, (f32, f32))>,
     /// The same for the frame before the one being drawn: what the pointer was aimed at.
@@ -316,6 +322,7 @@ impl Shell {
             page_scroll: HashMap::new(),
             page_scroll_x: HashMap::new(),
             page_width: HashMap::new(),
+            no_bar_x: HashSet::new(),
             focus_search: false,
             find: Default::default(),
             coming_back: HashMap::new(),
@@ -333,6 +340,8 @@ impl Shell {
             selections: HashMap::new(),
             select: None,
             picker: None,
+            complaint: None,
+            said: None,
             views: HashMap::new(),
             drawn: HashMap::new(),
             turned: HashMap::new(),
@@ -736,6 +745,7 @@ impl Shell {
         self.page_scroll.remove(&tab);
         self.page_scroll_x.remove(&tab);
         self.page_width.remove(&tab);
+        self.no_bar_x.remove(&tab);
         self.scroll_jumps.insert(tab);
         if y > 0.0 {
             self.coming_back.insert(tab, (y, Instant::now()));

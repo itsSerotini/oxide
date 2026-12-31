@@ -499,16 +499,19 @@ fn tell_geometry(
     page: &std::sync::Arc<oxide_core::page::Page>,
     media: &oxide_css::media::MediaContext,
     text: &mut oxide_gfx::TextSystem,
-    laid_out: &mut Option<(*const oxide_core::page::Page, f32, f32)>,
+    laid_out: &mut Option<(*const oxide_core::page::Page, f32, f32, u64)>,
 ) {
-    let now = Some((std::sync::Arc::as_ptr(page), media.width, media.height));
+    let now = Some((std::sync::Arc::as_ptr(page), media.width, media.height, page.fonts.version()));
     if *laid_out == now {
         return;
     }
     *laid_out = now;
+    let coming = oxide_ui::webview::register_fonts(text, page);
     let mut m = oxide_ui::webview::PageMeasurer::new(text);
     let (mut list, _) = oxide_layout::layout_document(&page.document, &page.styles, media.width, media.height, &mut m, &|_| None);
-    m.note_fonts(&mut std::sync::Arc::make_mut(&mut list.geometry).fonts);
+    let geometry = std::sync::Arc::make_mut(&mut list.geometry);
+    m.note_fonts(&mut geometry.fonts);
+    geometry.fonts_coming = coming;
     let msg = oxide_core::script::HostMsg::Layout {
         revision: list.revision,
         pictures: u64::MAX,

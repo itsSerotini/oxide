@@ -104,7 +104,8 @@ fn measure(page: &Page) {
 
     let mut text = oxide_gfx::TextSystem::new();
     let mut measurer = oxide_ui::webview::PageMeasurer::new(&mut text);
-    let sizes = |n: NodeId| {
+    let sizes = |of: oxide_layout::boxes::Pictured<'_>| {
+        let oxide_layout::boxes::Pictured::Node(n) = of else { return None };
         let c = page.sources.shown(n, &page.images)?;
         let i = page.images.get(&c.key)?;
         Some((i.width / c.density, i.height / c.density))

@@ -1,7 +1,8 @@
 //! 2D transforms: `transform`, `translate`, `rotate` and `scale`, and what is between two
 //! of them.
 //!
-//! What turns things in space (`rotateX()`, `perspective()`, …) is read but does nothing.
+//! What is turned in space (`rotateX()`, …) is shown as from far away: nothing gets smaller
+//! further back, so `perspective()` does nothing.
 
 use std::sync::Arc;
 
@@ -257,6 +258,10 @@ pub enum Function {
     Rotate(f32),
     Skew(f32, f32),
     Matrix(Transform),
+    /// About an axis in space, in degrees.
+    Turn([f32; 3], f32),
+    /// Its first two columns and how far it moves, and the whole of what it turns.
+    Space(Transform, [f32; 9]),
     /// Something in space, which isn't shown.
     Flat,
 }
@@ -268,9 +273,46 @@ impl Function {
             Function::Scale(x, y) => Transform::scale(x, y),
             Function::Rotate(a) => Transform::rotate(a),
             Function::Skew(x, y) => Transform::skew(x, y),
-            Function::Matrix(t) => t,
+            Function::Matrix(t) | Function::Space(t, _) => t,
+            Function::Turn(..) => {
+                let m = self.in_space();
+                Transform::of([m[0], m[1], m[3], m[4]])
+            }
             Function::Flat => Transform::IDENTITY,
         }
+    }
+
+    /// How it turns things in space: what each axis becomes.
+    fn in_space(self) -> [f32; 9] {
+        match self {
+            Function::Turn([x, y, z], angle) => {
+                let (mut sin, mut cos) = angle.rem_euclid(360.0).to_radians().sin_cos();
+                if angle.rem_euclid(90.0) == 0.0 {
+                    (sin, cos) = (sin.round(), cos.round());
+                }
+                let k = 1.0 - cos;
+                [
+                    cos + x * x * k,
+                    y * x * k + z * sin,
+                    z * x * k - y * sin,
+                    x * y * k - z * sin,
+                    cos + y * y * k,
+                    z * y * k + x * sin,
+                    x * z * k + y * sin,
+                    y * z * k - x * sin,
+                    cos + z * z * k,
+                ]
+            }
+            Function::Space(_, m) => m,
+            f => {
+                let m = f.whole().m;
+                [m[0], m[1], 0.0, m[2], m[3], 0.0, 0.0, 0.0, 1.0]
+            }
+        }
+    }
+
+    fn is_in_space(&self) -> bool {
+        matches!(self, Function::Turn(..) | Function::Space(..))
     }
 
     /// The same function, doing nothing.
@@ -281,6 +323,8 @@ impl Function {
             Function::Rotate(_) => Function::Rotate(0.0),
             Function::Skew(..) => Function::Skew(0.0, 0.0),
             Function::Matrix(_) => Function::Matrix(Transform::IDENTITY),
+            Function::Turn(axis, _) => Function::Turn(axis, 0.0),
+            Function::Space(..) => Function::Matrix(Transform::IDENTITY),
             Function::Flat => Function::Flat,
         }
     }
@@ -296,6 +340,22 @@ impl Function {
             (Rotate(a), Rotate(b)) => Rotate(mix(a, b)),
             (Skew(a, b), Skew(c, d)) => Skew(mix(a, c), mix(b, d)),
             (Matrix(a), Matrix(b)) => Matrix(a.mix(b, t)),
+            (Turn(..) | Rotate(_), Turn(..) | Rotate(_)) => {
+                let turn = |f| match f {
+                    Turn(axis, a) => (axis, a),
+                    Rotate(a) => ([0.0, 0.0, 1.0], a),
+                    _ => ([0.0; 3], 0.0),
+                };
+                let ((x, a), (y, b)) = (turn(self), turn(to));
+                // (One that doesn't turn does so about any axis.)
+                if x == y || b == 0.0 {
+                    Turn(x, mix(a, b))
+                } else if a == 0.0 {
+                    Turn(y, mix(a, b))
+                } else {
+                    turn_between((x, a), (y, b), t)
+                }
+            }
             (Flat, Flat) => Flat,
             _ => return None,
         })
@@ -309,6 +369,8 @@ impl Function {
             Function::Scale(x, y) | Function::Skew(x, y) => n(x) && n(y),
             Function::Rotate(a) => n(a),
             Function::Matrix(t) => t.is_sound(),
+            Function::Turn(x, a) => x.iter().all(n) && n(a),
+            Function::Space(t, m) => t.is_sound() && m.iter().all(n),
             Function::Flat => true,
         }
     }
@@ -324,11 +386,17 @@ impl Functions {
         whole(&self.0)
     }
 
+    /// How it turns things in space (see [`turn_after`]).
+    pub fn in_space(&self) -> [f32; 9] {
+        self.0.iter().map(|f| f.in_space()).reduce(|a, b| turn_after(&a, &b)).unwrap_or(UNTURNED)
+    }
+
     /// Whether it, or something on the way to it, can turn or mirror a box.
     pub fn turns(&self) -> bool {
-        self.0
-            .iter()
-            .any(|f| !matches!(f, Function::Rotate(a) if *a == 0.0) && (matches!(f, Function::Rotate(_)) || !f.whole().is_upright()))
+        self.0.iter().any(|f| {
+            !matches!(f, Function::Rotate(a) if *a == 0.0)
+                && (matches!(f, Function::Rotate(_) | Function::Turn(..)) || !f.whole().is_upright())
+        })
     }
 
     pub fn is_sound(&self) -> bool {
@@ -366,7 +434,58 @@ impl Functions {
     }
 }
 
+const UNTURNED: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+/// The shortest way between turns about two axes (CSS Transforms 2 §12, with quaternions).
+fn turn_between((x, a): ([f32; 3], f32), (y, b): ([f32; 3], f32), t: f64) -> Function {
+    let of = |axis: [f32; 3], angle: f32| {
+        let (sin, cos) = (f64::from(angle).to_radians() / 2.0).sin_cos();
+        [f64::from(axis[0]) * sin, f64::from(axis[1]) * sin, f64::from(axis[2]) * sin, cos]
+    };
+    let (p, mut q) = (of(x, a), of(y, b));
+    let mut dot: f64 = p.iter().zip(&q).map(|(a, b)| a * b).sum();
+    if dot < 0.0 {
+        q = q.map(|v| -v);
+        dot = -dot;
+    }
+    let angle = dot.min(1.0).acos();
+    let (m, n) = if angle < 1e-6 { (1.0 - t, t) } else { (((1.0 - t) * angle).sin() / angle.sin(), (t * angle).sin() / angle.sin()) };
+    let r: [f64; 4] = std::array::from_fn(|i| p[i] * m + q[i] * n);
+    let sin = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+    if sin < 1e-9 {
+        return Function::Turn(x, 0.0);
+    }
+    Function::Turn([r[0] / sin, r[1] / sin, r[2] / sin].map(|v| v as f32), (2.0 * sin.atan2(r[3])).to_degrees() as f32)
+}
+
+/// Turns with `b` first, then with `a`.
+pub fn turn_after(a: &[f32; 9], b: &[f32; 9]) -> [f32; 9] {
+    std::array::from_fn(|i| {
+        let v: f32 = (0..3).map(|k| a[k * 3 + i % 3] * b[i / 3 * 3 + k]).sum();
+        if v.is_finite() { v.clamp(-1e6, 1e6) } else { 0.0 }
+    })
+}
+
+/// Whether something turned like this shows the user its back.
+pub fn shows_back(m: &[f32; 9]) -> bool {
+    let across = m[0] * m[4] - m[1] * m[3];
+    let all = m[6] * (m[1] * m[5] - m[2] * m[4]) - m[7] * (m[0] * m[5] - m[2] * m[3]) + m[8] * across;
+    across * all < 0.0
+}
+
 fn whole(list: &[Function]) -> Transform {
+    if list.iter().any(Function::is_in_space) {
+        // Turned back by the next one, it is as before: what is between them can't be flat.
+        let mut turned = UNTURNED;
+        let mut at = Transform::IDENTITY;
+        for f in list {
+            let t = f.whole();
+            let place = Transform { m: [turned[0], turned[1], turned[3], turned[4]], ..at };
+            at = place.then_inside(Transform { x: t.x, y: t.y, ..Transform::IDENTITY });
+            turned = turn_after(&turned, &f.in_space());
+        }
+        return Transform { m: [turned[0], turned[1], turned[3], turned[4]], ..at };
+    }
     list.iter().map(|f| f.whole()).reduce(Transform::then_inside).unwrap_or(Transform::IDENTITY)
 }
 
@@ -452,16 +571,26 @@ fn function(c: &CV, ctx: &LengthContext) -> Option<Function> {
             count(16..=16)?;
             let m = (0..16).map(num).collect::<Option<Vec<f32>>>()?;
             let flat = [2, 3, 6, 7, 8, 9, 11].iter().all(|&i| m[i] == 0.0) && m[10] == 1.0 && m[15] == 1.0;
-            if flat { Function::Matrix(matrix([m[0], m[1], m[4], m[5]], m[12], m[13])) } else { Function::Flat }
+            let own = matrix([m[0], m[1], m[4], m[5]], m[12], m[13]);
+            let turned = [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]].map(|v| v.clamp(-1e6, 1e6));
+            if flat { Function::Matrix(own) } else { Function::Space(own, turned) }
         }
         "rotate3d" => {
             count(4..=4)?;
             match ((num(0)?, num(1)?, num(2)?), angle(3)?) {
                 ((0.0, 0.0, z), a) if z != 0.0 => Function::Rotate(a * z.signum()),
-                _ => Function::Flat,
+                ((0.0, 0.0, 0.0), _) => Function::Flat,
+                ((x, y, z), a) => {
+                    let long = (x * x + y * y + z * z).sqrt();
+                    if !long.is_finite() {
+                        return None;
+                    }
+                    Function::Turn([x / long, y / long, z / long], a)
+                }
             }
         }
-        "rotatex" | "rotatey" => count(1..=1).and(angle(0)).map(|_| Function::Flat)?,
+        "rotatex" => count(1..=1).and(angle(0)).map(|a| Function::Turn([1.0, 0.0, 0.0], a))?,
+        "rotatey" => count(1..=1).and(angle(0)).map(|a| Function::Turn([0.0, 1.0, 0.0], a))?,
         "perspective" => {
             count(1..=1)?;
             if parts[0].ident().is_none_or(|i| !i.eq_ignore_ascii_case("none")) {
@@ -557,6 +686,33 @@ mod tests {
     }
 
     #[test]
+    fn things_are_turned_in_space() {
+        assert_eq!(matrix("rotateY(180deg)"), [-1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(matrix("rotateX(60deg)"), [1.0, 0.0, 0.0, 0.5, 0.0, 0.0]);
+        assert_eq!(matrix("rotateY(90deg) rotateY(-90deg) translate(10px)"), [1.0, 0.0, 0.0, 1.0, 10.0, 0.0]);
+        assert_eq!(matrix("translateX(10px) rotateY(180deg) translateX(3px)"), [-1.0, 0.0, 0.0, 1.0, 7.0, 0.0]);
+        assert_eq!(matrix("rotate3d(0, 2, 0, 180deg)"), matrix("rotateY(180deg)"));
+        let back = |s: &str| shows_back(&list(s).unwrap().unwrap().in_space());
+        assert!(back("rotateY(180deg)") && back("rotateX(120deg)") && back("rotate3d(1, 1, 0, 180deg)"));
+        assert!(!back("scaleX(-1)") && !back("rotate(180deg)") && !back("rotateY(60deg)") && !back("rotateY(180deg) rotateY(180deg)"));
+        let half = Functions::mix(None, list("rotateY(180deg)").unwrap().as_ref(), 1.0 / 3.0);
+        assert!((half.whole().m[0] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn what_turns_in_space_does_so_on_the_way_too() {
+        let between = |a: &str, b: &str, t: f64| {
+            let (a, b) = (list(a).unwrap(), list(b).unwrap());
+            Functions::mix(a.as_ref(), b.as_ref(), t).whole().m.map(|v| (v * 100.0).round() / 100.0)
+        };
+        assert_eq!(between("rotateX(90deg)", "rotate(0deg)", 0.5), [1.0, 0.0, 0.0, 0.71]);
+        assert_eq!(between("rotateX(0deg)", "rotateY(180deg)", 0.25), [0.71, 0.0, 0.0, 1.0]);
+        assert_eq!(between("none", "rotateY(180deg)", 0.25), [0.71, 0.0, 0.0, 1.0]);
+        assert_eq!(between("rotateX(90deg)", "rotateY(90deg)", 0.5), [0.67, 0.33, 0.33, 0.67]);
+        assert_eq!(between("rotate3d(1, 1, 0, 90deg)", "rotate3d(0, 1, 1, 180deg)", 0.5), [-0.45, 0.82, 0.08, 0.45]);
+    }
+
+    #[test]
     fn functions_apply_from_the_last_to_the_first() {
         assert_eq!(list("none"), Some(None));
         assert_eq!(matrix("translate(-50%, -50%)"), [1.0, 0.0, 0.0, 1.0, -100.0, -50.0]);
@@ -567,7 +723,7 @@ mod tests {
         assert_eq!(matrix("skew(0, 45deg)"), [1.0, 1.0, 0.0, 1.0, 0.0, 0.0]);
         assert_eq!(matrix("matrix(1, 2, 3, 4, 5, 6) scale(2, 1)"), [2.0, 4.0, 3.0, 4.0, 5.0, 6.0]);
         assert_eq!(matrix("rotate(calc(1turn / 4))"), matrix("rotate3d(0, 0, 1, 100grad)"));
-        assert_eq!(matrix("perspective(5px) rotateX(20deg) translateZ(3px) scale(calc(1 + 1))"), [2.0, 0.0, 0.0, 2.0, 0.0, 0.0]);
+        assert_eq!(matrix("perspective(5px) rotateX(60deg) translateZ(3px) scale(calc(1 + 1))"), [2.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         for wrong in [
             "rotate(5px)",
             "rotate(5)",

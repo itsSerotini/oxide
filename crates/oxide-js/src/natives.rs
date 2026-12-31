@@ -117,6 +117,11 @@ pub enum HostRequest {
     Copy(String),
     /// Show the picker of this control: a list of options, files, colours or dates.
     OpenPicker(NodeId),
+    /// Say at this field what is wrong with it.
+    Complain {
+        node: NodeId,
+        text: String,
+    },
     /// A `localStorage` change to persist: (`None` key: `clear()`; `None` value: removal).
     Storage {
         key: Option<String>,
@@ -332,6 +337,11 @@ pub(crate) struct State {
     /// `<canvas>` bitmaps.
     pub canvases: crate::canvas::Canvases,
     /// What they have to draw with.
+    /// Scripts asked for, which `load` waits for, and those of them that run in the order
+    /// they were put in (`script.async = false`), with what came for them.
+    pub scripts_out: HashSet<NodeId>,
+    in_order: HashSet<NodeId>,
+    script_line: std::collections::VecDeque<(NodeId, Option<LoadedScript>)>,
     /// Images asked for that `load` waits for.
     pub images_out: HashSet<String>,
     /// When the last image came, and the version of the pictures a layout with it knows,
@@ -360,9 +370,12 @@ pub(crate) struct State {
     /// Some `MutationObserver` is observing: record DOM changes.
     pub observing: bool,
     pub mutations: Vec<MutationRecord>,
+    pub slots: SlotChanges,
     pub ranges: crate::ranges::Ranges,
     /// The browser's last layout, and those scripts force in between.
     pub laid: crate::geometry::Laid,
+    /// The revision that is of.
+    pub laid_revision: u64,
     pub measuring: crate::measure::Measuring,
     /// The page's scroll position, and the elements' that aren't at their start.
     pub scroll: (f32, f32),
@@ -511,6 +524,7 @@ pub(crate) fn close(realm: u32) {
             s.requests.clear();
             s.inserted_scripts.clear();
             s.mutations.clear();
+            s.slots = Default::default();
             s.observing = false;
             s.console.clear();
             (s.idb_due, s.idb_fresh) = (false, false);
@@ -562,6 +576,9 @@ impl State {
             local_storage: Vec::new(),
             local_storage_persists: false,
             canvases: Default::default(),
+            scripts_out: HashSet::new(),
+            in_order: HashSet::new(),
+            script_line: Default::default(),
             images_out: HashSet::new(),
             image_came: None,
             pictures_laid: 0,
@@ -579,8 +596,10 @@ impl State {
             observing: false,
             ranges: Default::default(),
             mutations: Vec::new(),
+            slots: Default::default(),
             measuring: Default::default(),
             laid: Default::default(),
+            laid_revision: 0,
             scroll: (0.0, 0.0),
             element_scroll: Default::default(),
             gliding: Default::default(),
@@ -800,7 +819,54 @@ pub struct MutationRecord {
     pub path: Vec<NodeId>,
 }
 
+/// What `slotchange` events are about.
+#[derive(Debug, Default)]
+pub struct SlotChanges {
+    /// Hosts whose slots may show something else than they did.
+    pub touched: HashSet<NodeId>,
+    /// What each slot that has something was last given.
+    given: std::collections::HashMap<NodeId, Vec<NodeId>>,
+}
+
+/// The children of `n`, or something in its shadow tree, changed.
+fn slots_may_change(st: &mut State, n: NodeId) {
+    if st.doc.has_shadow_roots() {
+        st.slots.touched.extend(st.doc.shadow_root(n).map(|_| n));
+        st.slots.touched.extend(st.doc.shadow_host(st.doc.tree_root(n)));
+    }
+}
+
+/// `takeSlotChanges()` → the slots that were given something else since the last time.
+fn take_slot_changes(_: &mut Call) -> Result<Value> {
+    let out = with(|st| {
+        let mut touched: Vec<NodeId> = std::mem::take(&mut st.slots.touched).into_iter().collect();
+        touched.sort();
+        let mut out = Vec::new();
+        for (slot, nodes) in touched.into_iter().flat_map(|h| st.doc.assignment(h)) {
+            if st.slots.given.get(&slot).map_or(&[][..], |g| g) != nodes {
+                out.push(slot);
+                if nodes.is_empty() { drop(st.slots.given.remove(&slot)) } else { drop(st.slots.given.insert(slot, nodes)) }
+            }
+        }
+        out
+    });
+    Ok(ids(out))
+}
+
+/// `eventParent(id)`: where an event goes next: the slot a node is shown in, or its parent.
+fn event_parent(c: &mut Call) -> Result<Value> {
+    Ok(id_val(on_node(c, None, |st, n| {
+        let slot = if st.doc.has_shadow_roots() { st.doc.assigned_slot(n) } else { None };
+        slot.or(st.doc.node(n).parent)
+    })))
+}
+
 fn record_attr(st: &mut State, id: NodeId, name: &str) {
+    if name.eq_ignore_ascii_case("slot") {
+        st.slots.touched.extend(st.doc.node(id).parent.filter(|p| st.doc.shadow_root(*p).is_some()));
+    } else if name.eq_ignore_ascii_case("name") && st.doc.element(id).is_some_and(|e| &*e.name == "slot") {
+        slots_may_change(st, id);
+    }
     if st.observing {
         let old = st.doc.element(id).and_then(|e| e.attr(name)).map(str::to_string);
         st.mutations.push(MutationRecord {
@@ -825,6 +891,7 @@ fn record_children(
     previous: Option<NodeId>,
     next: Option<NodeId>,
 ) {
+    slots_may_change(st, target);
     if st.observing && (!added.is_empty() || !removed.is_empty()) {
         let path = path_of(&st.doc, target);
         st.mutations.push(MutationRecord {
@@ -860,6 +927,7 @@ fn replace_children(st: &mut State, id: NodeId, f: impl FnOnce(&mut State)) {
             track_connection(st, c, false, true);
         }
     }
+    slots_may_change(st, id);
     if st.observing {
         let after: Vec<NodeId> = st.doc.children(id).collect();
         record_children(st, id, after, before, None, None);
@@ -902,7 +970,7 @@ fn set_observing(c: &mut Call) -> Result<Value> {
 
 fn attr_names(c: &mut Call) -> Result<Value> {
     let names: Vec<String> = on_node(c, Vec::new(), |st, id| {
-        st.doc.element(id).map(|e| e.attrs.iter().map(|x| x.name.to_string()).collect()).unwrap_or_default()
+        st.doc.element(id).map(|e| e.attrs.iter().map(|x| st.doc.attribute_name(id, &x.name).to_string()).collect()).unwrap_or_default()
     });
     Ok(Value::list(names.iter().map(|n| s(n))))
 }
@@ -1049,6 +1117,21 @@ pub(crate) enum InsertedScript {
     Module { node: NodeId, url: Option<String>, source: String },
 }
 
+/// `inOrder(id, on)`: whether a script runs in the order it was put in (`async = false`).
+fn in_order(c: &mut Call) -> Result<Value> {
+    let on = c.truthy(1);
+    if let Some(n) = id_arg(c, 0) {
+        with(|st| if on { st.in_order.insert(n) } else { st.in_order.remove(&n) });
+    }
+    Ok(Value::Undefined)
+}
+
+/// `isOwn(value)`: whether it is a function of the browser's, not of the page's.
+fn is_own(c: &mut Call) -> Result<Value> {
+    let own = crate::engine::Kind::Page.scripts();
+    Ok(Value::Bool(c.is_function_of(0, |name| own.iter().any(|(_, s)| *s == name))))
+}
+
 /// Starts scripts once they're connected: `<script src>` loads through the host, and
 /// inline classic and all module scripts are queued for the runtime. Scripts created
 /// by `innerHTML` (`by_parser`) don't run inline, as in browsers.
@@ -1089,7 +1172,13 @@ fn queue_scripts(st: &mut State, root: NodeId, by_parser: bool, connected: bool)
                 st.inserted_scripts.push(InsertedScript::Module { node: n, url, source });
             }
             (false, Some(url)) if url.starts_with("blob:") => st.inserted_scripts.push(InsertedScript::Blob { node: n, url }),
-            (false, Some(url)) => st.requests.push(HostRequest::LoadScript { node: n, url }),
+            (false, Some(url)) => {
+                if st.in_order.contains(&n) {
+                    st.script_line.push_back((n, None));
+                }
+                st.scripts_out.insert(n);
+                st.requests.push(HostRequest::LoadScript { node: n, url });
+            }
             (false, None) if src.is_none() => {
                 let source = st.doc.text_content(n);
                 if !source.trim().is_empty() {
@@ -1101,7 +1190,48 @@ fn queue_scripts(st: &mut State, root: NodeId, by_parser: bool, connected: bool)
     }
 }
 
+/// What came for a script: its text and URL.
+type LoadedScript = (std::result::Result<crate::Source, String>, String);
+
+/// Whether the parser goes on, and other scripts run, without waiting for this one.
+pub fn is_async_script(e: &oxide_html::ElementData) -> bool {
+    e.attr("async").is_some() && e.attr("src").is_some_and(|s| !s.trim().is_empty())
+}
+
 impl State {
+    pub fn start_async_scripts(&mut self) {
+        let all: Vec<NodeId> = self
+            .doc
+            .descendants(Document::ROOT)
+            .filter(|&n| self.doc.element(n).is_some_and(|e| &*e.name == "script" && is_async_script(e)))
+            .collect();
+        for n in all {
+            queue_scripts(self, n, false, true);
+        }
+    }
+
+    /// A script came: those that can run now.
+    pub fn script_came(
+        &mut self,
+        node: NodeId,
+        source: std::result::Result<crate::Source, String>,
+        url: &str,
+    ) -> Vec<(NodeId, std::result::Result<crate::Source, String>, String)> {
+        self.scripts_out.remove(&node);
+        let url = url.to_owned();
+        let Some(place) = self.script_line.iter_mut().find(|(n, came)| *n == node && came.is_none()) else {
+            return vec![(node, source, url)];
+        };
+        place.1 = Some((source, url));
+        let mut out = Vec::new();
+        while let Some((_, Some(_))) = self.script_line.front() {
+            if let Some((n, Some((source, url)))) = self.script_line.pop_front() {
+                out.push((n, source, url));
+            }
+        }
+        out
+    }
+
     /// `root` came from [`crate::write`]: what any insertion brings about, except running
     /// its classic scripts, which is up to the writer.
     pub fn added_by_parser(&mut self, root: NodeId) {
@@ -1179,7 +1309,11 @@ fn track_connection(st: &mut State, root: NodeId, was_connected: bool, now: bool
     }
     for n in shadow_including(&st.doc, root) {
         match st.doc.element(n).map(|e| &*e.name) {
-            Some("style" | "link" | "base") => {
+            Some(name @ ("style" | "link" | "base")) => {
+                if name == "style" && now {
+                    // It gets a `load` event.
+                    st.ce_reactions.push((n, now));
+                }
                 st.sheet_generation += 1;
                 st.check_link(n);
             }
@@ -1350,6 +1484,18 @@ fn version(c: &mut Call) -> Result<Value> {
 /// `laidOut()`: whether the browser has.
 fn laid_out(_: &mut Call) -> Result<Value> {
     Ok(with(|st| st.laid.page != (0.0, 0.0)).into())
+}
+
+/// `fontsDue(revision?)`: the revision whose layout the page's fonts are waited for (`-1`: they
+/// are all there, and text can be measured with them).
+fn fonts_due(c: &mut Call) -> Result<Value> {
+    let asked = c.num(0);
+    Ok(with(|st| {
+        let due = asked.unwrap_or_else(|| st.revision_now() as f64);
+        let there = st.laid.page != (0.0, 0.0) && st.laid_revision as f64 >= due && !st.laid.geometry.fonts_coming;
+        if there { -1.0 } else { due }
+    })
+    .into())
 }
 
 /// `quirks()`: whether the page has no doctype, or an old one.
@@ -2260,6 +2406,8 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("shadowRoot", shadow_root_of, 1),
         ("shadowHost", shadow_host_of, 1),
         ("assignedNodes", assigned_nodes, 1),
+        ("takeSlotChanges", take_slot_changes, 0),
+        ("eventParent", event_parent, 1),
         ("assignedSlot", assigned_slot, 1),
         ("takeCeReactions", take_ce_reactions, 0),
         ("elementsNamed", elements_named, 2),
@@ -2340,6 +2488,9 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("portSend", port_send, 4),
         ("newPortId", new_port_id, 0),
         ("submit", submit, 5),
+        ("inOrder", in_order, 2),
+        ("isOwn", is_own, 1),
+        ("fontsDue", fonts_due, 1),
         ("takeMutations", take_mutations, 0),
         ("setObserving", set_observing, 1),
         ("getCookie", get_cookie, 0),

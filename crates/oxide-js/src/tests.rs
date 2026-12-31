@@ -206,6 +206,112 @@ fn dynamic_scripts_are_requested_once_and_fire_load() {
 }
 
 #[test]
+fn xml_and_svg_have_documents_of_their_own() {
+    let mut r = rt("<body></body>");
+    let parse = |text: &str, ty: &str, show: &str| {
+        format!("(() => {{ const d = new DOMParser().parseFromString({text:?}, {ty:?}), e = d.documentElement; return String({show}) }})()")
+    };
+    let sign = "<?xml version='1.0'?><!DOCTYPE svg PUBLIC 'a' 'b'><!-- made by hand --><svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 9 9'><linearGradient id='g'/><path d='M0 0'/><path/></svg>";
+    for (show, want) in [
+        (
+            "[e.tagName, e instanceof SVGElement, d.contentType, d.body, e.getAttribute('viewBox'), e.attributes[1].name]",
+            "svg,true,image/svg+xml,,0 0 9 9,viewBox",
+        ),
+        (
+            "[d.querySelectorAll('path').length, d.querySelector('svg') === e, e.firstChild.nextSibling.tagName, e.firstElementChild.tagName]",
+            "2,true,path,linearGradient",
+        ),
+        (
+            "(document.body.append(document.importNode(e, true)), document.body.innerHTML)",
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 9 9\"><linearGradient id=\"g\"></linearGradient><path d=\"M0 0\"></path><path></path></svg>",
+        ),
+    ] {
+        assert_eq!(r.eval(&parse(sign, "image/svg+xml", show)).unwrap(), want, "{show}");
+    }
+    let feed = "<rss xmlns:media='urn:m' version='2.0'><item><pubDate>1 &lt; 2 &#65;</pubDate><link>x</link><media:content url='u'/><b><![CDATA[<i>&]]></b></item></rss>";
+    for (show, want) in [
+        (
+            "[e.tagName, d.querySelector('pubDate').textContent, d.querySelector('link').textContent, d.querySelector('b').textContent]",
+            "rss,1 < 2 A,x,<i>&",
+        ),
+        (
+            "[...d.getElementsByTagName('media:content')].map((m) => [m.localName, m.prefix, m.namespaceURI, m.getAttribute('url')])",
+            "content,media,urn:m,u",
+        ),
+        ("d.getElementsByTagName('content').length + ' ' + d.getElementsByTagNameNS('*', 'content').length", "0 1"),
+        (
+            "d.querySelector('pubDate').outerHTML + e.cloneNode(true).querySelector('pubDate').tagName",
+            "<pubDate>1 &lt; 2 A</pubDate>pubDate",
+        ),
+    ] {
+        assert_eq!(r.eval(&parse(feed, "text/xml", show)).unwrap(), want, "{show}");
+    }
+    for wrong in [
+        "",
+        "x",
+        "<a>",
+        "<a></b>",
+        "<a b></a>",
+        "<a b=c/>",
+        "<a>&nbsp;</a>",
+        "<a/><b/>",
+        "<x:a/>",
+        "<a b='1' b='2'/>",
+        "<a>&</a>",
+        "<!-- <a/>",
+    ] {
+        assert_eq!(r.eval(&parse(wrong, "application/xml", "d.getElementsByTagName('parsererror').length")).unwrap(), "1", "{wrong}");
+    }
+    assert_eq!(r.eval(&parse("<p>a", "text/html", "[d.contentType, d.body.innerHTML]")).unwrap(), "text/html,<p>a</p>");
+    assert_eq!(r.eval("try { new DOMParser().parseFromString('', 'text/plain') } catch (e) { e.name }").unwrap(), "TypeError");
+}
+
+#[test]
+fn functions_of_the_browser_do_not_show_how_they_are_made() {
+    let mut r = rt("");
+    let native = "/^function \\w*\\(\\) \\{ \\[native code\\] \\}$/";
+    for f in ["setTimeout", "fetch", "document.querySelector", "HTMLElement", "Function.prototype.toString", "Array.prototype.map"] {
+        assert_eq!(r.eval(&format!("{native}.test(Function.prototype.toString.call({f}))")).unwrap(), "true", "{f}");
+    }
+    assert_eq!(r.eval("(function own(a) { return a })+''").unwrap(), "function own(a) { return a }");
+    assert_eq!(r.eval("try { Function.prototype.toString.call({}) } catch (e) { e.name }").unwrap(), "TypeError");
+}
+
+#[test]
+fn scripts_told_to_run_in_their_order() {
+    let mut r = rt("<body><script async src=own.js></script></body>");
+    r.start_async_scripts();
+    r.start_async_scripts();
+    r.run_script(
+        None,
+        "window.ran = ''; window.asyncs = [];
+         for (const n of ['a', 'b', 'c']) {
+           const s = document.createElement('script');
+           asyncs.push(s.async);
+           s.src = n;
+           if (n !== 'c') s.async = false;
+           asyncs.push(s.async);
+           document.body.appendChild(s);
+         }",
+        "t",
+    );
+    assert_eq!(r.eval("asyncs.join()").unwrap(), "true,false,true,false,true,true");
+    let asked: Vec<_> = r
+        .take_requests()
+        .into_iter()
+        .filter_map(|q| if let HostRequest::LoadScript { node, url } = q { Some((node, url)) } else { None })
+        .collect();
+    assert_eq!(asked.len(), 4);
+    for i in [2, 3, 1, 0] {
+        assert!(r.scripts_pending());
+        let name = asked[i].1.rsplit('/').next().unwrap();
+        r.run_loaded_script(asked[i].0, Ok(format!("ran += '{name} '").into()), &asked[i].1);
+    }
+    assert_eq!(r.eval("ran").unwrap(), "c a b own.js ");
+    assert!(!r.scripts_pending());
+}
+
+#[test]
 fn lifecycle_events_and_location() {
     let mut r = rt("<body></body>");
     r.run_script(
@@ -709,6 +815,21 @@ fn module_requests(r: &mut Runtime) -> Vec<String> {
         r.take_requests().into_iter().filter_map(|q| if let HostRequest::LoadModule { url } = q { Some(url) } else { None }).collect();
     urls.sort();
     urls
+}
+
+#[test]
+fn modules_a_page_made_itself_are_there_at_once() {
+    let mut r = rt("<body></body>");
+    r.eval(
+        "window.log = []; const url = (s) => URL.createObjectURL(new Blob([s], { type: 'text/javascript' }));
+        const a = url('export const a = 1'), b = url(`import { a } from '${a}'; export default a + 1`);
+        import(b).then((m) => log.push(m.default), (e) => log.push(e));
+        import('blob:https://example.com/nothing').catch((e) => log.push(e.name));
+        const s = document.createElement('script'); s.type = 'module'; s.src = url('log.push(3)'); document.body.append(s); 0",
+    )
+    .unwrap();
+    assert!(module_requests(&mut r).is_empty());
+    assert_eq!(r.eval("log.sort().join()").unwrap(), "2,3,TypeError");
 }
 
 #[test]

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use oxide_css::color::Space;
 use oxide_css::paint::{ColorStop, Gradient, GradientShape, RadialSize};
 use oxide_css::values::{ColorValue, Rgba};
 
@@ -98,22 +99,35 @@ fn radii(circle: bool, size: &RadialSize, (cx, cy): (f32, f32), (w, h): (f32, f3
     (rx.max(1e-3), ry.max(1e-3))
 }
 
-/// Rasterises `g` for a box of `w` × `h` (CSS px) into premultiplied RGBA8 at the
-/// given texture size.
-pub fn rasterize(g: &Gradient, current: Rgba, w: f32, h: f32, tw: u32, th: u32) -> Vec<u8> {
+/// How many stops one between two others is made of, where colours aren't mixed in sRGB.
+const FINE: usize = 16;
+
+/// The colours of `g`'s stops, premultiplied, and where they are. Between two that aren't
+/// mixed in sRGB there are others.
+fn stops(g: &Gradient, current: Rgba, length: f32) -> (Vec<[f32; 4]>, Vec<f32>) {
+    let own = |c: ColorValue| if let ColorValue::Rgba(c) = c { c } else { current };
+    let float = |c: Rgba| [c.r, c.g, c.b, c.a].map(|v| f32::from(v) / 255.0);
+    let pre = |[r, g, b, a]: [f32; 4]| [r * a, g * a, b * a, a];
+    let pos = stop_positions(&g.stops, length);
+    let colors: Vec<[f32; 4]> = g.stops.iter().map(|s| float(own(s.color))).collect();
+    if g.mix.space == Space::Srgb {
+        return (colors.into_iter().map(pre).collect(), pos);
+    }
+    let mut out = (vec![pre(colors[0])], vec![pos[0]]);
+    for i in 1..colors.len() {
+        let (a, b, from, to) = (colors[i - 1], colors[i], pos[i - 1], pos[i]);
+        for k in 1..=FINE {
+            let t = k as f32 / FINE as f32;
+            out.0.push(pre(if k == FINE { b } else { oxide_css::color::mixed(a, b, t, g.mix) }));
+            out.1.push(from + (to - from) * t);
+        }
+    }
+    out
+}
+
+/// The premultiplied colour of `g` at each point of a box of `w` × `h`.
+pub fn colors(g: &Gradient, current: Rgba, w: f32, h: f32) -> impl Fn(f32, f32) -> [f32; 4] {
     let (w, h) = (w.max(1.0), h.max(1.0));
-    let colors: Vec<[f32; 4]> = g
-        .stops
-        .iter()
-        .map(|s| {
-            let c = match s.color {
-                ColorValue::Rgba(c) => c,
-                ColorValue::CurrentColor => current,
-            };
-            let a = c.a as f32 / 255.0;
-            [c.r as f32 / 255.0 * a, c.g as f32 / 255.0 * a, c.b as f32 / 255.0 * a, a]
-        })
-        .collect();
     // t(x, y) along the gradient and the length stop positions resolve against.
     let (length, t_at): (f32, Box<dyn Fn(f32, f32) -> f32>) = match &g.shape {
         GradientShape::Linear { angle } => {
@@ -127,15 +141,26 @@ pub fn rasterize(g: &Gradient, current: Rgba, w: f32, h: f32, tw: u32, th: u32) 
             let (rx, ry) = radii(*circle, size, (cx, cy), (w, h));
             (rx, Box::new(move |x, y| ((x - cx) / rx).hypot((y - cy) / ry)))
         }
+        GradientShape::Conic { from, center } => {
+            let (cx, cy, from) = (center.0.resolve(w), center.1.resolve(h), from / 360.0);
+            (1.0, Box::new(move |x, y| ((x - cx).atan2(cy - y) / std::f32::consts::TAU - from).rem_euclid(1.0)))
+        }
     };
+    let ((colors, pos), repeating) = (stops(g, current, length), g.repeating);
+    move |x, y| sample(&colors, &pos, t_at(x, y), repeating)
+}
 
-    let pos = stop_positions(&g.stops, length);
+/// Rasterises `g` for a box of `w` × `h` (CSS px) into premultiplied RGBA8 at the
+/// given texture size.
+pub fn rasterize(g: &Gradient, current: Rgba, w: f32, h: f32, tw: u32, th: u32) -> Vec<u8> {
+    let (w, h) = (w.max(1.0), h.max(1.0));
+    let color_at = colors(g, current, w, h);
     let mut out = vec![0u8; (tw * th * 4) as usize];
     for j in 0..th {
         let y = (j as f32 + 0.5) / th as f32 * h;
         for i in 0..tw {
             let x = (i as f32 + 0.5) / tw as f32 * w;
-            let c = sample(&colors, &pos, t_at(x, y), g.repeating);
+            let c = color_at(x, y);
             let o = ((j * tw + i) * 4) as usize;
             for k in 0..4 {
                 out[o + k] = (c[k].clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -196,6 +221,7 @@ pub fn texture(g: &Gradient, current: Rgba, w: f32, h: f32) -> (u64, Arc<[u8]>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxide_css::paint::MixIn;
     use oxide_css::values::LengthPercentage as LP;
 
     fn stop((c, position): (Rgba, Option<LP>)) -> ColorStop {
@@ -203,7 +229,7 @@ mod tests {
     }
 
     fn paint(shape: GradientShape, stops: Vec<(Rgba, Option<LP>)>, repeating: bool) -> Gradient {
-        Gradient { shape, stops: stops.into_iter().map(stop).collect(), repeating }
+        Gradient { shape, stops: stops.into_iter().map(stop).collect(), repeating, mix: MixIn::default() }
     }
 
     fn rasterize(g: &Gradient, w: f32, h: f32, tw: u32, th: u32) -> Vec<u8> {
@@ -268,6 +294,38 @@ mod tests {
         let (_, a, _) = texture(&g, Rgba::BLACK, 100.0, 100.0);
         let (_, b, _) = texture(&g, Rgba::BLACK, 100.0, 100.0);
         assert!(Arc::ptr_eq(&a, &b), "rasters are cached");
+    }
+
+    #[test]
+    fn conic_gradients_go_around() {
+        let half = LP { px: 0.0, percent: 50.0 };
+        let (red, blue) = (Rgba::rgb(0xff0000), Rgba::rgb(0x0000ff));
+        let quarter = Some(LP { px: 0.0, percent: 25.0 });
+        let pie = GradientShape::Conic { from: 0.0, center: (half, half) };
+        let g = paint(pie, vec![(red, None), (red, quarter), (blue, quarter), (blue, None)], false);
+        let img = rasterize(&g, 100.0, 100.0, 100, 100);
+        assert_eq!(px(&img, 100, 80, 20), [255, 0, 0, 255], "the first quarter is on the top right");
+        for (x, y) in [(80, 80), (20, 80), (20, 20)] {
+            assert_eq!(px(&img, 100, x, y), [0, 0, 255, 255]);
+        }
+    }
+
+    #[test]
+    fn colours_are_mixed_where_told() {
+        let across = |mix| Gradient {
+            mix,
+            ..paint(GradientShape::Linear { angle: 90.0 }, vec![(Rgba::rgb(0xffff00), None), (Rgba::rgb(0x0000ff), None)], false)
+        };
+        let middle = |space, way| px(&rasterize(&across(MixIn { space, way }), 101.0, 1.0, 101, 1), 101, 50, 0);
+        assert!(middle(Space::Srgb, "shorter")[..3].iter().all(|v| (125..=130).contains(v)));
+        let (light, lab) = (middle(Space::Linear, "shorter"), middle(Space::Oklab, "shorter"));
+        let (long, down) = (middle(Space::Oklch, "increasing"), middle(Space::Oklch, "decreasing"));
+        assert!(light[0] > 180, "{light:?}");
+        assert!(lab[1] > lab[0] && lab[2] > 160, "{lab:?}");
+        assert!(long[1] > 160 && long[0] < 60, "through green: {long:?}");
+        assert_eq!(long, middle(Space::Oklch, "shorter"));
+        assert!(down[0] > 180 && down[1] < 140, "through red: {down:?}");
+        assert_eq!(down, middle(Space::Oklch, "longer"));
     }
 
     #[test]

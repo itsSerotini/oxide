@@ -28,6 +28,27 @@ use crate::{DisplayList, TextMeasurer};
 /// How many fragments a box keeps: containers try more than one size on the boxes in them.
 const KEPT: usize = 3;
 
+/// What is known of heights while widths are looked for: that of the containing block
+/// (percentages count from it), and the one the box itself is going to be stretched to.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Tall {
+    pub around: Option<f32>,
+    pub own: Option<f32>,
+}
+
+/// How far a `-webkit-line-clamp` box is.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Clamp {
+    /// Lines left to show.
+    pub left: u32,
+    /// Something is known to follow the last of them: it ends in an ellipsis.
+    pub more: bool,
+    /// Something was left out after it.
+    pub skipped: bool,
+    /// Where it ends, in the coordinates of the formatting context.
+    pub end: f32,
+}
+
 /// What [`Ctx::block`] is told about a box, except for its surroundings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Given {
@@ -37,7 +58,7 @@ pub(super) struct Given {
     pub h: Option<f32>,
     pub absorb_top: bool,
     /// Lines left in the clamped box around it.
-    pub clamp: Option<u32>,
+    pub clamp: Option<Clamp>,
     /// Which tracks it got from the grid around it, if it is a subgrid (else 0).
     pub sub: u64,
 }
@@ -56,7 +77,7 @@ struct Kept {
     /// The absolutely positioned boxes it left to others, by their distance from it in
     /// tree order.
     left: Vec<u32>,
-    clamp: Option<u32>,
+    clamp: Option<Clamp>,
     /// The box's number at the time.
     order: u32,
     frag: Fragment,
@@ -66,6 +87,8 @@ struct Kept {
 #[derive(Debug, Default)]
 pub(super) struct Memo {
     pub intrinsic: Option<(f32, f32)>,
+    /// Which height they were found with, if that counted.
+    pub intrinsic_at: Option<Tall>,
     pub pieces: Option<Arc<Vec<Piece>>>,
     kept: Vec<Kept>,
 }
@@ -90,6 +113,11 @@ impl<'t> Ctx<'t, '_> {
             bfc.floats.extend_from_slice(&kept.floats);
             bfc.top = bfc.top.min(at.1 + (kept.top - kept.at.1));
             self.clamp = kept.clamp;
+            if let (Some(c), Some(was)) = (&mut self.clamp, given.clamp)
+                && was.left > 0
+            {
+                c.end += at.1 - kept.at.1;
+            }
         }
         for d in kept.left.clone() {
             let p = self.by_order[(b.order + d) as usize];
@@ -363,6 +391,16 @@ mod tests {
         "position:fixed;top:5px",
         "text-indent:10px",
         "vertical-align:middle",
+        "vertical-align:super",
+        "vertical-align:-3px",
+        "vertical-align:bottom",
+        "position:relative;left:4px;opacity:0.6",
+        "text-wrap:balance",
+        "overflow-wrap:anywhere",
+        "display:flex;flex-direction:column-reverse",
+        "display:flex;flex-wrap:wrap-reverse;align-items:baseline",
+        "display:flex;flex-flow:column wrap;height:60px",
+        "margin:auto",
         "list-style:decimal inside",
         "display:list-item;list-style:upper-roman",
         "width:min-content",
@@ -442,7 +480,10 @@ mod tests {
                     }
                     let ctx = StyleContext { media: MediaContext { width, height: 200.0, ..Default::default() }, ..Default::default() };
                     let styles = compute_styles(&doc, &[&sheet], &ctx);
-                    let sizes = |n: NodeId| n.index().is_multiple_of(2).then_some((40.0, 30.0));
+                    let sizes = |p: crate::boxes::Pictured<'_>| match p {
+                        crate::boxes::Pictured::Node(n) => n.index().is_multiple_of(2).then_some((40.0, 30.0)),
+                        crate::boxes::Pictured::Url(_) => Some((20.0, 10.0)),
+                    };
                     let again = known.layout(&doc, &styles, &form, width, 200.0, &mut FixedMeasurer, &sizes).0;
                     let whole = Layouter::default().layout(&doc, &styles, &form, width, 200.0, &mut FixedMeasurer, &sizes).0;
                     if let Some(d) = again.difference(&whole) {

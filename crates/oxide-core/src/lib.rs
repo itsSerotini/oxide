@@ -39,6 +39,7 @@ pub mod svg;
 pub mod updates;
 pub mod watchdog;
 pub mod windows;
+mod woff2;
 
 pub use arrange::{GroupColor, Spot};
 pub use session::{ProfileChange, Session, SessionGroup, SessionTab, SessionWorkspace};
@@ -836,6 +837,7 @@ impl Browser {
             | LoadEvent::PostMessage { .. }
             | LoadEvent::Copy { .. }
             | LoadEvent::OpenPicker { .. }
+            | LoadEvent::Complain { .. }
             | LoadEvent::Site { .. }
             | LoadEvent::OpenTab { .. }
             | LoadEvent::TellWindow { .. }

@@ -156,6 +156,13 @@ pub enum LoadEvent {
         nav: u64,
         node: oxide_html::NodeId,
     },
+    /// What is wrong with a field of a form that wasn't sent.
+    Complain {
+        tab: TabId,
+        nav: u64,
+        node: oxide_html::NodeId,
+        text: String,
+    },
     /// The page wants something else of a window.
     TellWindow {
         tab: TabId,
@@ -532,12 +539,13 @@ impl Loader {
         let handle = self.rt.spawn(async move {
             let unfinished = Unfinished { tab, nav, tx: tx.clone(), wake: wake.clone() };
             let result = crate::page::load_page_with(&net, url, post, asked_by, frame, media, progress).await.map(Arc::new);
-            let page = result.as_ref().ok().cloned();
+            // (Before the first layout, which says whether fonts are still to come.)
+            let page = result.as_ref().ok().map(|p| (p.clone(), p.fonts.want(p)));
             let _ = tx.send((LoadEvent::Done { tab, nav, result }, None));
             drop(unfinished);
             wake();
             // Images stream in after the page is shown; repaint at most every 50 ms.
-            if let Some(page) = page {
+            if let Some((page, faces)) = page {
                 let last = std::sync::Mutex::new(std::time::Instant::now() - std::time::Duration::from_secs(1));
                 let (itx, iwake) = (tx.clone(), wake.clone());
                 let notify = move || {
@@ -551,7 +559,19 @@ impl Loader {
                 };
                 // Fonts and images stream in together; each arrival relays the page out.
                 let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(notify);
-                tokio::join!(crate::fonts::load_fonts(&net, page.clone(), notify.clone()), crate::image::load_images(&net, page, notify));
+                // (The last font isn't held back: scripts wait for the layout with it.)
+                let (ftx, fwake, soon, fonts) = (tx.clone(), wake.clone(), notify.clone(), page.fonts.clone());
+                let font_came = move || {
+                    if fonts.are_coming() {
+                        return soon();
+                    }
+                    let _ = ftx.send((LoadEvent::ImagesUpdated { tab, nav }, None));
+                    fwake();
+                };
+                tokio::join!(
+                    crate::fonts::load_faces(&net, &page, faces, &font_came),
+                    crate::image::load_images(&net, page.clone(), notify.clone())
+                );
                 let _ = tx.send((LoadEvent::ImagesUpdated { tab, nav }, None));
                 wake();
             }

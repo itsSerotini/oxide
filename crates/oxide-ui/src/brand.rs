@@ -72,9 +72,12 @@ pub fn draw(ui: &mut Ui, brand: Brand, rect: Rect, opacity: f32) {
         clip: Rect::EVERYTHING,
         round: dst,
         radii: [0.0; 4],
+        cut: oxide_gfx::Cut::NONE,
         opacity,
         mask: None,
+        filter: None,
         turn: None,
+        behind: None,
     });
 }
 

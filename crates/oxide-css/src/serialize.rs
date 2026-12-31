@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use crate::container::ContainerType;
 use crate::counters::{ListStyleType, Part};
 use crate::easing::Easing;
+use crate::features;
 use crate::grid::GridLine;
 use crate::paint::{Gradient, GradientShape, ImageSource, RadialSize};
 use crate::style::*;
@@ -30,6 +31,7 @@ pub struct Used {
 
 /// Every longhand [`property`] answers for.
 pub const PROPERTIES: &[&str] = &[
+    "accent-color",
     "align-content",
     "align-items",
     "align-self",
@@ -41,7 +43,10 @@ pub const PROPERTIES: &[&str] = &[
     "animation-name",
     "animation-play-state",
     "animation-timing-function",
+    "appearance",
     "aspect-ratio",
+    "backdrop-filter",
+    "backface-visibility",
     "background-attachment",
     "background-clip",
     "background-color",
@@ -73,7 +78,10 @@ pub const PROPERTIES: &[&str] = &[
     "box-sizing",
     "break-inside",
     "caption-side",
+    "caret-color",
     "clear",
+    "clip",
+    "clip-path",
     "color",
     "color-scheme",
     "column-count",
@@ -93,6 +101,7 @@ pub const PROPERTIES: &[&str] = &[
     "cursor",
     "display",
     "fill",
+    "filter",
     "flex-basis",
     "flex-direction",
     "flex-grow",
@@ -100,8 +109,14 @@ pub const PROPERTIES: &[&str] = &[
     "flex-wrap",
     "float",
     "font-family",
+    "font-feature-settings",
+    "font-kerning",
     "font-size",
     "font-style",
+    "font-variant-caps",
+    "font-variant-ligatures",
+    "font-variant-numeric",
+    "font-variant-position",
     "font-weight",
     "grid-auto-columns",
     "grid-auto-flow",
@@ -114,6 +129,7 @@ pub const PROPERTIES: &[&str] = &[
     "grid-template-columns",
     "grid-template-rows",
     "height",
+    "isolation",
     "justify-content",
     "justify-items",
     "justify-self",
@@ -126,10 +142,15 @@ pub const PROPERTIES: &[&str] = &[
     "margin-left",
     "margin-right",
     "margin-top",
+    "mask-image",
+    "mask-position",
+    "mask-repeat",
+    "mask-size",
     "max-height",
     "max-width",
     "min-height",
     "min-width",
+    "mix-blend-mode",
     "object-fit",
     "object-position",
     "opacity",
@@ -152,16 +173,23 @@ pub const PROPERTIES: &[&str] = &[
     "row-gap",
     "scale",
     "scroll-behavior",
+    "scrollbar-width",
     "table-layout",
     "text-align",
     "text-decoration-color",
     "text-decoration-line",
+    "text-decoration-style",
+    "text-decoration-thickness",
     "text-indent",
     "text-overflow",
+    "text-shadow",
     "text-transform",
+    "text-underline-offset",
+    "text-wrap-style",
     "top",
     "transform",
     "transform-origin",
+    "transform-style",
     "transition-delay",
     "transition-duration",
     "transition-property",
@@ -177,6 +205,7 @@ pub const PROPERTIES: &[&str] = &[
     "z-index",
     "-webkit-box-orient",
     "-webkit-line-clamp",
+    "-webkit-text-fill-color",
 ];
 
 /// A number as CSS text, without the noise of `f32` arithmetic.
@@ -247,6 +276,12 @@ fn gradient(s: &ComputedStyle, g: &Gradient) -> String {
                 _ => format!("{}deg", num(*angle)),
             },
         ),
+        GradientShape::Conic { from, center } => {
+            let from = if *from == 0.0 { String::new() } else { format!("from {}deg", num(*from)) };
+            let half = |l: &LP| l.px == 0.0 && l.percent == 50.0;
+            let at = if half(&center.0) && half(&center.1) { String::new() } else { format!("at {} {}", lp(center.0), lp(center.1)) };
+            ("conic-gradient", [from, at].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" "))
+        }
         GradientShape::Radial { circle, size, center } => {
             let half = LP { px: 0.0, percent: 50.0 };
             let size = match size {
@@ -277,6 +312,31 @@ fn seconds(list: &[f32]) -> String {
 
 fn list<T>(list: &[T], one: impl Fn(&T) -> String) -> String {
     list.iter().map(one).collect::<Vec<_>>().join(", ")
+}
+
+fn bg_size(b: BgSize) -> String {
+    match b {
+        BgSize::Auto | BgSize::Natural(_) => "auto".into(),
+        BgSize::Cover => "cover".into(),
+        BgSize::Contain => "contain".into(),
+        BgSize::Explicit(w, LPA::Auto) => lpa(w),
+        BgSize::Explicit(w, h) => format!("{} {}", lpa(w), lpa(h)),
+    }
+}
+
+/// Always as percentages when zero, as browsers write the initial value.
+fn bg_position((x, y): (LP, LP)) -> String {
+    let one = |v: LP| if v.is_zero() { "0%".into() } else { lp(v) };
+    format!("{} {}", one(x), one(y))
+}
+
+fn bg_repeat(r: (BgRepeat, BgRepeat)) -> String {
+    match r {
+        (BgRepeat::Repeat, BgRepeat::No) => "repeat-x".into(),
+        (BgRepeat::No, BgRepeat::Repeat) => "repeat-y".into(),
+        (x, y) if x == y => x.as_str().into(),
+        (x, y) => format!("{} {}", x.as_str(), y.as_str()),
+    }
 }
 
 fn layers<T>(list: &crate::paint::Layers<T>, one: impl Fn(&T) -> String) -> String {
@@ -331,6 +391,9 @@ pub fn goes_by_layout(s: &ComputedStyle, name: &str) -> bool {
 pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> {
     if name.starts_with("--") {
         return s.custom.get(name).map(|v| crate::parser::to_css(v));
+    }
+    if name.starts_with("-webkit-mask") {
+        return property(s, &name[8..], layout);
     }
     let color = |c: ColorValue| rgba(s.resolve_color(c));
     let all = |names: [&str; 4]| -> Option<String> {
@@ -405,7 +468,9 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         let used = layout.tracks.as_deref().filter(|_| grid);
         crate::grid::track_list_text(
             list,
-            used.map(|t| if columns { (t.columns.as_slice(), t.listed[0]) } else { (t.rows.as_slice(), t.listed[1]) }),
+            used.map(|t| {
+                if columns { (t.columns.as_slice(), t.listed[0], t.before[0]) } else { (t.rows.as_slice(), t.listed[1], t.before[1]) }
+            }),
         )
     };
     let name = crate::style::physical(name);
@@ -476,24 +541,13 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         "color" => rgba(s.color),
         "background-color" => color(s.background_color),
         "background-image" => layers(&s.background_image, |i| image(s, i)),
-        "background-size" => layers(&s.background_size, |b| match *b {
-            BgSize::Auto => "auto".into(),
-            BgSize::Cover => "cover".into(),
-            BgSize::Contain => "contain".into(),
-            BgSize::Explicit(w, LPA::Auto) => lpa(w),
-            BgSize::Explicit(w, h) => format!("{} {}", lpa(w), lpa(h)),
-        }),
-        "background-position" => {
-            // Always as percentages when zero, as browsers write the initial value.
-            let one = |v: LP| if v.is_zero() { "0%".into() } else { lp(v) };
-            layers(&s.background_position, |p| format!("{} {}", one(p.0), one(p.1)))
-        }
-        "background-repeat" => layers(&s.background_repeat, |r| match *r {
-            (BgRepeat::Repeat, BgRepeat::No) => "repeat-x".into(),
-            (BgRepeat::No, BgRepeat::Repeat) => "repeat-y".into(),
-            (x, y) if x == y => x.as_str().into(),
-            (x, y) => format!("{} {}", x.as_str(), y.as_str()),
-        }),
+        "background-size" => layers(&s.background_size, |b| bg_size(*b)),
+        "background-position" => layers(&s.background_position, |p| bg_position(*p)),
+        "background-repeat" => layers(&s.background_repeat, |r| bg_repeat(*r)),
+        "mask-image" => image(s, &s.mask_image),
+        "mask-size" => bg_size(s.mask_size),
+        "mask-position" => bg_position(s.mask_position),
+        "mask-repeat" => bg_repeat(s.mask_repeat),
         "background-origin" => layers(&s.background_origin, |b| b.as_str().into()),
         "background-clip" => layers(&s.background_clip, |b| b.as_str().into()),
         "background-attachment" => layers(&s.background_attachment, |a| a.as_str().into()),
@@ -524,6 +578,29 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
             };
             s.box_shadow.iter().map(one).collect::<Vec<_>>().join(", ")
         }
+        "text-shadow" => {
+            if s.text_look.shadows.is_empty() {
+                return Some("none".into());
+            }
+            let one = |b: &crate::paint::Shadow| format!("{} {} {} {}", color(b.color), px(b.x), px(b.y), px(b.blur));
+            s.text_look.shadows.iter().map(one).collect::<Vec<_>>().join(", ")
+        }
+        "-webkit-text-fill-color" => color(s.text_look.fill.unwrap_or(ColorValue::CurrentColor)),
+        "caret-color" => color(s.text_look.caret.unwrap_or(ColorValue::CurrentColor)),
+        "accent-color" => s.text_look.accent.map_or("auto".into(), color),
+        "text-underline-offset" => s.text_look.underline_offset.map_or("auto".into(), lp),
+        "text-decoration-style" => s.look.line_style.as_str().into(),
+        "text-decoration-thickness" => s.look.line_width.map_or("auto".into(), lp),
+        "clip-path" => s.look.clip_path.as_ref().map_or("none".into(), |c| c.to_css()),
+        "clip" => s.look.clip.map_or("auto".into(), |c| format!("rect({})", c.map(|v| v.map_or("auto".into(), px)).join(", "))),
+        "filter" => crate::look::filter_text(s.look.filter.as_deref(), &color),
+        "backdrop-filter" => crate::look::filter_text(s.look.backdrop_filter.as_deref(), &color),
+        "mix-blend-mode" => s.look.blend.as_str().into(),
+        "isolation" => if s.look.isolated { "isolate" } else { "auto" }.into(),
+        "scrollbar-width" => s.look.scrollbar.as_str().into(),
+        "backface-visibility" => if s.look.backface_hidden { "hidden" } else { "visible" }.into(),
+        "transform-style" => if s.look.keeps_space { "preserve-3d" } else { "flat" }.into(),
+        "appearance" => if s.appearance { "auto" } else { "none" }.into(),
         "transform" => match &s.transform {
             None => "none".into(),
             Some(t) => {
@@ -567,6 +644,13 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         }
         "font-size" => px(s.font_size),
         "font-weight" => s.font_weight.to_string(),
+        "font-feature-settings" => s.letters.settings_to_css(),
+        "font-kerning" => features::to_css(name, s.letters.kerning),
+        "font-variant" => s.letters.variant_to_css(),
+        "font-variant-caps" => features::to_css(name, s.letters.caps),
+        "font-variant-ligatures" => features::to_css(name, s.letters.ligatures),
+        "font-variant-numeric" => features::to_css(name, s.letters.numeric),
+        "font-variant-position" => features::to_css(name, s.letters.position),
         "font-style" => s.font_style.as_str().into(),
         "line-height" => match s.line_height {
             LineHeight::Normal => "normal".into(),
@@ -588,7 +672,17 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         "text-transform" => s.text_transform.as_str().into(),
         "text-indent" => lp(s.text_indent),
         "white-space" => s.white_space.as_str().into(),
-        "overflow-wrap" | "word-wrap" => if s.overflow_wrap { "break-word" } else { "normal" }.into(),
+        "overflow-wrap" | "word-wrap" => match (s.wrap_anywhere, s.overflow_wrap) {
+            (true, _) => "anywhere",
+            (_, true) => "break-word",
+            _ => "normal",
+        }
+        .into(),
+        "text-wrap" | "text-wrap-style" if s.text_balance => "balance".into(),
+        "text-wrap" | "text-wrap-mode" => {
+            if matches!(s.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre) { "nowrap" } else { "wrap" }.into()
+        }
+        "text-wrap-style" => "auto".into(),
         "word-break" => if s.word_break_all { "break-all" } else { "normal" }.into(),
         "letter-spacing" => {
             if s.letter_spacing == 0.0 {
@@ -598,7 +692,11 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
             }
         }
         "word-spacing" => px(s.word_spacing),
-        "vertical-align" => s.vertical_align.as_str().into(),
+        "vertical-align" => match (s.vertical_align, s.vertical_align.word()) {
+            (_, Some(word)) => word.into(),
+            (VerticalAlign::Raised(by), _) => lp(by),
+            _ => "baseline".into(),
+        },
         "list-style-type" => s.list_style_type.to_css(),
         "counter-reset" => crate::counters::changes_text(&s.counter_reset),
         "counter-increment" => crate::counters::changes_text(&s.counter_increment),
@@ -729,6 +827,7 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
                 let style = |s: &ListStyleType| if *s == ListStyleType::Decimal { String::new() } else { format!(", {}", s.to_css()) };
                 let one = |p: &Part| match p {
                     Part::Text(t) => string(t),
+                    Part::Image(u) => format!("url({})", string(u)),
                     Part::Counter { name, join: None, style: s } => format!("counter({name}{})", style(s)),
                     Part::Counter { name, join: Some(join), style: s } => format!("counters({name}, {}{})", string(join), style(s)),
                 };
@@ -825,6 +924,9 @@ mod tests {
             ("grid-template-areas: 'a a' '. b'", "grid-template-areas", "\"a a\" \". b\""),
             ("grid-area: a", "grid-area", "a"),
             ("grid-row: 1 / span 2", "grid-row", "1 / span 2"),
+            ("mask: url(a.svg) 0 5px / contain no-repeat", "mask-image", "url(\"a.svg\")"),
+            ("mask: url(a.svg) 0 5px / contain no-repeat", "-webkit-mask-position", "0% 5px"),
+            ("grid-template-rows: fit-content(5px)", "grid-template-rows", "fit-content(5px)"),
             ("grid-column: 2", "grid-column", "2"),
             ("columns: 3 10px", "columns", "10px 3"),
             ("transition: color 1s ease-in 2s, all 3s", "transition", "color 1s ease-in 2s, 3s"),

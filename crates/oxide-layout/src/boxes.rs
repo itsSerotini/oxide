@@ -4,9 +4,9 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use oxide_css::counters::CounterStyles;
-use oxide_css::style::{Display, Float, Overflow, Position};
-use oxide_css::values::{Rgba, clamp_length};
+use oxide_css::counters::{CounterStyles, Part};
+use oxide_css::style::{BgSize, BorderStyle, BoxSizing, Display, Float, ListStylePosition, ListStyleType, Overflow, Position};
+use oxide_css::values::{LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba, clamp_length};
 use oxide_css::{ComputedStyle, Styles};
 use oxide_html::checked::flag;
 use oxide_html::{Document, FormState, NodeData, NodeId, form};
@@ -34,7 +34,8 @@ pub struct Field {
 pub enum Replaced {
     /// `<img>`, `<video>`, `<canvas>`, `<iframe>`…. With `by_node`, the browser paints the
     /// element's content (an image, a frame); the others are placeholders.
-    Image { width: f32, height: f32, intrinsic: Option<(f32, f32)>, node: NodeId, by_node: bool, ratio: Option<f32> },
+    /// `fills`: it has a shape but no size, so it is as wide as there is room.
+    Image { width: f32, height: f32, intrinsic: Option<(f32, f32)>, node: NodeId, by_node: bool, ratio: Option<f32>, fills: bool },
     /// Form controls showing text: buttons, selects and text fields. `rows` is a
     /// `<textarea>`'s visible line count (0 for single-line controls).
     Control { text: String, placeholder: bool, width: f32, rows: u32, field: Option<Field>, picker: Option<Picker> },
@@ -42,6 +43,8 @@ pub enum Replaced {
     Check { checked: bool, radio: bool, mixed: bool },
     /// `<input type=range>`: how far along its value is, from 0 to 1.
     Slider { place: f32 },
+    /// `<progress>` and `<meter>`.
+    Gauge(form::Gauge),
     /// `<input type=color>`.
     Swatch { color: Rgba },
     /// `<input type=file>`: what is chosen, and whether that can be several.
@@ -53,6 +56,8 @@ pub enum Replaced {
 pub enum Picker {
     Date,
     Time,
+    /// The options of a menu.
+    Menu,
 }
 
 #[derive(Debug)]
@@ -73,7 +78,8 @@ pub enum InlineItem {
         style: Arc<ComputedStyle>,
         node: NodeId,
     },
-    /// An atomic inline: inline-block, inline-flex, inline-table or a replaced element.
+    /// An atomic inline: inline-block, inline-flex, inline-table or a replaced element. Or a
+    /// box out of flow, that only marks where it would be.
     Atomic {
         lbox: Box<LayoutBox>,
         link: Option<NodeId>,
@@ -153,11 +159,22 @@ pub struct Attrs {
     pub marker: Option<Arc<str>>,
     /// An item of a flex container or grid: it keeps its floats and margins to itself.
     pub item: bool,
+    /// Of a fixed box: the element around it whose `clip-path` cuts it off as well.
+    pub cut_by: Option<NodeId>,
+    /// Of a fixed box: the element around it that stacks what is in it.
+    pub stacked_in: Option<NodeId>,
 }
 
 impl Attrs {
     /// Those of a box without an element.
-    const NONE: Self = Self { button: false, disabled: false, colspan: 1, rowspan: 1, span: 1, marker: None, item: false };
+    const NONE: Self =
+        Self { button: false, disabled: false, colspan: 1, rowspan: 1, span: 1, marker: None, item: false, cut_by: None, stacked_in: None };
+}
+
+/// The style of what `n` is laid out in.
+fn style_of_container<'b>(b: &'b Builder<'_>, n: NodeId) -> Option<&'b ComputedStyle> {
+    let around = std::iter::successors(b.doc.flat_parent(n), |&p| b.doc.flat_parent(p));
+    around.filter_map(|p| b.styles.get(p)).find(|s| s.display != Display::Contents)
 }
 
 impl Builder<'_> {
@@ -166,20 +183,46 @@ impl Builder<'_> {
         let Some(e) = doc.element(n) else { return Attrs::NONE };
         let number = |a: &str| e.attr(a).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1);
         let numbered = style.display == Display::ListItem && style.list_style_type.counts();
-        let marker = || {
-            let own = *self.own_numbers.get_or_init(|| self.styles.all().any(counters::changes_items));
-            let place = own.then(|| self.counted().item(n)).flatten().unwrap_or_else(|| ordinal(doc, n));
-            Arc::from(self.written().marker(place, &style.list_style_type))
+        let holders = || {
+            use oxide_css::style::Position;
+            // (Up to its containing block, which holds it like any other box.)
+            let around = std::iter::successors(doc.flat_parent(n), |&p| doc.flat_parent(p));
+            let styled = around.filter_map(|p| Some((p, self.styles.get(p)?)));
+            let free: Vec<_> = styled.take_while(|(_, s)| !s.is_transformed() && !s.holds_by_filter()).collect();
+            let item = |p: NodeId| {
+                style_of_container(self, p)
+                    .is_some_and(|s| matches!(s.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid))
+            };
+            let stacks = |(p, s): &&(NodeId, &ComputedStyle)| {
+                matches!(s.position, Position::Fixed | Position::Sticky)
+                    || s.opacity < 1.0
+                    || s.look.clip_path.is_some()
+                    || s.composited.is_some()
+                    || s.z_index.is_some() && (s.position != Position::Static || item(*p))
+            };
+            let cut_by = free.iter().find(|(_, s)| s.look.clip_path.is_some()).map(|f| f.0);
+            (cut_by, free.iter().find(stacks).map(|f| f.0))
         };
+        let fixed = style.position == oxide_css::style::Position::Fixed && style.top_layer == 0;
+        let (cut_by, stacked_in) = if fixed { holders() } else { (None, None) };
         Attrs {
+            cut_by,
+            stacked_in,
             button: &*e.name == "button",
             disabled: e.attr("disabled").is_some(),
             colspan: number("colspan").clamp(1, 1000),
             rowspan: number("rowspan").min(65534),
             span: number("span").clamp(1, 1000),
-            marker: numbered.then(marker),
+            marker: numbered.then(|| self.marker(n, style)),
             item: false,
         }
+    }
+
+    /// What is before a list item that is numbered.
+    fn marker(&self, n: NodeId, style: &ComputedStyle) -> Arc<str> {
+        let own = *self.own_numbers.get_or_init(|| self.styles.all().any(counters::changes_items));
+        let place = own.then(|| self.counted().item(n)).flatten().unwrap_or_else(|| ordinal(self.doc, n));
+        Arc::from(self.written().marker(place, &style.list_style_type))
     }
 
     /// The page's `@counter-style`s.
@@ -253,6 +296,26 @@ impl LayoutBox {
         kind && self.node == o.node && self.link == o.link && self.attrs == o.attrs && same_style(&self.style, &o.style)
     }
 
+    /// Gives those with widths in `ch` the ones their fonts say.
+    pub fn fit_letters(&mut self, m: &mut dyn crate::text::TextMeasurer) {
+        if self.style.goes_by_letters() {
+            let mut font = crate::text::FontSpec::from_style(&self.style);
+            font.letter_spacing = 0.0;
+            let zero = m.width("0", &font);
+            Arc::make_mut(&mut self.style).with_zero(zero);
+        }
+        if let BoxKind::Inline(items) = &mut self.kind {
+            for i in items {
+                if let InlineItem::Atomic { lbox, .. } = i {
+                    lbox.fit_letters(m);
+                }
+            }
+        }
+        for c in &mut self.children {
+            c.fit_letters(m);
+        }
+    }
+
     /// Numbers this subtree's boxes in tree order, from `next`.
     pub fn number(&mut self, next: &mut u32) {
         self.order = *next;
@@ -293,8 +356,16 @@ impl LayoutBox {
     }
 }
 
-/// Intrinsic sizes of loaded images, by element.
-pub type ImageSizes<'a> = &'a dyn Fn(NodeId) -> Option<(f32, f32)>;
+/// Whose image it is.
+#[derive(Debug, Clone, Copy)]
+pub enum Pictured<'a> {
+    Node(NodeId),
+    /// The address of one in generated content.
+    Url(&'a str),
+}
+
+/// Intrinsic sizes of loaded images.
+pub type ImageSizes<'a> = &'a dyn Fn(Pictured<'_>) -> Option<(f32, f32)>;
 
 struct Builder<'a> {
     doc: &'a Document,
@@ -351,6 +422,16 @@ enum Child {
     Inline(InlineItem),
 }
 
+impl Child {
+    /// A box that ends the line it is in, or if it is out of flow, only has its place there.
+    fn of(b: LayoutBox) -> Self {
+        match b.is_out_of_flow() {
+            true => Self::Inline(InlineItem::Atomic { link: None, lbox: Box::new(b) }),
+            false => Self::Block(b),
+        }
+    }
+}
+
 fn is_link(doc: &Document, n: NodeId) -> bool {
     doc.element(n).is_some_and(|e| matches!(&*e.name, "a" | "area") && e.attr("href").is_some())
 }
@@ -404,7 +485,11 @@ impl<'a> Builder<'a> {
             }
             Some(kind @ (BoxKind::Table | BoxKind::TableRow)) => {
                 let kids = in_cells(self.block_level_children(children, &style, false), &style);
-                LayoutBox { node: Some(n), attrs: self.attrs(n, &style), style, kind, children: kids, link, order: 0 }
+                let mut b = LayoutBox { node: Some(n), attrs: self.attrs(n, &style), style, kind, children: kids, link, order: 0 };
+                if b.style.border_collapse && matches!(b.kind, BoxKind::Table) {
+                    crate::collapse::collapse(&mut b);
+                }
+                b
             }
             None if is_row_group(style.display) => {
                 let kids = in_cells(self.block_level_children(children, &style, false), &style);
@@ -438,10 +523,11 @@ impl<'a> Builder<'a> {
     }
 
     fn replaced(&self, n: NodeId, style: &ComputedStyle) -> Option<Replaced> {
-        let e = self.doc.element(n)?;
+        let e = self.doc.element(n).filter(|e| &*e.name != "object" || !self.is_fallback(n))?;
         let px = |l: oxide_css::values::LengthPercentageAuto| l.lp().filter(|l| l.percent == 0.0).map(|l| l.px);
         let sane = |v: &f32| v.is_finite();
         let attr_px = |a: &str| e.attr(a).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(sane);
+        let limits = |w: f32, h: f32| within(style, w, h);
         // `own`: the size it has by itself, if that has a shape to keep.
         let size = |own: Option<(f32, f32)>, (dw, dh): (f32, f32)| {
             let shape = own.map(|(w, h)| w / h).filter(|r| r.is_finite() && *r > 0.0);
@@ -456,44 +542,67 @@ impl<'a> Builder<'a> {
                 (Some(w), Some(h), _) => (w, h),
                 (Some(w), None, Some(r)) => (w, w / r),
                 (None, Some(h), Some(r)) => (h * r, h),
+                // Limits in px keep its shape too (CSS 2.2 §10.4).
+                (None, None, Some(_)) if dw > 0.0 && dh > 0.0 => limits(dw, dh),
                 (w, h, _) => (w.unwrap_or(dw), h.unwrap_or(dh)),
             };
             (clamp_length(w), clamp_length(h), ratio)
         };
+        let natural = |n| (self.sizes)(Pictured::Node(n)).map(|(w, h)| (w * style.zoom, h * style.zoom));
         Some(match &*e.name {
             "img" => {
-                let intrinsic = (self.sizes)(n);
+                let intrinsic = natural(n);
                 let (width, height, ratio) = size(intrinsic, intrinsic.unwrap_or((0.0, 0.0)));
-                Replaced::Image { width, height, intrinsic, node: n, by_node: true, ratio }
+                Replaced::Image { width, height, intrinsic, node: n, by_node: true, ratio, fills: false }
             }
             "svg" => {
-                // Painted by node (the browser rasterises it). Without a size of its own an
-                // SVG takes its viewBox's, else the 300×150 default of replaced elements.
+                // Painted by node (the browser rasterises it). Its attributes say its own size
+                // whatever styles say, and its viewBox the shape where they don't; without
+                // either it is 300×150 as other replaced elements.
                 let vb = e.attr("viewbox").and_then(|v| {
                     let n: Vec<f32> =
                         v.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|s| s.parse().ok()).filter(sane).collect();
                     (n.len() == 4 && n[2] > 0.0 && n[3] > 0.0).then(|| (n[2], n[3]))
                 });
-                let own = vb.unwrap_or((300.0, 150.0));
+                let said = |a: &str| {
+                    let v = e.attr(a)?.trim();
+                    let end = v.find(|c: char| c.is_ascii_alphabetic() || c == '%').unwrap_or(v.len());
+                    let unit = match &*v[end..].to_ascii_lowercase() {
+                        "" | "px" => style.zoom,
+                        "em" => style.font_size,
+                        "ex" => style.font_size / 2.0,
+                        "pt" => 4.0 / 3.0 * style.zoom,
+                        _ => return None,
+                    };
+                    v[..end].trim().parse::<f32>().ok().map(|n| n * unit).filter(|n| n.is_finite() && *n >= 0.0)
+                };
+                let own = match (said("width"), said("height"), vb.map(|(w, h)| w / h)) {
+                    (Some(w), None, Some(r)) => (w, w / r),
+                    (None, Some(h), Some(r)) => (h * r, h),
+                    (None, None, Some(_)) => vb.unwrap_or_default(),
+                    (w, h, _) => (w.unwrap_or(300.0), h.unwrap_or(150.0)),
+                };
+                let sized = said("width").or(said("height")).is_some();
                 let (width, height, ratio) = size(Some(own), own);
-                Replaced::Image { width, height, intrinsic: None, node: n, by_node: true, ratio }
+                let fills = vb.is_some() && !sized && style.width.is_auto() && px(style.height).is_none() && ratio.is_some();
+                Replaced::Image { width, height, intrinsic: None, node: n, by_node: true, ratio, fills }
             }
             "video" => {
                 // Painted by node (the browser shows the current picture); sized by its
                 // pictures once known, else the 300×150 default.
-                let intrinsic = (self.sizes)(n);
+                let intrinsic = natural(n);
                 let (width, height, ratio) = size(intrinsic, intrinsic.unwrap_or((300.0, 150.0)));
-                Replaced::Image { width, height, intrinsic, node: n, by_node: true, ratio }
+                Replaced::Image { width, height, intrinsic, node: n, by_node: true, ratio, fills: false }
             }
             "canvas" => {
                 // Its attributes are the size of its bitmap.
                 let own = (attr_px("width").unwrap_or(300.0).max(0.0), attr_px("height").unwrap_or(150.0).max(0.0));
                 let (width, height, ratio) = size(Some(own), own);
-                Replaced::Image { width, height, intrinsic: None, node: n, by_node: true, ratio }
+                Replaced::Image { width, height, intrinsic: None, node: n, by_node: true, ratio, fills: false }
             }
             "iframe" | "embed" | "object" => {
                 let (width, height, ratio) = size(None, (300.0, 150.0));
-                Replaced::Image { width, height, intrinsic: None, node: n, by_node: &*e.name == "iframe", ratio }
+                Replaced::Image { width, height, intrinsic: None, node: n, by_node: &*e.name == "iframe", ratio, fills: false }
             }
             "input" => {
                 let ty = e.attr("type").unwrap_or("text").to_ascii_lowercase();
@@ -516,7 +625,14 @@ impl<'a> Builder<'a> {
                     }
                     "file" => Replaced::Files { name: self.form.value(self.doc, n), many: e.attr("multiple").is_some() },
                     "submit" | "button" | "reset" => Replaced::Control {
-                        text: e.attr("value").unwrap_or(if ty == "reset" { "Reset" } else { "Submit" }).to_string(),
+                        text: e
+                            .attr("value")
+                            .unwrap_or(match &*ty {
+                                "reset" => "Reset",
+                                "submit" => "Submit",
+                                _ => "",
+                            })
+                            .to_string(),
                         placeholder: false,
                         width: 0.0,
                         rows: 0,
@@ -529,7 +645,8 @@ impl<'a> Builder<'a> {
                         Replaced::Control {
                             text,
                             placeholder,
-                            width: cols * style.font_size * 0.55,
+                            // (As wide as in other browsers: more than so many of its letters.)
+                            width: cols * style.font_size * 0.6413,
                             rows: 0,
                             field: self.field(n),
                             picker: picker(&ty),
@@ -544,22 +661,31 @@ impl<'a> Builder<'a> {
                 Replaced::Control {
                     text,
                     placeholder,
-                    width: cols * style.font_size * 0.55,
+                    // With room for a scrollbar.
+                    width: cols * style.font_size * 0.55 + 15.0,
                     rows: rows.min(1000),
                     field: self.field(n),
                     picker: None,
                 }
             }
+            "progress" | "meter" => Replaced::Gauge(form::gauge(self.doc, n)?),
             // A list box is a box like others.
             "select" if form::list_rows(self.doc, n).is_some() => return None,
             "select" => {
-                // The selected option (or the first), with a marker that it opens.
+                // The selected option (or the first), with a sign that it opens.
                 let label = self
                     .doc
                     .shown_option(n)
                     .map(|o| self.doc.text_content(o).split_whitespace().collect::<Vec<_>>().join(" "))
                     .unwrap_or_default();
-                Replaced::Control { text: format!("{label}  \u{25BE}"), placeholder: false, width: 0.0, rows: 0, field: None, picker: None }
+                Replaced::Control {
+                    text: label,
+                    placeholder: false,
+                    width: 0.0,
+                    rows: 0,
+                    field: None,
+                    picker: style.appearance.then_some(Picker::Menu),
+                }
             }
             _ => return None,
         })
@@ -592,11 +718,22 @@ impl<'a> Builder<'a> {
 
     fn children(&self, n: NodeId, style: &Arc<ComputedStyle>, link: Option<NodeId>) -> Vec<Child> {
         let mut out = Vec::new();
+        // (Markers outside are drawn beside the box.)
+        let marked = style.display == Display::ListItem && style.list_style_type != ListStyleType::None && !style.look.no_marker;
+        if marked && style.list_style_position == ListStylePosition::Inside {
+            let kind = &style.list_style_type;
+            let sign = if kind.counts() { self.marker(n, style) } else { Arc::from(CounterStyles::default().marker(1, kind)) };
+            let mut own = style.clone();
+            if let Some(c) = style.look.marker {
+                Arc::make_mut(&mut own).color = style.resolve_color(c);
+            }
+            out.push(Child::Inline(InlineItem::Text { text: format!("{sign} "), link: hit_of(&own, link, n), style: own, node: None }));
+        }
         if let Some(ps) = self.styles.before(n) {
             self.pseudo(n, ps, false, link, &mut out);
         }
         // The flat tree: hosts show their shadow tree, slots their assigned nodes.
-        for c in self.doc.flat_children(n) {
+        for c in self.shown(n) {
             self.child(n, c, style, link, &mut out);
         }
         if let Some(ps) = self.styles.after(n) {
@@ -605,28 +742,72 @@ impl<'a> Builder<'a> {
         out
     }
 
+    /// The children of `n` in the flat tree that have boxes: of a `<details>`, its summary
+    /// comes first, and the rest only while it is open, whatever styles say.
+    fn shown(&self, n: NodeId) -> Vec<NodeId> {
+        let mut kids = self.doc.flat_children(n);
+        if let Some(e) = self.doc.element(n).filter(|e| &*e.name == "details") {
+            let of = |k: &NodeId| self.doc.element(*k).is_some_and(|e| &*e.name == "summary");
+            let summary = kids.iter().position(of).map(|i| kids.remove(i));
+            if e.attr("open").is_none() {
+                kids.clear();
+            }
+            kids.splice(0..0, summary);
+        }
+        kids
+    }
+
     /// A `::before`/`::after` box with its generated text.
     fn pseudo(&self, n: NodeId, ps: &Arc<ComputedStyle>, after: bool, link: Option<NodeId>, out: &mut Vec<Child>) {
         let text = if counters::writes(ps) { self.counted().text(n, after, ps) } else { Counted::default().text(n, after, ps) };
         let text_item = |text: String| InlineItem::Text { text, style: ps.clone(), link: hit_of(ps, link, n), node: None };
+        // (Text beside an image isn't counted in.)
+        let pictures = ps.content.iter().flat_map(|c| c.iter()).any(|p| matches!(p, Part::Image(_)));
+        let items = || -> Vec<InlineItem> {
+            let parts = ps.content.iter().flat_map(|c| c.iter());
+            let item = |p: &Part| match p {
+                Part::Text(t) => Some(text_item(t.to_string())),
+                Part::Image(u) => self.picture(u, ps, link),
+                Part::Counter { .. } => None,
+            };
+            if pictures {
+                parts.filter_map(item).collect()
+            } else {
+                Some(text.clone()).filter(|t| !t.is_empty()).map(text_item).into_iter().collect()
+            }
+        };
         match ps.display {
             Display::Inline => {
                 out.push(Child::Inline(InlineItem::Start { style: ps.clone(), node: n }));
-                if !text.is_empty() {
-                    out.push(Child::Inline(text_item(text)));
-                }
+                out.extend(items().into_iter().map(Child::Inline));
                 out.push(Child::Inline(InlineItem::End { style: ps.clone(), node: n }));
             }
             d => {
-                let kind = if text.is_empty() { BoxKind::Block } else { BoxKind::Inline(vec![text_item(text)]) };
+                let items = items();
+                let kind = if items.is_empty() { BoxKind::Block } else { BoxKind::Inline(items) };
                 let b = LayoutBox { node: None, attrs: Attrs::NONE, style: ps.clone(), kind, children: Vec::new(), link, order: 0 };
                 if d.is_inline_level() && ps.float == Float::None {
                     out.push(Child::Inline(InlineItem::Atomic { lbox: Box::new(b), link }));
                 } else {
-                    out.push(Child::Block(b));
+                    out.push(Child::of(b));
                 }
             }
         }
+    }
+
+    /// An image in generated content: a box of its size with it as the background.
+    fn picture(&self, url: &Arc<str>, ps: &ComputedStyle, link: Option<NodeId>) -> Option<InlineItem> {
+        use oxide_css::paint::{ImageSource, Layers};
+        use oxide_css::values::LengthPercentageAuto as LPA;
+        let (w, h) = (self.sizes)(Pictured::Url(url))?;
+        let mut s = ComputedStyle::inherit(ps);
+        s.display = Display::InlineBlock;
+        (s.width, s.height) = (LPA::Lp(LP::px(w)), LPA::Lp(LP::px(h)));
+        s.background_image = Layers::one(Some(ImageSource::Url(url.clone())));
+        s.background_size = Layers::one(BgSize::Explicit(LPA::Lp(LP::px(w)), LPA::Lp(LP::px(h))));
+        let lbox =
+            LayoutBox { node: None, attrs: Attrs::NONE, style: Arc::new(s), kind: BoxKind::Block, children: Vec::new(), link, order: 0 };
+        Some(InlineItem::Atomic { lbox: Box::new(lbox), link })
     }
 
     fn child(&self, parent: NodeId, c: NodeId, parent_style: &Arc<ComputedStyle>, link: Option<NodeId>, out: &mut Vec<Child>) {
@@ -646,7 +827,7 @@ impl<'a> Builder<'a> {
                     && let Some(b) = self.styles.backdrop(c)
                 {
                     let style = b.clone();
-                    out.push(Child::Block(LayoutBox {
+                    out.push(Child::of(LayoutBox {
                         node: None,
                         attrs: Attrs::NONE,
                         style,
@@ -659,7 +840,7 @@ impl<'a> Builder<'a> {
                 match style.display {
                     Display::None => {}
                     Display::Contents => {
-                        for gc in self.doc.flat_children(c) {
+                        for gc in self.shown(c) {
                             self.child(c, gc, &style, elink, out);
                         }
                     }
@@ -689,7 +870,7 @@ impl<'a> Builder<'a> {
                     }
                     _ => {
                         if let Some(b) = self.element(c, link) {
-                            out.push(Child::Block(b));
+                            out.push(Child::of(b));
                         }
                     }
                 }
@@ -698,10 +879,24 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Whether an `<object>` shows what is in it: it has nothing to show itself, or there is
+    /// something for browsers that can't.
+    fn is_fallback(&self, n: NodeId) -> bool {
+        let shows = |c: NodeId| match &self.doc.node(c).data {
+            NodeData::Text(t) => !t.trim().is_empty(),
+            NodeData::Element(e) => &*e.name != "param",
+            _ => false,
+        };
+        self.doc.element(n).is_some_and(|e| e.attr("data").is_none()) || self.doc.children(n).any(shows)
+    }
+
     fn is_replaced(&self, n: NodeId) -> bool {
         self.doc.element(n).is_some_and(|e| {
-            matches!(&*e.name, "img" | "svg" | "video" | "canvas" | "iframe" | "embed" | "object" | "input" | "textarea" | "select")
-                && form::list_rows(self.doc, n).is_none()
+            matches!(
+                &*e.name,
+                "img" | "svg" | "video" | "canvas" | "iframe" | "embed" | "object" | "input" | "textarea" | "select" | "progress" | "meter"
+            ) && form::list_rows(self.doc, n).is_none()
+                && !(&*e.name == "object" && self.is_fallback(n))
         })
     }
 
@@ -716,8 +911,9 @@ impl<'a> Builder<'a> {
                     Child::Block(_) => unreachable!(),
                 })
                 .collect();
-            let kind = if has_content(&items) { BoxKind::Inline(items) } else { BoxKind::Block };
-            return LayoutBox { node: Some(n), attrs: self.attrs(n, &style), style, kind, children: Vec::new(), link, order: 0 };
+            let (kind, children) =
+                if has_content(&items) { (BoxKind::Inline(items), Vec::new()) } else { (BoxKind::Block, out_of_flow(items)) };
+            return LayoutBox { node: Some(n), attrs: self.attrs(n, &style), style, kind, children, link, order: 0 };
         }
         let kids = self.block_level_children(children, &style, false);
         LayoutBox { node: Some(n), attrs: self.attrs(n, &style), style, kind: BoxKind::Block, children: kids, link, order: 0 }
@@ -748,11 +944,13 @@ impl<'a> Builder<'a> {
                         link: None,
                         order: 0,
                     });
+                } else {
+                    out.append(&mut out_of_flow(items));
                 }
             }
         };
-        // Boxes out of flow don't end the lines around them: absolutely positioned ones
-        // wait for the end of the run (below its last line), floats go before it.
+        // Boxes out of flow don't end the lines around them: absolutely positioned ones are
+        // in the run (or beside it, in flex containers and tables), floats go before it.
         let mut absolute: Vec<LayoutBox> = Vec::new();
         // Cells, rows and row groups outside a table get one of their own, together with
         // the ones next to them (CSS 2.2 §17.2.1).
@@ -771,12 +969,21 @@ impl<'a> Builder<'a> {
                 s.display = Display::Table;
                 let children = in_cells(std::mem::take(&mut table.0), &s);
                 let (style, kind) = (Arc::new(s), BoxKind::Table);
-                out.push(LayoutBox { node: None, attrs: Attrs::NONE, style, kind, children, link: None, order: 0 });
+                let mut b = LayoutBox { node: None, attrs: Attrs::NONE, style, kind, children, link: None, order: 0 };
+                if b.style.border_collapse {
+                    crate::collapse::collapse(&mut b);
+                }
+                out.push(b);
             }
             run.append(&mut table.1);
         };
         for c in children {
             match c {
+                Child::Inline(InlineItem::Atomic { lbox, .. })
+                    if lbox.is_out_of_flow() && (flex_container || in_table || !table.0.is_empty()) =>
+                {
+                    absolute.push(*lbox)
+                }
                 Child::Inline(i) => {
                     let blank = matches!(&i, InlineItem::Text { text, .. } if text.chars().all(char::is_whitespace));
                     if blank && !table.0.is_empty() {
@@ -812,6 +1019,60 @@ impl<'a> Builder<'a> {
         out.append(&mut absolute);
         out
     }
+}
+
+/// The size of a picture that is `w` by `h` px within its limits in px, of the same shape as
+/// far as they let it.
+fn within(s: &ComputedStyle, w: f32, h: f32) -> (f32, f32) {
+    let px = |l: LP| (l.percent == 0.0).then_some(l.px);
+    let border = |w: f32, st: BorderStyle| if st == BorderStyle::None { 0.0 } else { w };
+    let (p, bw, bs) = (&s.padding, &s.border_width, &s.border_style);
+    let (edges_w, edges_h) = match s.box_sizing {
+        BoxSizing::ContentBox => (0.0, 0.0),
+        BoxSizing::BorderBox => (
+            p.left.px + p.right.px + border(bw.left, bs.left) + border(bw.right, bs.right),
+            p.top.px + p.bottom.px + border(bw.top, bs.top) + border(bw.bottom, bs.bottom),
+        ),
+    };
+    let least = |l: LPA, edges: f32| l.lp().and_then(px).map_or(0.0, |l| (l - edges).max(0.0));
+    let (min_w, min_h) = (least(s.min_width, edges_w), least(s.min_height, edges_h));
+    let max_w = s.max_width.lp().and_then(px).map_or(f32::INFINITY, |l| (l - edges_w).max(0.0)).max(min_w);
+    let max_h = s.max_height.and_then(px).map_or(f32::INFINITY, |l| (l - edges_h).max(0.0)).max(min_h);
+    // How much larger or smaller each side wants it.
+    let (by_w, by_h) = (w.clamp(min_w, max_w) / w, h.clamp(min_h, max_h) / h);
+    let by = match (by_w < 1.0, by_h < 1.0) {
+        (true, _) | (_, true) if by_w <= 1.0 && by_h <= 1.0 => by_w.min(by_h),
+        (false, false) => by_w.max(by_h),
+        // One is too large while the other is too small: it can't keep its shape.
+        _ => return (w.clamp(min_w, max_w), h.clamp(min_h, max_h)),
+    };
+    ((w * by).clamp(min_w, max_w), (h * by).clamp(min_h, max_h))
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    #[test]
+    fn limits_in_px_keep_the_shape_of_a_picture() {
+        let of = |f: &dyn Fn(&mut ComputedStyle)| {
+            let mut s = ComputedStyle::inherit(&ComputedStyle::initial());
+            f(&mut s);
+            within(&s, 200.0, 80.0)
+        };
+        assert_eq!(of(&|_| {}), (200.0, 80.0));
+        // The logo of gov.br.
+        assert_eq!(of(&|s| s.max_height = Some(LP::px(40.0))), (100.0, 40.0));
+        assert_eq!(of(&|s| s.max_width = LPA::Lp(LP::px(50.0))), (50.0, 20.0));
+        assert_eq!(of(&|s| s.min_height = LPA::Lp(LP::px(160.0))), (400.0, 160.0));
+        let both = |s: &mut ComputedStyle| (s.max_width, s.min_height) = (LPA::Lp(LP::px(100.0)), LPA::Lp(LP::px(90.0)));
+        assert_eq!(of(&both), (100.0, 90.0), "it can't");
+    }
+}
+
+/// The boxes among items that make no line.
+fn out_of_flow(items: Vec<InlineItem>) -> Vec<LayoutBox> {
+    items.into_iter().filter_map(|i| if let InlineItem::Atomic { lbox, .. } = i { Some(*lbox) } else { None }).collect()
 }
 
 fn is_row_group(d: Display) -> bool {
@@ -869,7 +1130,8 @@ fn has_content(items: &[InlineItem]) -> bool {
                 _ => text.chars().any(|c| !c.is_whitespace()),
             }
         }
-        InlineItem::Atomic { .. } | InlineItem::Break { .. } => true,
+        InlineItem::Atomic { lbox, .. } => !lbox.is_out_of_flow(),
+        InlineItem::Break { .. } => true,
         InlineItem::Start { style, .. } => {
             style.background().a > 0 || style.border_width.left > 0.0 || style.padding.left.px > 0.0 || style.padding.right.px > 0.0
         }

@@ -15,6 +15,9 @@ struct Inst {
     @location(4) clip: vec4<f32>,
     @location(5) params: vec4<f32>,
     @location(6) line: vec4<f32>,
+    // A rounded rect around it that cuts it off, and its corners.
+    @location(7) cut: vec4<f32>,
+    @location(8) cut_radii: vec4<f32>,
 };
 
 // The nearest pixel edge. Halves always go up (`round` sends them to the even one), so that
@@ -33,6 +36,8 @@ struct VOut {
     @location(5) @interpolate(flat) clip: vec4<f32>,
     @location(6) @interpolate(flat) params: vec4<f32>,
     @location(7) @interpolate(flat) line: vec4<f32>,
+    @location(8) @interpolate(flat) cut: vec4<f32>,
+    @location(9) @interpolate(flat) cut_radii: vec4<f32>,
 };
 
 @vertex
@@ -83,6 +88,8 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
     out.clip = inst.clip * s - vec4<f32>(NUDGE);
     out.params = vec4<f32>(inst.params.x * s, bw, kind, inst.params.w * s);
     out.line = inst.line * s;
+    out.cut = inst.cut * s;
+    out.cut_radii = inst.cut_radii * s;
     return out;
 }
 
@@ -104,8 +111,25 @@ fn sd_rrect(p: vec2<f32>, c: vec2<f32>, half: vec2<f32>, r: f32) -> f32 {
     return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
 
+// How much of the pixel at `p` a rounded rect leaves.
+fn cut_off(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
+    if (all(radii <= vec4<f32>(0.0))) {
+        return 1.0;
+    }
+    let half = rect.zw * 0.5;
+    let c = rect.xy + half;
+    // The corner this is nearest to.
+    let right = p.x >= c.x;
+    let r = select(select(radii.x, radii.y, right), select(radii.w, radii.z, right), p.y >= c.y);
+    return clamp(0.5 - sd_rrect(p, c, half, min(r, min(half.x, half.y))), 0.0, 1.0);
+}
+
 @fragment
 fn fs_main(in: VOut) -> @location(0) vec4<f32> {
+    return paint(in) * cut_off(in.pos.xy, in.cut, in.cut_radii);
+}
+
+fn paint(in: VOut) -> vec4<f32> {
     // `pos` is the middle of the pixel, exactly: places passed on from the corners would be
     // a little off, another way each time something scrolls.
     if (in.pos.x < in.clip.x || in.pos.y < in.clip.y || in.pos.x >= in.clip.z || in.pos.y >= in.clip.w) {

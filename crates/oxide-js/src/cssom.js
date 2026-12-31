@@ -446,29 +446,59 @@ globalThis.__oxide_cssom = function (env) {
     storeAdopted(document);
     for (const f of O.fontFaces()) { const k = JSON.stringify(f); if (!before.has(k)) scriptFaces.add(k); }
   }
-  // The families a `font` shorthand names.
-  function familiesOf(font) {
-    const m = /(?:^|\s)[\d.]+(?:px|pt|em|rem|%|vw|vh)(?:\/\S+)?\s+(.+)$/i.exec(String(font));
+  // The families, the weight and the slant a `font` shorthand names.
+  function wantedFont(font) {
+    const m = /^(.*?)(?:^|\s)[\d.]+(?:px|pt|em|rem|%|vw|vh)(?:\/\S+)?\s+(.+)$/i.exec(String(font).trim());
     if (!m) throw new DOMException(`Could not resolve '${font}' as a font.`, 'SyntaxError');
-    return m[1].split(',').map((f) => unquote(f).toLowerCase());
+    return {
+      families: m[2].split(',').map((f) => unquote(f).toLowerCase()),
+      weight: weightsOf(/(?:^|\s)(bold|\d{1,4})(?=\s|$)/i.exec(m[1])?.[1] ?? '')[0],
+      italic: /italic|oblique/i.test(m[1]),
+    };
+  }
+  const weightsOf = (s) => {
+    const all = (String(s).toLowerCase().replace(/bold/g, '700').match(/\d+(?:\.\d+)?/g) || ['400']).map(Number);
+    return [Math.min(all[0], all.at(-1)), Math.max(all[0], all.at(-1))];
+  };
+  // How far a face is from what is asked for, in the order of CSS Fonts 5.2.
+  function weightApart([low, high], want) {
+    const near = Math.min(Math.max(want, low), high), off = Math.abs(near - want);
+    if (!off) return 0;
+    if (want >= 400 && want <= 500) return near > want ? (near <= 500 ? off : 2000 + off) : 1000 + off;
+    return (want < 400 ? near < want : near > want) ? off : 1000 + off;
+  }
+  function isForText(face, text) {
+    const ranges = [...String(face.unicodeRange).matchAll(/u\+([0-9a-f?]+)(?:-([0-9a-f]+))?/gi)]
+      .map(([, a, b]) => [parseInt(a.replace(/\?/g, '0'), 16), parseInt(b ?? a.replace(/\?/g, 'f'), 16)]);
+    return !ranges.length || [...text].some((c) => ranges.some(([a, b]) => c.codePointAt(0) >= a && c.codePointAt(0) <= b));
   }
   class FontFaceSet extends EventTarget {
     _all() { return [...facesOfRules(), ...added]; }
     get size() { return this._all().length; }
     get status() { return this._all().some((f) => f._status === 'loading') ? 'loading' : 'loaded'; }
-    get ready() { return env.loaded().then(() => Promise.allSettled(this._all().filter((f) => f._status === 'loading').map((f) => f._loaded))).then(() => this); }
+    get ready() { return env.loaded().then(() => Promise.allSettled(this._all().filter((f) => f._status === 'loading').map((f) => f._loaded))).then(() => env.fontsThere()).then(() => this); }
     add(f) { if (!(f instanceof FontFace)) throw new TypeError("parameter 1 is not of type 'FontFace'."); if (!added.has(f)) { added.add(f); syncFaces(); } return this; }
     delete(f) { const had = added.delete(f); if (had) syncFaces(); return had; }
     clear() { if (added.size) { added.clear(); syncFaces(); } }
     has(f) { return this._all().includes(f); }
-    _matching(font) { const names = familiesOf(font); return this._all().filter((f) => names.includes(unquote(f.family).toLowerCase())); }
-    check(font) { return this._matching(font).every((f) => f._status === 'loaded'); }
-    load(font) {
+    // The faces a text in `font` would use.
+    _matching(font, text = ' ') {
+      const { families, weight, italic } = wantedFont(font);
+      const all = this._all();
+      return families.flatMap((name) => {
+        const rank = (f) => (/italic|oblique/i.test(f.style) === italic ? 0 : 10000) + weightApart(weightsOf(f.weight), weight);
+        const own = all.filter((f) => unquote(f.family).toLowerCase() === name);
+        const best = Math.min(...own.map(rank));
+        return own.filter((f) => rank(f) === best && isForText(f, String(text)));
+      });
+    }
+    check(font, text) { return this._matching(font, text).every((f) => f._status === 'loaded'); }
+    load(font, text) {
       try {
-        const faces = this._matching(font);
+        const faces = this._matching(font, text);
         const waiting = faces.filter((f) => f._status !== 'loaded');
         if (waiting.length) dispatch(this, trusted(new Event('loading')));
-        return Promise.all(faces.map((f) => f.load())).then(
+        return Promise.all(faces.map((f) => f.load())).then((l) => (l.length ? env.fontsThere().then(() => l) : l)).then(
           (l) => { if (waiting.length) dispatch(this, trusted(Object.assign(new Event('loadingdone'), { fontfaces: waiting }))); return l; },
           (e) => { dispatch(this, trusted(Object.assign(new Event('loadingerror'), { fontfaces: waiting }))); throw e; });
       } catch (e) { return Promise.reject(e); }

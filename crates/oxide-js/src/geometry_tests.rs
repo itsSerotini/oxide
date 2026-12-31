@@ -378,3 +378,35 @@ fn computed_styles_say_what_layout_made_of_them() {
         "100px 300px200px",
     );
 }
+
+/// On a page that has used up its time for layouts of its own.
+#[test]
+fn new_elements_are_as_large_as_they_say_until_they_are_laid_out() {
+    let mut r = page("", "<p id=p>x</p><div id=none style='display:none'></div>");
+    crate::natives::with(|st| st.measuring.spend(Duration::from_secs(100_000)));
+    r.eval("window.add = (to, css) => { const e = document.createElement('div'); e.style.cssText = css; to.append(e); return e; }")
+        .unwrap();
+    expect(
+        &mut r,
+        "var e = add(document.body, 'position: absolute; left: -100px; width: 1px; height: 2px; padding: 3px'); [e.offsetWidth, e.offsetHeight].join()",
+        "7,8",
+    );
+    expect(&mut r, "e.getBoundingClientRect().x", "-100");
+    expect(&mut r, "add(document.body, 'height: 2px; width: 2px; display: none').offsetHeight", "0");
+    expect(&mut r, "add($('none'), 'height: 2px; width: 2px').offsetHeight", "0");
+}
+
+/// How scripts find out that a font has come: the text in a hidden box is narrower then.
+#[test]
+fn boxes_that_shrink_move_what_was_scrolled_to_their_end() {
+    let mut r = page(
+        "#box { width: 100px; height: 50px; overflow: scroll } #in { width: 300px; height: 10px }",
+        "<div id=box><div id=in></div></div>",
+    );
+    r.eval("window.got = []; $('box').addEventListener('scroll', () => got.push($('box').scrollLeft)); $('box').scrollLeft = 1000; $('box').scrollLeft").unwrap();
+    wait(&mut r, 50);
+    r.eval("got.length = 0; $('in').style.width = '250px'").unwrap();
+    lay(&mut r);
+    wait(&mut r, 100);
+    expect(&mut r, "got.join()", "150");
+}

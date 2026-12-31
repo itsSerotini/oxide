@@ -104,8 +104,9 @@ impl State {
     }
 
     /// Edges `[left, top, right, bottom]` in the viewport of the part of `id` that the
-    /// scroll containers and clips between it and `root` show (`None`: all of them).
-    fn seen_part(&self, laid: &Laid, b: &ElementBox, root: Option<NodeId>) -> Option<[f32; 4]> {
+    /// scroll containers and clips between it and `root` show (`None`: all of them), and
+    /// `near` px around what the former show.
+    fn seen_part(&self, laid: &Laid, b: &ElementBox, root: Option<NodeId>, near: f32) -> Option<[f32; 4]> {
         let mut e = [b.rect.x, b.rect.y, b.rect.right(), b.rect.bottom()];
         let placed = self.placed(laid);
         let (mut cuts, mut seen) = (true, true);
@@ -121,7 +122,10 @@ impl State {
             let (dx, dy) = (placed[i].shift.0 - around.0, placed[i].shift.1 - around.1);
             e = [e[0] + dx, e[1] + dy, e[2] + dx, e[3] + dy];
             if sp.clips() && cuts {
-                let c = sp.clip;
+                let mut c = sp.clip;
+                if near > 0.0 && matches!(sp.kind, SpaceKind::Scroll { .. }) {
+                    c = Rect::new(c.x - near, c.y - near, c.w + 2.0 * near, c.h + 2.0 * near);
+                }
                 e = [e[0].max(c.x), e[1].max(c.y), e[2].min(c.right()), e[3].min(c.bottom())];
                 seen &= e[0] <= e[2] && e[1] <= e[3];
             }
@@ -206,16 +210,24 @@ impl State {
     }
 
     /// The browser's layout of `revision` came: positions set before it keep to its limits.
-    pub fn limit_scrolls(&mut self, revision: u64) {
+    /// Returns what that moved.
+    pub fn limit_scrolls(&mut self, revision: u64) -> Vec<NodeId> {
         let laid = &self.laid;
+        let mut moved = Vec::new();
         self.element_scroll.retain(|id, s| {
             if s.revision <= revision {
                 let max = laid.scroller(*id).map_or((0.0, 0.0), |i| laid.geometry.spaces[i].max);
-                s.at = (s.at.0.min(max.0), s.at.1.min(max.1));
+                let at = (s.at.0.min(max.0), s.at.1.min(max.1));
+                if at != s.at {
+                    moved.push(*id);
+                }
+                s.at = at;
             }
             s.at != (0.0, 0.0)
         });
         self.moved();
+        moved.sort_unstable_by_key(|n| n.0);
+        moved
     }
 
     /// Whether a script has made `id` impossible to hit since the last layout.
@@ -232,6 +244,31 @@ impl State {
         }
         let up: Vec<NodeId> = std::iter::successors(Some(id), |&n| self.doc.node(n).parent.or_else(|| self.doc.shadow_host(n))).collect();
         up.into_iter().any(|n| self.measuring.is_restyled(n) && is(self, n, "display", "none"))
+    }
+
+    /// The box of an element that is newer than the last layout, on a page that has used up
+    /// its time for others: as large as its styles say, if they do. (Pages take one of 0 by 0
+    /// for hidden by an ad blocker.)
+    fn box_said(&mut self, id: NodeId) -> Option<Rect> {
+        if id.index() < self.laid_now().nodes || !self.doc.is_connected(id) {
+            return None;
+        }
+        let around = self.box_now(self.doc.node(id).parent?)?;
+        let mut say = |name: &str| self.computed(id, "", name).unwrap_or_default();
+        if matches!(&*say("display"), "" | "none" | "contents" | "inline") {
+            return None;
+        }
+        let mut px = |name: &str| say(name).strip_suffix("px").and_then(|n| n.parse::<f32>().ok());
+        let (mut w, mut h) = (px("width")?, px("height")?);
+        let (left, top) = (px("left").unwrap_or(0.0), px("top").unwrap_or(0.0));
+        let mut edges = |sides: [&str; 2]| -> f32 {
+            sides.iter().map(|s| px(&format!("padding-{s}")).unwrap_or(0.0) + px(&format!("border-{s}-width")).unwrap_or(0.0)).sum()
+        };
+        let (across, down) = (edges(["left", "right"]), edges(["top", "bottom"]));
+        if say("box-sizing") != "border-box" {
+            (w, h) = (w + across, h + down);
+        }
+        Some(Rect::new(around.x + left, around.y + top, w, h))
     }
 }
 
@@ -254,7 +291,8 @@ fn rect(c: &mut Call) -> Result<Value> {
     Ok(rect_value(with(|st| {
         st.bring_up_to_date(id, false);
         let laid = st.laid_now();
-        laid.element(id).filter(|_| st.doc.is_connected(id)).map(|b| st.in_viewport(laid, &b))
+        let known = laid.element(id).filter(|_| st.doc.is_connected(id)).map(|b| st.in_viewport(laid, &b));
+        known.or_else(|| st.box_said(id).map(|r| r.translate(-st.scroll.0, -st.scroll.1)))
     })))
 }
 
@@ -263,19 +301,20 @@ fn page_rect(c: &mut Call) -> Result<Value> {
     let Some(id) = node(c, 0) else { return Ok(Value::Null) };
     Ok(rect_value(with(|st| {
         st.bring_up_to_date(id, false);
-        st.box_now(id).filter(|_| st.doc.is_connected(id))
+        st.box_now(id).filter(|_| st.doc.is_connected(id)).or_else(|| st.box_said(id))
     })))
 }
 
-/// `finishedRect(id, root | -1)`: `[x, y, w, h]` from the browser's last layout, for
+/// `finishedRect(id, root | -1, near)`: `[x, y, w, h]` from the browser's last layout, for
 /// observers, then the edges of the part of it that shows inside `root` if any does.
 fn finished_rect(c: &mut Call) -> Result<Value> {
+    let near = c.number(2)?.filter(|n| n.is_finite()).unwrap_or(0.0) as f32;
     let (Some(id), root) = (node(c, 0), node(c, 1)) else { return Ok(Value::Null) };
     with(|st| {
         let Some(b) = st.laid.element(id).filter(|_| st.doc.is_connected(id)) else { return Ok(Value::Null) };
         let r = st.in_viewport(&st.laid, &b);
         let all = [r.x, r.y, r.w, r.h];
-        Ok(match st.seen_part(&st.laid, &b, root) {
+        Ok(match st.seen_part(&st.laid, &b, root, near) {
             Some(e) => numbers([all[0], all[1], all[2], all[3], e[0], e[1], e[2], e[3]]),
             None => numbers(all),
         })
@@ -283,7 +322,7 @@ fn finished_rect(c: &mut Call) -> Result<Value> {
 }
 
 /// `metrics(id, content)`: `[border top, right, bottom, left, scroll width, scroll
-/// height, positioned, fixed]`, or `null` if it has no box of its own. `content`: the
+/// height, positioned, fixed, zoom]`, or `null` if it has no box of its own. `content`: the
 /// scroll size is wanted, which changes inside the element change.
 fn metrics(c: &mut Call) -> Result<Value> {
     let content = c.truthy(1);
@@ -294,7 +333,17 @@ fn metrics(c: &mut Call) -> Result<Value> {
         let Some(b) = laid.element(id).filter(|b| b.own && st.doc.is_connected(id)) else { return Ok(Value::Null) };
         let m = laid.metrics(id).unwrap_or(Metrics { content: (b.rect.w, b.rect.h), ..Default::default() });
         let [t, r, bt, l] = m.border;
-        Ok(numbers([t, r, bt, l, m.content.0, m.content.1, f32::from(m.positioned), f32::from(m.fixed)]))
+        Ok(numbers([
+            t,
+            r,
+            bt,
+            l,
+            m.content.0,
+            m.content.1,
+            f32::from(m.positioned),
+            f32::from(m.fixed),
+            if m.zoom > 0.0 { m.zoom } else { 1.0 },
+        ]))
     })
 }
 
@@ -407,7 +456,7 @@ fn press_taken(_: &mut Call) -> Result<Value> {
 pub(crate) const NATIVES: &[(&str, Native, usize)] = &[
     ("rect", rect, 1),
     ("pageRect", page_rect, 1),
-    ("finishedRect", finished_rect, 2),
+    ("finishedRect", finished_rect, 3),
     ("metrics", metrics, 2),
     ("hitTest", hit_test, 2),
     ("scrollers", scrollers, 1),

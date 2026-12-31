@@ -48,7 +48,7 @@ pub struct Source;
 impl Source {
     /// `cors`: with `crossorigin`, and whether cookies go to other sites (`use-credentials`).
     pub fn key(url: &Url, cors: Option<bool>) -> String {
-        // (An address has no spaces.)
+        // (Before an address that has spaces, as a `data:` one can, there is no such word.)
         match cors {
             None => url.to_string(),
             Some(false) => format!("anonymous {url}"),
@@ -60,8 +60,7 @@ impl Source {
         let (cors, url) = match key.split_once(' ') {
             Some(("anonymous", u)) => (Some(false), u),
             Some(("use-credentials", u)) => (Some(true), u),
-            Some(_) => return None,
-            None => (None, key),
+            _ => (None, key),
         };
         Some((Url::parse(url).ok()?, cors))
     }
@@ -118,7 +117,7 @@ pub fn choose(doc: &Document, img: NodeId, base: &Url, media: &MediaContext) -> 
 }
 
 /// Whether there is a decoder for a type.
-fn decodes(ty: &str) -> bool {
+pub(crate) fn decodes(ty: &str) -> bool {
     let ty = ty.split(';').next().unwrap_or("").trim();
     ty.is_empty() || TYPES.iter().any(|t| t.eq_ignore_ascii_case(ty))
 }

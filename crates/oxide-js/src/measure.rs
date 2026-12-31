@@ -16,9 +16,11 @@
 //! adds the rules for a tag while making it, then measures it). They get less of the time: pages that build themselves measure
 //! many new elements, most of which nobody will see at that size.
 //!
-//! Not covered: boxes moved by a change beside them, and those sized by a custom property
-//! set on themselves. They keep the last layout's answer, as does everything once the page
-//! has spent its share of time.
+//! So is one that something changed inside of, or that a change elsewhere may have moved, the
+//! latter with little of the time.
+//!
+//! Not covered: boxes sized by a custom property set on themselves. They keep the last
+//! layout's answer, as does nearly everything once the page has spent its share of time.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -38,6 +40,11 @@ const SHARE: f64 = 0.05;
 const AFTER_INPUT: Duration = Duration::from_millis(250);
 /// The same after the window's size changed, when pages lay everything out again.
 const AFTER_RESIZE: Duration = Duration::from_millis(800);
+
+/// Old answers a script gets once the time is spent, before a layout for it. Scripts that hide
+/// one thing after the other until the rest fits would never end otherwise (CNN's menu).
+/// It doubles each time until the browser's own layout comes.
+const PATIENCE: u32 = 16;
 
 /// Changed nodes remembered between layouts. Past that, any may have changed.
 const MAX_GROWN: usize = 1000;
@@ -68,6 +75,10 @@ pub(crate) struct Measuring {
     published: VecDeque<(u64, usize)>,
     /// The viewport changed.
     resized: bool,
+    /// How often a script got an old answer since the last layout because the time was
+    /// spent, and how often it may before it gets a new one all the same.
+    denied: u32,
+    patience: u32,
     /// The last forced layout, while the browser's is of an older document.
     /// Observers don't see it: they report finished layouts, and a script can measure
     /// halfway through its changes.
@@ -87,6 +98,8 @@ impl Default for Measuring {
             sheets: None,
             published: VecDeque::new(),
             resized: false,
+            denied: 0,
+            patience: PATIENCE,
             forced: None,
             layouter: Layouter::default(),
             fonts: Arc::default(),
@@ -206,6 +219,7 @@ impl State {
         m.grown.retain(|_, r| *r > revision);
         m.sheets.take_if(|r| *r <= revision);
         m.forced.take_if(|f| f.revision <= revision && fits);
+        (m.denied, m.patience) = (0, PATIENCE);
     }
 
     /// Lays the page out if `id`'s box is known to be out of date, or (`content`) what it
@@ -220,21 +234,31 @@ impl State {
         }
         let m = &self.measuring;
         let up = |n: NodeId| std::iter::successors(Some(n), |&n| self.doc.node(n).parent.or_else(|| self.doc.shadow_host(n)));
-        if id != Document::ROOT && self.box_now(id).is_none() {
-            // Hidden elements have none either, but they were there for the last layout.
-            if (m.sheets.is_some() || id.index() >= self.laid_now().nodes) && self.doc.is_connected(id) {
-                self.force_layout(0.5);
-            }
-            return;
-        }
         let restyled = |n: NodeId| m.restyled.get(&n).is_some_and(|(_, inside)| !inside || n != id);
-        if m.resized || (!m.restyled.is_empty() && up(id).any(restyled)) {
-            self.force_layout(1.0);
-        } else if m.sheets.is_some()
-            || content && m.grown.keys().chain(m.restyled.keys()).any(|&n| n == Document::ROOT || up(n).any(|a| a == id))
-        {
-            self.force_layout(0.5);
-        }
+        let share = if m.resized || (!m.restyled.is_empty() && up(id).any(restyled)) {
+            1.0
+        } else if id != Document::ROOT && self.box_now(id).is_none() {
+            // Hidden elements have none either, but they were there for the last layout.
+            if m.sheets.is_none() && id.index() < self.laid_now().nodes || !self.doc.is_connected(id) {
+                return;
+            }
+            0.5
+        } else if m.sheets.is_some() {
+            0.5
+        } else {
+            let within = |n: NodeId| id == Document::ROOT || n == Document::ROOT || up(n).any(|a| a == id);
+            let changed = m.restyled.iter().filter(|(_, (_, inside))| !inside).map(|(&n, _)| n);
+            if m.has_time(0.5) && (changed.clone().any(within) || content && m.restyled.keys().any(|&n| within(n))) {
+                1.0
+            } else if m.has_time(0.25) && m.grown.keys().any(|&n| within(n)) {
+                0.5
+            } else if changed.count() + m.grown.len() > 0 {
+                0.25
+            } else {
+                return;
+            }
+        };
+        self.force_layout(share);
     }
 
     /// Lays the page out if a script has changed anything about it.
@@ -256,8 +280,14 @@ impl State {
     /// Lays the page out, unless more than `share` of the time for that is spent.
     fn force_layout(&mut self, share: f64) {
         if !self.measuring.has_time(share) {
-            return;
+            let m = &mut self.measuring;
+            m.denied += 1;
+            if m.denied < m.patience {
+                return;
+            }
+            m.patience = m.patience.saturating_mul(2);
         }
+        self.measuring.denied = 0;
         let styles = self.look();
         let t = Instant::now();
         let styles = styles.unwrap_or_else(|| self.all_styles());
@@ -269,7 +299,11 @@ impl State {
         let (list, new) = oxide_layout::settled(&mut restyler, &doc, &styles, &mut |styles| {
             let styles = self.animated(styles);
             // Pictures keep the size they had: only the browser knows them.
-            let sizes = |n: NodeId| self.box_now(n).map(|b| (b.w, b.h)).filter(|s| s.0 > 0.0 && s.1 > 0.0);
+            let sizes = |of: oxide_layout::boxes::Pictured<'_>| match of {
+                oxide_layout::boxes::Pictured::Node(n) => self.box_now(n),
+                oxide_layout::boxes::Pictured::Url(_) => None,
+            };
+            let sizes = |of: oxide_layout::boxes::Pictured<'_>| sizes(of).map(|b| (b.w, b.h)).filter(|s| s.0 > 0.0 && s.1 > 0.0);
             layouter.layout(&doc, &styles, &self.form, w, h, &mut fonts, &sizes).0
         });
         let laid = Laid::new(list.geometry, (list.width, list.height), self.doc.len());
@@ -340,10 +374,23 @@ impl TextMeasurer for Fonts {
     }
 
     fn baseline(&mut self, font: &FontSpec) -> f32 {
-        match self.find(font) {
+        let known = self.find(font);
+        // (As the browser has it: on a whole pixel.)
+        if let Some((above, below)) = known.and_then(|k| k.extent(font.size)) {
+            return ((font.line_height - above - below) / 2.0).floor() + above;
+        }
+        match known {
             Some(known) => font.line_height / 2.0 + known.baseline * font.size,
             None => (font.line_height - font.size * 1.17) / 2.0 + font.size * 0.93,
         }
+    }
+
+    fn extent(&mut self, font: &FontSpec) -> (f32, f32) {
+        self.find(font).and_then(|k| k.extent(font.size)).unwrap_or((font.size * 0.92, font.size * 0.26))
+    }
+
+    fn normal_line(&mut self, font: &FontSpec) -> f32 {
+        self.find(font).and_then(|k| k.normal_line(font.size)).unwrap_or(font.size * 1.2)
     }
 }
 
@@ -354,9 +401,17 @@ mod tests {
     #[test]
     fn text_is_as_wide_as_in_the_pages_fonts() {
         let family = Arc::new(vec!["Site Sans".to_string()]);
-        let of = |weight, widths| FontWidths { family: family.clone(), weight, italic: false, baseline: 0.3, widths };
+        let of = |weight, widths| FontWidths { family: family.clone(), weight, italic: false, baseline: 0.3, lines: None, widths };
         let mut m = Fonts::new(Arc::new(vec![of(400, vec![500; 191]), of(700, vec![600; 191])]));
-        let mut font = FontSpec { family: family.clone(), size: 20.0, line_height: 30.0, weight: 400, italic: false, letter_spacing: 1.0 };
+        let mut font = FontSpec {
+            family: family.clone(),
+            size: 20.0,
+            line_height: 30.0,
+            weight: 400,
+            italic: false,
+            letter_spacing: 1.0,
+            features: None,
+        };
         assert_eq!((m.width("abÿ", &font), m.baseline(&font)), (33.0, 21.0));
         // One of the same name, elsewhere in memory, and a weight nothing is in yet.
         (font.family, font.weight) = (Arc::new(vec!["Site Sans".into()]), 600);

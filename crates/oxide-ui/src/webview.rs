@@ -10,30 +10,36 @@ use std::time::{Duration, Instant};
 use oxide_core::TabId;
 use oxide_core::image::DecodedImage;
 use oxide_core::page::Page;
+use oxide_css::look::{Filtered, LineStyle};
 use oxide_css::paint::ImageSource;
 use oxide_css::style::{BgRepeat, BgSize, Cursor};
 use oxide_css::transform::{Affine, Transform};
 use oxide_css::values::LengthPercentage as LP;
-use oxide_gfx::{Color, FontRole, Quad, Rect, TextStyle, TextSystem};
+use oxide_gfx::{Color, Cut, FontRole, Quad, Rect, TextStyle, TextSystem};
 use oxide_gfx::{ImageDraw, PageFonts};
 use oxide_html::NodeId;
-use oxide_layout::display::{Fit, Layer, Radii, Xf};
+use oxide_layout::boxes::Pictured;
+use oxide_layout::display::{Fit, Glow, Layer, Radii, Xf};
 use oxide_layout::geometry::{Placed, SpaceKind, bounds};
 use oxide_layout::texts::{self, Order, Point, Span};
 use oxide_layout::{DisplayList, FontSpec, FontWidths, LayoutStats, PaintItem, Scrolled, TextMeasurer};
 
 use crate::shell::{Action, PageEvent};
-use crate::ui::{Align, CursorKind, Ui, id};
+use crate::ui::{Align, CursorKind, Shown, Ui, id};
 
 /// Bridges layout's measurement API to the GPU text system, so pages are measured
 /// with exactly the shaper that paints them.
 pub struct PageMeasurer<'a> {
     pub text: &'a mut TextSystem,
     roles: HashMap<usize, FontRole>,
+    /// The one asked for before: words that follow each other mostly have the same.
+    last: Option<(usize, FontRole)>,
     baselines: HashMap<(u64, u64), f32>,
-    /// The fonts that were measured, by where their family is.
+    /// `line-height: normal`, by the same names with 0 for the height.
+    lines: HashMap<(u64, u64), f32>,
+    /// The fonts that were measured, by where their family is, and the last of them.
     used: HashMap<(usize, u16, bool), Arc<Vec<String>>>,
-    last: (usize, u16, bool),
+    noted: (usize, u16, bool),
 }
 
 /// Most fonts of one page that its scripts are told the widths of.
@@ -41,39 +47,47 @@ const FONTS_TOLD: usize = 64;
 
 impl<'a> PageMeasurer<'a> {
     pub fn new(text: &'a mut TextSystem) -> Self {
-        Self { text, roles: HashMap::new(), baselines: HashMap::new(), used: HashMap::new(), last: (0, 0, false) }
+        let (roles, baselines, lines, used) = Default::default();
+        Self { text, roles, last: None, baselines, lines, used, noted: (0, 0, false) }
+    }
+
+    fn note(&mut self, font: &FontSpec) {
+        let key = (Arc::as_ptr(&font.family) as usize, font.weight, font.italic);
+        if key != self.noted {
+            self.noted = key;
+            self.used.entry(key).or_insert_with(|| font.family.clone());
+        }
     }
 
     /// Adds the fonts that were measured to those that are `known`.
     pub fn note_fonts(&mut self, known: &mut Arc<Vec<FontWidths>>) {
         const SIZE: f32 = 100.0;
         for ((_, weight, italic), family) in std::mem::take(&mut self.used) {
-            let font = FontSpec { family, size: SIZE, line_height: SIZE, weight, italic, letter_spacing: 0.0 };
+            let font = FontSpec { family, size: SIZE, line_height: SIZE, weight, italic, letter_spacing: 0.0, features: None };
             if known.len() >= FONTS_TOLD || known.iter().any(|k| k.is_of(&font)) {
                 continue;
             }
             let baseline = (self.baseline(&font) - SIZE / 2.0) / SIZE;
             let style = self.style(&font);
+            let lines = self.text.line_parts(&style);
             let widths = self.text.advances(&style, FontWidths::letters()).iter().map(|w| (w / SIZE * 1000.0).round() as u16).collect();
-            Arc::make_mut(known).push(FontWidths { family: font.family, weight, italic, baseline, widths });
+            Arc::make_mut(known).push(FontWidths { family: font.family, weight, italic, baseline, lines, widths });
         }
     }
 
     fn style(&mut self, f: &FontSpec) -> TextStyle {
         let key = Arc::as_ptr(&f.family) as usize;
-        let role = match self.roles.get(&key) {
-            Some(r) => *r,
-            None => {
-                let r = self.text.resolve_family(&f.family);
-                self.roles.insert(key, r);
-                r
-            }
+        let role = match self.last {
+            Some((k, r)) if k == key => r,
+            _ => *self.roles.entry(key).or_insert_with(|| self.text.resolve_family(&f.family)),
         };
-        font_style(f, role)
+        self.last = Some((key, role));
+        let features = f.features.as_ref().map_or(0, |f| self.text.features(f));
+        font_style(f, role, features)
     }
 }
 
-fn font_style(f: &FontSpec, role: FontRole) -> TextStyle {
+fn font_style(f: &FontSpec, role: FontRole, features: u16) -> TextStyle {
     TextStyle {
         size: f.size.max(1.0),
         line_height: f.line_height.max(1.0),
@@ -82,16 +96,13 @@ fn font_style(f: &FontSpec, role: FontRole) -> TextStyle {
         tracking: if f.size > 0.0 { f.letter_spacing / f.size } else { 0.0 },
         wrap: None,
         italic: f.italic,
+        features,
     }
 }
 
 impl TextMeasurer for PageMeasurer<'_> {
     fn width(&mut self, text: &str, font: &FontSpec) -> f32 {
-        let key = (Arc::as_ptr(&font.family) as usize, font.weight, font.italic);
-        if key != self.last {
-            self.last = key;
-            self.used.entry(key).or_insert_with(|| font.family.clone());
-        }
+        self.note(font);
         let s = self.style(font);
         self.text.measure_width(&s, text).width
     }
@@ -108,6 +119,23 @@ impl TextMeasurer for PageMeasurer<'_> {
         let b = self.text.measure_width(&s, "x").baseline;
         self.baselines.insert(key, b);
         b
+    }
+
+    fn extent(&mut self, font: &FontSpec) -> (f32, f32) {
+        let s = self.style(font);
+        self.text.extent(&s)
+    }
+
+    fn normal_line(&mut self, font: &FontSpec) -> f32 {
+        let key = (font.size.to_bits() as u64, Arc::as_ptr(&font.family) as u64 ^ (font.weight as u64) << 48 ^ (font.italic as u64) << 60);
+        if let Some(l) = self.lines.get(&key) {
+            return *l;
+        }
+        self.note(font);
+        let s = self.style(font);
+        let l = self.text.normal_line(&s);
+        self.lines.insert(key, l);
+        l
     }
 }
 
@@ -307,12 +335,14 @@ struct Known {
     /// Works out what is in containers, whose size only a layout tells.
     restyler: oxide_css::Restyler,
     fonts: Arc<Vec<FontWidths>>,
+    /// The page's own fonts it was laid out with ([`TextSystem::scope`]).
+    scope: u32,
 }
 
 impl PageLayouter {
     /// Lays the page of `tab` out in a viewport, as its animations have it at `now`.
     pub fn lay_out(&mut self, tab: TabId, page: &Page, width: f32, height: f32, now: f64) -> (DisplayList, LayoutStats) {
-        register_fonts(&mut self.text, page);
+        let coming = register_fonts(&mut self.text, page);
         if self.fonts != self.text.fonts_version() {
             self.fonts = self.text.fonts_version();
             self.known.clear();
@@ -321,7 +351,12 @@ impl PageLayouter {
             Some(i) => self.known.remove(i).1,
             None => Default::default(),
         };
-        let out = lay_out_with(&mut known, &mut self.text, page, width, height, now);
+        // The page may have got a font that was there for another, or lost one.
+        if known.scope != self.text.scope() {
+            known = Known { scope: self.text.scope(), ..Default::default() };
+        }
+        let mut out = lay_out_with(&mut known, &mut self.text, page, width, height, now);
+        Arc::make_mut(&mut out.0.geometry).fonts_coming = coming;
         if self.known.len() == PAGES_KNOWN {
             self.known.remove(0);
         }
@@ -332,20 +367,23 @@ impl PageLayouter {
 
 /// Lays a page out in a viewport, as its animations have it at `now`.
 pub fn lay_out(text: &mut TextSystem, page: &Page, width: f32, height: f32, now: f64) -> (DisplayList, LayoutStats) {
-    register_fonts(text, page);
-    lay_out_with(&mut Default::default(), text, page, width, height, now)
+    let coming = register_fonts(text, page);
+    let mut out = lay_out_with(&mut Default::default(), text, page, width, height, now);
+    Arc::make_mut(&mut out.0.geometry).fonts_coming = coming;
+    out
 }
 
 fn lay_out_with(known: &mut Known, text: &mut TextSystem, page: &Page, width: f32, height: f32, now: f64) -> (DisplayList, LayoutStats) {
     let mut m = PageMeasurer::new(text);
-    let sizes = |n: NodeId| match page.document.element(n).is_some_and(|e| &*e.name == "video") {
-        true => page.players.size_of(n),
-        false => node_image(page, n).map(|(i, by)| (i.width / by, i.height / by)),
+    let sizes = |of: Pictured<'_>| match of {
+        Pictured::Node(n) if page.document.element(n).is_some_and(|e| &*e.name == "video") => page.players.size_of(n),
+        Pictured::Node(n) => node_image(page, n).map(|(i, by)| (i.width / by, i.height / by)),
+        Pictured::Url(u) => page.images.get(page.base.join(u).ok()?.as_str()).map(|i| (i.width, i.height)),
     };
     // Read first: a picture that comes meanwhile may not be in it.
     let pictures = page.images.version();
     let mut stats = LayoutStats::default();
-    let Known { layouter, restyler, fonts } = known;
+    let Known { layouter, restyler, fonts, .. } = known;
     let mut lay_out = |styles: &Arc<oxide_css::Styles>| {
         let styles = page.animations.laid_out(&page.document, styles, now);
         let (list, s) = layouter.layout(&page.document, &styles, &page.form, width, height, &mut m, &sizes);
@@ -359,11 +397,18 @@ fn lay_out_with(known: &mut Known, text: &mut TextSystem, page: &Page, width: f3
     (list, stats)
 }
 
-/// Adds `page`'s web fonts to `text` (once each).
-pub fn register_fonts(text: &mut TextSystem, page: &Page) {
-    for f in page.fonts.all() {
-        text.add_font(&f.family, f.data.clone());
-    }
+/// The text that follows is `page`'s: with its web fonts, and no other page's. True if more
+/// of them are on their way.
+pub fn register_fonts(text: &mut TextSystem, page: &Page) -> bool {
+    let coming = page.fonts.are_coming();
+    text.use_fonts(page.fonts.all().iter().map(|f| oxide_gfx::WebFace {
+        family: f.face.family.clone(),
+        data: f.data.clone(),
+        weight: f.face.weight,
+        italic: f.face.italic,
+        ranges: f.face.ranges.as_slice().into(),
+    }));
+    coming
 }
 
 /// What a layout depends on besides the page snapshot: decoded images (intrinsic
@@ -446,7 +491,7 @@ pub fn keep_moving(ui: &mut Ui, cache: &mut HashMap<TabId, CachedLayout>, tab: T
     ui.animate_at(next);
 }
 
-fn color(c: oxide_css::values::Rgba) -> Color {
+pub(crate) fn color(c: oxide_css::values::Rgba) -> Color {
     Color::rgba(c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, c.a as f32 / 255.0)
 }
 
@@ -457,13 +502,14 @@ pub struct Embed {
     pub rect: Rect,
     /// The clip in effect where it was painted.
     pub clip: Rect,
+    pub cut: Cut,
     /// The first of the layers left free for it: what the page paints later is above.
     pub layer: usize,
     /// Where the page around it starts on screen (its origin, scrolled).
     pub page: (f32, f32),
     /// It is in something turned: `rect` and `clip` are places in there, and this says
     /// where those are on screen, and what cuts that off.
-    pub turn: Option<(Affine, Rect)>,
+    pub turn: Option<(Affine, (Rect, Cut))>,
 }
 
 /// What painting goes back to after a turned part of a page.
@@ -682,13 +728,14 @@ pub fn paint_safely(
     found: Option<Hits<'_>>,
     failed: &mut Vec<(TabId, u64)>,
 ) -> f32 {
-    let (clip, turns) = (ui.clip(), ui.turns());
+    let (clip, cut, turns) = (ui.clip(), ui.cut(), ui.turns());
     let painted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         paint(&mut *ui, tab, page, list, frame, s, &mut *actions, &mut *embeds, &mut *selection, found)
     }));
     painted.unwrap_or_else(|_| {
         ui.interrupt(turns, |n| id(("failed", tab, n)));
         ui.restore_clip(clip);
+        ui.set_cut(cut);
         embeds.clear();
         failed.push((tab, nav));
         frame.h
@@ -750,7 +797,7 @@ pub fn paint(
     // Open spaces: the clip and the move around each, and which one to draw scrollbars
     // for, how opaque.
     type Bars = Option<(usize, f32)>;
-    type Open = (Rect, (f32, f32), Bars, Option<Box<Around>>);
+    type Open = ((Rect, Cut), (f32, f32), Bars, Option<Box<Around>>);
     let mut open: Vec<Open> = Vec::new();
     let turns = ui.turns();
     // How the painter turns boxes now, by the space they make; the boxes of the turned parts
@@ -804,6 +851,10 @@ pub fn paint(
             PaintItem::Border { rect, paint } => {
                 let (x, y) = to_screen(rect.x, rect.y);
                 let r = Rect::new(x, y, rect.w, rect.h);
+                if paint.lines != [LineStyle::Solid; 4] {
+                    crate::lines::border(ui, r, paint);
+                    continue;
+                }
                 let [t, rt, b, l] = paint.widths;
                 let uniform = paint.widths.iter().all(|w| *w == t) && paint.colors.iter().all(|c| *c == paint.colors[0]);
                 let round = paint.radius.iter().any(|r| *r > 0.0);
@@ -834,10 +885,11 @@ pub fn paint(
                     }
                 }
             }
-            PaintItem::Text { x, y, width, text, font, color: c, source, .. } => {
+            PaintItem::Text { x, y, width, text, font, color: c, source, baseline, look, .. } => {
                 let key = Arc::as_ptr(&font.family) as usize;
                 let role = *roles.entry(key).or_insert_with(|| ui.text.resolve_family(&font.family));
-                let style = font_style(font, role);
+                let features = font.features.as_ref().map_or(0, |f| ui.text.features(f));
+                let style = font_style(font, role, features);
                 let (sx, sy) = to_screen(*x, *y);
                 // Parts of the run are marked under its text.
                 let mark = |ui: &mut Ui, chars: std::ops::Range<usize>, color: Color| {
@@ -906,7 +958,23 @@ pub fn paint(
                         found = Some((1, (index, n)));
                     }
                 }
-                ui.text_at(&style, text, sx, sy, color(*c));
+                if let Some(look) = look {
+                    // The first is on top.
+                    for (i, g) in look.shadows.iter().enumerate().rev() {
+                        glow(ui, &style, text, (sx, sy), g, id(("glow", tab, index, i)));
+                    }
+                    if let Some((r, layer, opacity)) = &look.fill
+                        && *opacity > 0.0
+                    {
+                        let (x, y) = to_screen(r.x, r.y);
+                        let area = Rect::new(x, y, r.w, r.h);
+                        let line = Rect::new(sx, sy + baseline - font.size, *width, font.size * 1.3);
+                        text_in(ui, page, (&style, text, (sx, sy)), line, area, layer, *opacity);
+                    }
+                }
+                if c.a > 0 {
+                    ui.text_at(&style, text, sx, sy, color(*c));
+                }
             }
             PaintItem::Placeholder { rect } => {
                 let (x, y) = to_screen(rect.x, rect.y);
@@ -919,13 +987,15 @@ pub fn paint(
                 if page.document.element(*node).is_some_and(|e| &*e.name == "iframe") {
                     // Its page isn't laid out again while something scales it.
                     let r = if let PaintItem::Image { rect, .. } = &list.items[index] { Rect::new(x, y, rect.w, rect.h) } else { r };
-                    let clip = ui.clip();
+                    let (clip, cut) = (ui.clip(), ui.cut());
                     // (Those around the whole page are its embed's.)
                     let (open, inner) = ui.interrupt(turns, |n| key(turned[n]));
                     let turn = open.iter().map(|o| o.0).reduce(|a, b| a.after(&b)).map(|to| (to, open[0].1));
-                    ui.restore_clip(open.first().map_or(inner, |o| o.1));
+                    let around = open.first().map_or(inner, |o| o.1);
+                    ui.restore_clip(around.0);
+                    ui.set_cut(around.1);
                     let layer = ui.layer() + 1;
-                    embeds.push(Embed { node: *node, rect: r, clip, layer, page: (frame.x - scroll_x, frame.y - scroll), turn });
+                    embeds.push(Embed { node: *node, rect: r, clip, cut, layer, page: (frame.x - scroll_x, frame.y - scroll), turn });
                     ui.begin_page(layer + EMBED_LAYERS);
                     ui.again((open, inner));
                     continue;
@@ -976,6 +1046,16 @@ pub fn paint(
                 let area = if layer.fixed && origin.get().is_none() { frame } else { Rect::new(x, y, area.w, area.h) };
                 paint_background(ui, page, (cut, *radius), area, layer, *opacity, *scale);
             }
+            PaintItem::Behind { rect, radius, filter: f, opacity } => {
+                let (x, y) = to_screen(rect.x, rect.y);
+                let fade = f.fade.map(|m| {
+                    let [across, down, more] = m.line;
+                    let line = [across * rect.w, down * rect.h, more + across * rect.x + down * rect.y];
+                    oxide_gfx::Fade { line, stops: m.stops }
+                });
+                let filter = oxide_gfx::Filter { matrix: f.matrix, blur: f.blur, fade };
+                ui.behind(Rect::new(x, y, rect.w, rect.h), *radius, filter, opacity * f.opacity);
+            }
             PaintItem::Inset { rect, radius, blur, color: c, around: (inner, corners) } => {
                 let (x, y) = to_screen(inner.x, inner.y);
                 let inner = Rect::new(x, y, inner.w, inner.h);
@@ -993,7 +1073,7 @@ pub fn paint(
             }
             PaintItem::PushSpace { space, own } => {
                 let (sp, p) = (&list.geometry.spaces[*space], placed[*space]);
-                let (around, before) = (ui.clip(), effect.as_ref().map_or(moved.get(), |e| e.inside));
+                let (around, before) = ((ui.clip(), ui.cut()), effect.as_ref().map_or(moved.get(), |e| e.inside));
                 if let SpaceKind::Turned { to } = &sp.kind {
                     let to = turning.get(space).copied().unwrap_or(*to);
                     let from = if sp.clip.w < 1e6 { (sp.clip.x.floor(), sp.clip.y.floor()) } else { (0.0, 0.0) };
@@ -1001,15 +1081,20 @@ pub fn paint(
                     let outside = effect.as_ref().map_or(Affine::shift(before.0, before.1), |e| e.at(e.inside).affine());
                     let to = Affine::shift(o.0, o.1).after(&outside).after(&to).after(&Affine::shift(from.0, from.1));
                     let (back, c) = (to.undone(), Rect::new(sp.clip.x - from.0, sp.clip.y - from.1, sp.clip.w, sp.clip.h));
-                    let Some(back) = back.filter(|_| !is_empty(crate::ui::mapped(&to, c).intersect(&around))) else {
+                    let Some(back) = back.filter(|_| !is_empty(crate::ui::mapped(&to, c).intersect(&around.0))) else {
                         hidden = 1;
                         continue;
                     };
-                    ui.begin_turn(to);
+                    let filter = list.filters.get(space);
+                    ui.begin_apart(to, filter.map(|f| seen_through(f, from)));
+                    if filter.is_some_and(|f| f.fade.is_some()) {
+                        // (There is nothing outside of a mask.)
+                        ui.push_clip(c);
+                    }
                     turned.push(sp.node);
                     // Something small is drawn whole, wherever it is: its picture stays.
                     let small = c.w < 2000.0 && c.h < 2000.0;
-                    let v = crate::ui::mapped(&back, around);
+                    let v = crate::ui::mapped(&back, around.0);
                     let new = if small { (f32::MIN, f32::MAX) } else { (v.y + from.1, v.bottom() + from.1) };
                     let opacity = effect.as_ref().map_or(1.0, |e| e.opacity);
                     let inner = (opacity < 1.0).then(|| Moving {
@@ -1038,7 +1123,10 @@ pub fn paint(
                             moved.set((0.0, 0.0));
                             let r = e.at(at).rect(sp.clip);
                             let (x, y) = to_screen(r.x, r.y);
-                            ui.push_clip(Rect::new(x, y, r.w, r.h));
+                            let seen = Rect::new(x, y, r.w, r.h);
+                            ui.push_clip(seen);
+                            let k = e.at(at);
+                            ui.push_cut(Cut { rect: seen, radii: sp.round.map(|r| r * k.sx.min(k.sy)) });
                         }
                         e.inside = p.shift;
                     }
@@ -1049,6 +1137,7 @@ pub fn paint(
                                 Some(o) => Rect::new(p.seen.x - o.0, p.seen.y - o.1, p.seen.w, p.seen.h),
                             };
                             ui.push_clip(seen);
+                            ui.push_cut(Cut { rect: seen, radii: sp.round });
                         }
                         if let (Some(node), Some(_)) = (sp.scroller(), own) {
                             let (x, y) = sp.offset(s);
@@ -1084,7 +1173,8 @@ pub fn paint(
                     let (x, y) = to_screen(r.x, r.y);
                     scrollbars(ui, sp, sp.offset(s), Rect::new(x, y, r.w, r.h), opacity * fade);
                 }
-                ui.restore_clip(around);
+                ui.restore_clip(around.0);
+                ui.set_cut(around.1);
             }
             PaintItem::PushEffect(i) => {
                 let e = &list.effects[*i];
@@ -1160,7 +1250,8 @@ pub fn paint(
     }
     ui.interrupt(turns, |n| key(turned[n]));
     if let Some((around, ..)) = open.first() {
-        ui.restore_clip(*around);
+        ui.restore_clip(around.0);
+        ui.set_cut(around.1);
     }
 
     // While a press lasts, the page gets the pointer wherever it goes.
@@ -1215,7 +1306,9 @@ pub fn paint(
         match node.and_then(|n| page.styles.get(n)).map(|s| s.cursor) {
             Some(Cursor::Pointer) => ui.cursor = CursorKind::Pointer,
             Some(Cursor::Text) => ui.cursor = CursorKind::Text,
-            Some(Cursor::EwResize | Cursor::ColResize) => ui.cursor = CursorKind::ResizeEw,
+            Some(Cursor::EwResize | Cursor::ColResize | Cursor::EResize | Cursor::WResize) => ui.cursor = CursorKind::ResizeEw,
+            Some(Cursor::NsResize | Cursor::RowResize | Cursor::NResize | Cursor::SResize) => ui.cursor = CursorKind::ResizeNs,
+            Some(Cursor::Grabbing) => ui.cursor = CursorKind::Grabbing,
             Some(Cursor::Default) if hovered_link.is_none() => ui.cursor = CursorKind::Default,
             _ => {}
         }
@@ -1294,6 +1387,153 @@ pub fn paint(
         actions.push(Action::PageClick { tab, node: target, link: link_url, new_tab: ui.input.modifier_new_tab });
     }
     list.height
+}
+
+/// `from`: what is at its (0, 0).
+fn seen_through(f: &Filtered, from: (f32, f32)) -> Shown {
+    let fade = f.fade.map(|m| {
+        let [x, y, more] = m.line;
+        oxide_gfx::Fade { line: [x, y, more + from.0 * x + from.1 * y], stops: m.stops }
+    });
+    Shown {
+        filter: oxide_gfx::Filter { matrix: f.matrix, blur: f.blur, fade },
+        opacity: f.opacity,
+        shadow: f.shadow.map(|(x, y, blur, c)| (x, y, blur, color(c))),
+        only: false,
+        mix: mix(f.blend),
+    }
+}
+
+fn mix(how: oxide_css::look::Blend) -> Option<oxide_gfx::Blend> {
+    use oxide_css::look::Blend as B;
+    use oxide_gfx::Blend as G;
+    Some(match how {
+        B::Normal => return None,
+        B::Multiply => G::Multiply,
+        B::Screen => G::Screen,
+        B::Overlay => G::Overlay,
+        B::Darken => G::Darken,
+        B::Lighten => G::Lighten,
+        B::ColorDodge => G::ColorDodge,
+        B::ColorBurn => G::ColorBurn,
+        B::HardLight => G::HardLight,
+        B::SoftLight => G::SoftLight,
+        B::Difference => G::Difference,
+        B::Exclusion => G::Exclusion,
+        B::Hue => G::Hue,
+        B::Saturation => G::Saturation,
+        B::Color => G::Color,
+        B::Luminosity => G::Luminosity,
+        B::PlusLighter => G::PlusLighter,
+    })
+}
+
+/// A shadow of text at (x, y).
+fn glow(ui: &mut Ui, style: &oxide_gfx::TextStyle, text: &str, (x, y): (f32, f32), g: &Glow, key: u64) {
+    let c = color(g.color);
+    if g.blur < 0.5 {
+        ui.text_at(style, text, x + g.x, y + g.y, c);
+        return;
+    }
+    // (What isn't seen isn't painted.)
+    let reach = g.blur * 1.5;
+    let area = Rect::new(x + g.x - reach, y + g.y - reach, 1e4, style.line_height + 2.0 * reach);
+    if is_empty(area.intersect(&ui.clip())) {
+        return;
+    }
+    // Its blur is twice the standard deviation.
+    let shadow = Some((g.x, g.y, g.blur / 2.0, c));
+    let plain = oxide_gfx::Filter { matrix: oxide_gfx::Filter::PLAIN, blur: 0.0, fade: None };
+    ui.begin_apart(Affine::IDENTITY, Some(Shown { filter: plain, opacity: 1.0, shadow, only: true, mix: None }));
+    ui.text_at(style, text, x, y, Color::rgba(1.0, 1.0, 1.0, 1.0));
+    ui.end_turn(key);
+}
+
+/// Most parts of a run of text that have colours of their own.
+const TEXT_PARTS: f32 = 64.0;
+
+/// Paints text in what a layer shows, which is placed in `area`: in strips of one colour.
+fn text_in(
+    ui: &mut Ui,
+    page: &Page,
+    (style, text, (x, y)): (&oxide_gfx::TextStyle, &str, (f32, f32)),
+    line: Rect,
+    area: Rect,
+    layer: &Layer,
+    opacity: f32,
+) {
+    // Across, or from the top down: where there is more change.
+    let mut across = true;
+    let at: Box<dyn Fn(f32, f32) -> [f32; 4]> = match &layer.image {
+        ImageSource::Gradient(g) => {
+            let size = match layer.size {
+                BgSize::Explicit(w, h) => {
+                    let of = |v: oxide_css::values::LengthPercentageAuto, all: f32| v.lp().map_or(all, |l| l.resolve(all).max(1.0));
+                    (of(w, area.w), of(h, area.h))
+                }
+                _ => (area.w, area.h),
+            };
+            if let oxide_css::paint::GradientShape::Linear { angle } = g.shape {
+                let (s, c) = angle.to_radians().sin_cos();
+                across = line.w * s.abs() >= line.h * c.abs();
+            }
+            let start = (layer.position.0.resolve(area.w - size.0), layer.position.1.resolve(area.h - size.1));
+            let colors = crate::gradient::colors(g, layer.current, size.0, size.1);
+            Box::new(move |x, y| colors((x - start.0).rem_euclid(size.0), (y - start.1).rem_euclid(size.1)))
+        }
+        ImageSource::Url(url) => {
+            let Some(img) = page.base.join(url).ok().and_then(|u| page.images.get(u.as_str())) else { return };
+            let (w, h) = (img.raster_width.max(1), img.raster_height.max(1));
+            let k = (area.w / w as f32).max(area.h / h as f32).max(1e-6);
+            Box::new(move |x, y| {
+                let px = |v: f32, side: u32| ((v / k).max(0.0) as u32).min(side - 1) as usize;
+                let i = (px(y, h) * w as usize + px(x, w)) * 4;
+                std::array::from_fn(|c| img.pixels.get(i + c).map_or(0.0, |v| f32::from(*v) / 255.0))
+            })
+        }
+    };
+    let seen = line.intersect(&ui.clip());
+    if is_empty(seen) {
+        return;
+    }
+    let all = if across { line.w } else { line.h };
+    let step = (all / TEXT_PARTS).max(if across { 4.0 } else { 1.0 });
+    // (Parts of one colour are painted at once.)
+    let mut from = 0.0;
+    let mut last: Option<[f32; 4]> = None;
+    let part = |ui: &mut Ui, from: f32, to: f32, c: [f32; 4]| {
+        // Glyphs may reach a little past their line.
+        let (before, after) = (if from <= 0.0 { 50.0 } else { 0.0 }, if to >= all { 50.0 } else { 0.0 });
+        let (from, to) = (from - before, to + after);
+        let strip = if across {
+            Rect::new(line.x + from, line.y - 50.0, to - from, line.h + 100.0)
+        } else {
+            Rect::new(line.x - 50.0, line.y + from, line.w + 100.0, to - from)
+        };
+        let clip = ui.push_clip(strip);
+        let a = c[3].max(1e-3);
+        if c[3] > 0.0 && !is_empty(ui.clip()) {
+            ui.text_at(style, text, x, y, Color::rgba(c[0] / a, c[1] / a, c[2] / a, c[3] * opacity));
+        }
+        ui.restore_clip(clip);
+    };
+    let mut place = 0.0;
+    while place < all {
+        let middle = place + step / 2.0;
+        let (px, py) = if across { (line.x + middle, line.y + line.h / 2.0) } else { (line.x + line.w / 2.0, line.y + middle) };
+        let c = at(px - area.x, py - area.y);
+        let close = |a: [f32; 4]| a.iter().zip(&c).all(|(a, b)| (a - b).abs() < 1.0 / 255.0);
+        if let Some(l) = last.filter(|l| !close(*l)) {
+            part(ui, from, place, l);
+            (from, last) = (place, Some(c));
+        } else if last.is_none() {
+            last = Some(c);
+        }
+        place += step;
+    }
+    if let Some(l) = last {
+        part(ui, from, all, l);
+    }
 }
 
 /// Thin scrollbar thumbs along a scroll container's edges (`screen`: its padding box).
@@ -1376,9 +1616,12 @@ fn draw(img: &DecodedImage, rect: Rect) -> ImageDraw {
         clip: Rect::EVERYTHING,
         round: rect,
         radii: [0.0; 4],
+        cut: Cut::NONE,
         opacity: 1.0,
         mask: None,
+        filter: None,
         turn: None,
+        behind: None,
     }
 }
 
@@ -1474,7 +1717,9 @@ fn paint_background(ui: &mut Ui, page: &Page, cut: (Rect, Radii), area: Rect, la
         None => (area.w, area.h),
     };
     let (mut tw, mut th) = match layer.size {
+        BgSize::Auto | BgSize::Natural(_) if img.as_ref().is_some_and(|i| i.0.shape_only) => covering(f32::min),
         BgSize::Auto => own.unwrap_or((area.w, area.h)),
+        BgSize::Natural(by) => own.map_or((area.w, area.h), |(w, h)| (w * by, h * by)),
         BgSize::Cover => covering(f32::max),
         BgSize::Contain => covering(f32::min),
         BgSize::Explicit(w, h) => {
@@ -1501,7 +1746,7 @@ fn paint_background(ui: &mut Ui, page: &Page, cut: (Rect, Radii), area: Rect, la
     let whole = |room: f32, tile: f32| room / (room / tile).round().max(1.0);
     let (before, follows) =
         ((tw, th), |of: fn(oxide_css::values::LengthPercentageAuto, oxide_css::values::LengthPercentageAuto) -> bool| match layer.size {
-            BgSize::Auto => own.is_some(),
+            BgSize::Auto | BgSize::Natural(_) => own.is_some(),
             BgSize::Explicit(w, h) => own.is_some() && of(w, h),
             _ => false,
         });
@@ -1540,6 +1785,7 @@ fn paint_background(ui: &mut Ui, page: &Page, cut: (Rect, Radii), area: Rect, la
             let mask = None;
             ImageDraw {
                 id,
+                cut: Cut::NONE,
                 version: 0,
                 width,
                 height,
@@ -1551,7 +1797,9 @@ fn paint_background(ui: &mut Ui, page: &Page, cut: (Rect, Radii), area: Rect, la
                 radii: [0.0; 4],
                 opacity,
                 mask,
+                filter: None,
                 turn: None,
+                behind: None,
             }
         }
         _ => return,
@@ -1632,7 +1880,7 @@ mod font_tests {
         let text = "The quick brown fox (it is 12 years old) jumps over “the lazy dog”, and Åse agrees: why not?";
         for (family, weight) in [("sans-serif", 400), ("serif", 400), ("monospace", 400), ("sans-serif", 700), ("sans-serif", 400)] {
             let family = Arc::new(vec![family.to_string()]);
-            let font = FontSpec { family, size: 16.0, line_height: 24.0, weight, italic: false, letter_spacing: 0.0 };
+            let font = FontSpec { family, size: 16.0, line_height: 24.0, weight, italic: false, letter_spacing: 0.0, features: None };
             let (real, baseline) = (m.width(text, &font), m.baseline(&font));
             m.note_fonts(&mut known);
             let k = known.iter().find(|k| k.is_of(&font)).unwrap();

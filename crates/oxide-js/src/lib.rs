@@ -65,6 +65,8 @@ const SLOW_SCRIPT: Duration = Duration::from_millis(100);
 /// How long the events of databases may go on before others get their turn.
 const IDB_TURN: Duration = Duration::from_millis(8);
 
+pub use natives::is_async_script;
+
 /// Script `type` values that run as classic scripts (HTML §4.12.1.1).
 pub fn is_classic_script(ty: Option<&str>) -> bool {
     match ty.map(|t| t.trim().to_ascii_lowercase()) {
@@ -314,7 +316,7 @@ impl Runtime {
             if let Err(e) = self.engine.run_jobs() {
                 self.report(&format!("Uncaught (in promise) {e}"));
             }
-            let changed = natives::realms_where(|st| !st.mutations.is_empty());
+            let changed = natives::realms_where(|st| !st.mutations.is_empty() || !st.slots.touched.is_empty());
             if changed.is_empty() {
                 self.notify_rejections();
                 return;
@@ -410,6 +412,16 @@ impl Runtime {
         natives::with(|st| st.mark_script_started(node));
     }
 
+    /// Asks for the `<script async src>`s that the parser found.
+    pub fn start_async_scripts(&mut self) {
+        natives::with(|st| st.start_async_scripts());
+    }
+
+    /// Whether scripts of the page are still being fetched, which `load` waits for.
+    pub fn scripts_pending(&self) -> bool {
+        natives::with(|st| !st.scripts_out.is_empty())
+    }
+
     /// The user went to another history entry of this document's (Back, Forward).
     pub fn traverse_history(&mut self, entry: u32) {
         self.call_global("__oxide_traverse", &[Value::from(entry as f64)]);
@@ -498,6 +510,13 @@ impl Runtime {
 
     /// Executes a dynamically inserted `<script src>` (or fires its `error` event).
     pub fn run_loaded_script(&mut self, node: NodeId, source: Result<Source, String>, url: &str) {
+        // Those that are to run in their order wait for the ones before them.
+        for (node, source, url) in natives::with(|st| st.script_came(node, source, url)) {
+            self.run_one_loaded(node, source, &url);
+        }
+    }
+
+    fn run_one_loaded(&mut self, node: NodeId, source: Result<Source, String>, url: &str) {
         match source {
             Ok(src) => {
                 self.run_source(Some(node), &src, url);
@@ -881,20 +900,25 @@ impl Runtime {
     /// seeing the newer document, while observers see this layout. `pictures`: see
     /// [`Runtime::image_loaded`].
     pub fn set_geometry(&mut self, revision: u64, pictures: u64, geometry: std::sync::Arc<oxide_layout::Geometry>, page: (f32, f32)) {
-        natives::with(|st| {
+        let moved = natives::with(|st| {
             let nodes = st.nodes_in(revision);
             let sizes = geometry.containers.iter().copied().collect();
             st.measuring.fonts_are(&geometry.fonts);
             st.laid = geometry::Laid::new(geometry, page, nodes);
+            st.laid_revision = revision;
             st.pictures_laid = st.pictures_laid.max(pictures);
             st.image_came.take_if(|i| i.1 <= pictures);
             st.layout_came(revision);
             if st.measuring.forced().is_none() {
                 st.containers_are(sizes);
             }
-            st.limit_scrolls(revision);
+            st.limit_scrolls(revision)
         });
         self.call_global("__oxide_geometry", &[]);
+        // (Scripts find out like this that a font has come: the text in a hidden box got narrower.)
+        for node in moved {
+            self.call_global("__oxide_elementScrolled", &[Value::from(node.0)]);
+        }
     }
 
     /// The user scrolled an element (or the browser kept a script's position to its

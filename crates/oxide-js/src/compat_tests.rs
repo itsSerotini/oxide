@@ -50,6 +50,23 @@ fn performance_timing_and_entries() {
     assert_eq!(r.eval("PerformanceObserver.supportedEntryTypes.includes('mark')").unwrap(), "true");
 }
 
+/// Facebook and Instagram put a `setTimeout` of their own in its place that is made of messages.
+#[test]
+fn pages_may_replace_timers() {
+    let mut r = rt("<body></body>");
+    run(
+        &mut r,
+        "window.ran = []; const own = [], c = new MessageChannel(); c.port1.onmessage = () => own.shift()();
+         window.setTimeout = (f) => { own.push(f); c.port2.postMessage(0); return 1; };
+         window.clearTimeout = window.requestAnimationFrame = () => { throw new Error('not for the browser'); };
+         setTimeout(() => ran.push('timer')); const d = new MessageChannel(); d.port1.onmessage = () => ran.push('port'); d.port2.postMessage(1);",
+    );
+    for i in 1..9 {
+        r.run_timers(std::time::Instant::now() + std::time::Duration::from_millis(20 * i));
+    }
+    assert_eq!(r.eval("ran.join()").unwrap(), "timer,port");
+}
+
 #[test]
 fn element_interfaces_follow_the_platform() {
     // ShadyDOM (forced on by YouTube) patches every interface's prototype, including
@@ -87,7 +104,7 @@ fn element_interfaces_follow_the_platform() {
         ("document.createElement('img') instanceof HTMLImageElement && new Image() instanceof HTMLImageElement", "true"),
         ("Node.ELEMENT_NODE === d.ELEMENT_NODE && Node.DOCUMENT_POSITION_CONTAINED_BY", "16"),
         ("typeof HTMLElement === 'function' && Object.getPrototypeOf(HTMLElement) === Element", "true"),
-        ("document.createElement('script').async + ':' + document.createElement('button').type", "false:submit"),
+        ("document.createElement('script').async + ':' + document.createElement('button').type", "true:submit"),
         ("document.createDocumentFragment() instanceof Element", "false"),
     ];
     for (src, want) in checks {
@@ -310,7 +327,7 @@ fn css_namespace_answers_for_what_oxide_implements() {
     // render clip-path, so it must say so.
     let mut r = rt("<body></body>");
     let checks = [
-        ("CSS.supports('display', 'grid') + ':' + CSS.supports('clip-path', 'inset(0 0 0 0)')", "true:false"),
+        ("CSS.supports('display', 'grid') + ':' + CSS.supports('clip-path', 'inset(0 0 0 0)')", "true:true"),
         (
             "CSS.supports('(display: flex) and (not (display: nope))') + ':' + CSS.supports('(clip-path: none) or (color: red)')",
             "true:true",
@@ -1012,6 +1029,47 @@ fn links_load_stylesheets_and_say_so() {
 }
 
 #[test]
+fn a_style_keeps_what_it_had_when_a_script_sets_nonsense() {
+    let mut r = rt("<p id=p style='width: 10px; color: red'></p>");
+    run(
+        &mut r,
+        "const p = document.getElementById('p'), s = p.style;
+         s.width = 'NaNpx'; s.color = 'nonsense'; s.height = 5; s.margin = '1px 2px'; s.height = 'calc(1px + 2px)';
+         s.setProperty('--x', 'anything {goes}'); s.background = 'var(--x)'; s.font = '12px Arial';",
+    );
+    expect(
+        &mut r,
+        &[
+            ("s.width + '|' + s.color + '|' + s.height + '|' + s.margin", "10px|red|calc(1px + 2px)|1px 2px"),
+            ("s.background + '|' + s.font + '|' + s.getPropertyValue('--x')", "var(--x)|12px Arial|anything {goes}"),
+            // Read again when somebody else writes it.
+            ("p.setAttribute('style', 'top: 1px'), s.length + s.top", "11px"),
+            ("s.left = '2px', p.getAttribute('style')", "top: 1px; left: 2px;"),
+            ("s.cssText = 'right: 3px', s.bottom = '4px', p.getAttribute('style')", "right: 3px; bottom: 4px;"),
+        ],
+    );
+}
+
+#[test]
+fn a_style_element_fires_load_once_it_has_what_it_imports() {
+    let mut r = rt("<style id=a onload=\"log.push('a')\">p{}</style>");
+    run(&mut r, "window.log = []");
+    r.lifecycle("interactive");
+    r.take_requests();
+    run(
+        &mut r,
+        "for (const [n, t] of [['b', 'p {}'], ['c', '@import \"x.css\"; @import url(y.css); p {}']]) {
+           const s = document.createElement('style'); s.onload = () => log.push(n); s.textContent = t; document.head.append(s); }",
+    );
+    r.run_timers(std::time::Instant::now() + std::time::Duration::from_millis(5));
+    expect(&mut r, &[("document.querySelectorAll('style').length", "3"), ("log.join()", "a,b")]);
+    r.sheet_loaded("https://example.test/dir/y.css", true);
+    expect(&mut r, &[("log.join()", "a,b")]);
+    r.sheet_loaded("https://example.test/dir/x.css", true);
+    expect(&mut r, &[("log.join()", "a,b,c")]);
+}
+
+#[test]
 fn a_picture_says_how_it_is_fetched_and_what_became_of_it() {
     let mut r = rt("<img id=i>");
     let of = |r: &mut Runtime| r.eval("i.crossOrigin + ' ' + i.getAttribute('crossorigin')").unwrap();
@@ -1134,6 +1192,59 @@ fn uncaught_errors_reach_the_window() {
     expect(&mut r, &[("seen.join()", "ErrorEvent,Uncaught TypeError: a|a,ErrorEvent,Uncaught Error: b|b")]);
 }
 
+/// Libraries that measure pages listen for `load` in the window while it captures, and
+/// listen once more for each that comes: with those of pictures there is no end to it.
+#[test]
+fn the_load_of_a_picture_stays_out_of_the_window() {
+    let mut r = rt("<body><img id=i></body>");
+    run(
+        &mut r,
+        "window.seen = []; const say = (who) => () => seen.push(who);
+         addEventListener('load', say('window'), true); addEventListener('error', say('error'), true);
+         document.addEventListener('load', say('document'), true); i.addEventListener('load', say('picture'));
+         i.dispatchEvent(new Event('load')); i.dispatchEvent(new Event('error'));",
+    );
+    expect(&mut r, &[("seen.join()", "document,picture,error")]);
+}
+
+#[test]
+fn what_old_libraries_ask_for_is_there() {
+    let mut r = rt("<body><a id=a style='top:1px;float:left;opacity:.5;margin:-.5em .25em'></a><script id=s type=x>a && b</script></body>");
+    expect(
+        &mut r,
+        &[
+            ("a.style.opacity + ' ' + a.style.margin", "0.5 -0.5em 0.25em"),
+            ("a.style.opacity = '.25', a.style.opacity", "0.25"),
+            ("a.style.backgroundImage = 'url(x/.5.png)', a.style.backgroundImage", "url(x/.5.png)"),
+            ("s.innerHTML", "a && b"),
+            ("window.name = { a: 1 }, window.name.length + typeof window.name", "15string"),
+            ("navigator.javaEnabled() + ' ' + navigator.connection.saveData + ' ' + navigator.connection.effectiveType", "false false 4g"),
+        ],
+    );
+}
+
+#[test]
+fn matrices_and_points() {
+    let mut r = rt("<body><canvas id=c></canvas></body>");
+    expect(
+        &mut r,
+        &[
+            ("String(new DOMMatrix())", "matrix(1, 0, 0, 1, 0, 0)"),
+            ("String(new DOMMatrix('translate(10px, 5px) scale(2)'))", "matrix(2, 0, 0, 2, 10, 5)"),
+            ("new WebKitCSSMatrix('none').isIdentity", "true"),
+            ("String(new DOMMatrix([1, 2, 3, 4, 5, 6]).inverse())", "matrix(-2, 1, 1.5, -0.5, 1, -2)"),
+            ("String(new DOMMatrix().translate(3, 4).scale(2).translateSelf(1, 1))", "matrix(2, 0, 0, 2, 5, 6)"),
+            ("new DOMMatrix().rotate(90).transformPoint({ x: 1 }).y", "1"),
+            ("const m = new DOMMatrix(); m.e = 7; m.m41 + ' ' + m.is2D", "7 true"),
+            ("const d = new DOMMatrix().translate(0, 0, 5); d.is2D + ' ' + d.m43 + ' ' + String(d).slice(0, 9)", "false 5 matrix3d("),
+            ("DOMPoint.fromPoint({ x: 2 }).matrixTransform({ a: 3 }).x", "6"),
+            ("const g = c.getContext('2d'); g.translate(2, 3); g.getTransform() instanceof DOMMatrix && g.getTransform().f", "3"),
+            ("try { new DOMMatrix('nonsense(1)') } catch (e) { e.name }", "SyntaxError"),
+            ("new DOMMatrix([0, 0, 0, 0, 0, 0]).inverse().is2D", "false"),
+        ],
+    );
+}
+
 #[test]
 fn scripts_that_throw_reach_the_window_too() {
     let mut r = rt("<body></body>");
@@ -1237,6 +1348,16 @@ fn document_fonts_is_a_set_of_faces() {
         _ => None,
     });
     r.complete_fetch(id.unwrap(), Ok(crate::FetchResponse { status: 200, ..Default::default() }));
+    // The browser still has to lay the page out with it: until then nothing can be measured.
+    expect(&mut r, &[("typeof got", "undefined")]);
+    let lay_out = |r: &mut Runtime, coming| {
+        let revision = crate::natives::with(|st| st.revision_now());
+        let geometry = oxide_layout::Geometry { fonts_coming: coming, ..Default::default() };
+        r.set_geometry(revision, u64::MAX, std::sync::Arc::new(geometry), (900.0, 700.0));
+    };
+    lay_out(&mut r, true);
+    expect(&mut r, &[("typeof got", "undefined")]);
+    lay_out(&mut r, false);
     expect(&mut r, &[("got", "loaded")]);
 }
 
@@ -1435,6 +1556,29 @@ fn measuring_what_was_just_restyled_lays_it_out() {
 }
 
 #[test]
+fn what_changed_inside_or_beside_a_box_counts_when_it_is_measured() {
+    // CNN's menu hides its entries from the last until the rest fits: it went on forever.
+    let mut r = rt("<!doctype html><style>body{margin:0} #row{display:flex} #menu{display:flex;flex:none} i{width:100px;height:10px} #off{display:none;height:7px}</style>
+         <div id=row><div id=menu><i></i><i></i><i></i><i></i></div></div><div id=off></div><div id=last>x</div>");
+    r.set_viewport(1000.0, 600.0);
+    run(&mut r, "window.id = (i) => document.getElementById(i); window.box = (i) => id(i).getBoundingClientRect();");
+    let (menu, last) = (find_id(&r, "menu"), find_id(&r, "last"));
+    r.set_layout([(menu, [0.0, 0.0, 400.0, 10.0]), (last, [0.0, 10.0, 1000.0, 20.0])], (1000.0, 30.0));
+    let fit = "(() => { const all = [...document.querySelectorAll('i')]; let n = 0;
+         while (box('menu').width > 250 && n < 5000) { const e = all[all.length - 1 - n++ % all.length]; e.style.display = 'none'; }
+         return n + ':' + box('menu').width; })()";
+    expect(
+        &mut r,
+        &[
+            (fit, "2:200"),
+            // What was hidden until now, and what is below it.
+            ("(id('off').style.display = 'block', id('off').offsetHeight)", "7"),
+            ("(id('off').style.height = '30px', box('last').y)", "40"),
+        ],
+    );
+}
+
+#[test]
 fn custom_element_reactions_run_once_each_and_in_order() {
     // An element reached twice (its container's callback re-inserts it while it still
     // waits for its own) was connected twice: YouTube's Subscribe button drew its
@@ -1618,15 +1762,18 @@ fn the_first_choice_is_the_right_one() {
     let media = oxide_css::media::MediaContext { device_pixel_ratio: 2.0, ..Default::default() };
     let mut r = Runtime::with_media(doc, "https://example.test/".parse().unwrap(), media);
     r.set_media(media);
-    let asked: Vec<String> = r
-        .take_requests()
-        .into_iter()
-        .filter_map(|q| if let crate::HostRequest::LoadImage { url } = q { Some(url) } else { None })
-        .collect();
-    assert_eq!(asked, ["https://example.test/large.png", "https://example.test/lazy.png"]);
+    let asked = |r: &mut Runtime| -> Vec<String> {
+        let image = |q| if let crate::HostRequest::LoadImage { url } = q { Some(url) } else { None };
+        r.take_requests().into_iter().filter_map(image).collect()
+    };
+    assert_eq!(asked(&mut r), ["https://example.test/large.png"]);
     assert!(r.images_pending());
     r.image_loaded("https://example.test/large.png", None, 1);
     assert!(!r.images_pending());
+    // The lazy one once it is near, or not lazy any more.
+    r.eval("document.images[1].loading = 'eager'").unwrap();
+    assert_eq!(asked(&mut r), ["https://example.test/lazy.png"]);
+    assert!(r.images_pending());
     assert!(r.image_came().is_none());
     r.image_loaded("https://example.test/lazy.png", Some((3.0, 2.0)), 1);
     assert!(r.image_came().is_some(), "load waits for a layout with it");
@@ -1809,4 +1956,65 @@ fn the_selection_is_what_the_user_sees() {
     r.text_selected(Some(((a, 0), (a, 1))));
     assert_eq!(r.eval("s.type").unwrap(), "Caret");
     assert!(r.take_requests().contains(&crate::HostRequest::PressTaken));
+}
+
+#[test]
+fn slots_say_what_they_are_given_and_hear_of_it() {
+    let mut r = rt("<x-a id=one><b id=b slot=m>m</b>text</x-a>");
+    run(
+        &mut r,
+        "window.log = []; window.one = document.getElementById('one');
+         class A extends HTMLElement {
+           connectedCallback() {
+             const s = this.attachShadow({ mode: 'open' });
+             s.addEventListener('slotchange', (e) => log.push('root ' + e.target.name + e.target.assignedNodes().length));
+             s.innerHTML = '<div><slot name=m></slot></div><slot></slot><slot name=n>else</slot>';
+             for (const slot of s.querySelectorAll('slot')) slot.onslotchange = () => log.push(slot.name || 'rest');
+           }
+         }
+         customElements.define('x-a', A);
+         one.addEventListener('slotchange', () => log.push('outside'));",
+    );
+    assert_eq!(r.eval("log.splice(0).join()").unwrap(), "m,root m1,rest,root 1", "n shows its own content still");
+    run(&mut r, "window.u = document.createElement('u'); u.slot = 'n'; one.append(u); u.remove(); one.append(u);");
+    assert_eq!(r.eval("log.splice(0).join()").unwrap(), "n,root n1", "once for all changes");
+    run(&mut r, "u.slot = 'm';");
+    assert_eq!(r.eval("log.splice(0).join()").unwrap(), "m,root m2,n,root n0");
+    run(&mut r, "one.shadowRoot.querySelector('slot').name = 'q'; b.textContent = 'other';");
+    assert_eq!(r.eval("log.splice(0).join()").unwrap(), "q,root q0");
+    // Events pass by where a node is shown, and it is what they are about there too.
+    run(
+        &mut r,
+        "one.shadowRoot.querySelector('slot').name = 'm'; const d = one.shadowRoot.querySelector('div');
+         const say = (n) => (e) => log.push(n + ' ' + (e.target.id || e.target.localName));
+         d.addEventListener('ping', say('div')); one.addEventListener('ping', say('host')); document.body.addEventListener('ping', say('body'));",
+    );
+    run(&mut r, "log.length = 0; b.dispatchEvent(new Event('ping', { bubbles: true }));");
+    assert_eq!(r.eval("log.splice(0).join()").unwrap(), "div b,host b,body b");
+    run(&mut r, "one.shadowRoot.querySelector('div').dispatchEvent(new Event('ping', { bubbles: true }));");
+    assert_eq!(r.eval("log.splice(0).join()").unwrap(), "div div", "not composed: it stays in the shadow tree");
+    run(&mut r, "one.shadowRoot.querySelector('div').dispatchEvent(new Event('ping', { bubbles: true, composed: true }));");
+    assert_eq!(r.eval("log.splice(0).join()").unwrap(), "div div,host one,body one");
+}
+
+#[test]
+fn document_fonts_takes_the_faces_a_text_would_use() {
+    let mut r = rt("<style>\
+        @font-face { font-family: B; src: url(1.woff2); font-weight: 400 } \
+        @font-face { font-family: B; src: url(2.woff2); font-weight: 600 900 } \
+        @font-face { font-family: B; src: url(3.woff2); font-style: italic } \
+        @font-face { font-family: B; src: url(4.woff2); unicode-range: U+4?? } \
+        @font-face { font-family: C; src: url(5.woff2) }</style>");
+    run(&mut r, "var got = (f, t) => document.fonts._matching(f, t).map((f) => /\\d/.exec(f._src)[0]).join();");
+    expect(
+        &mut r,
+        &[
+            ("got('1em B')", "1"),
+            ("got('bold 1em B')", "2"),
+            ("got('500 10px B, C')", "1,5"),
+            ("got('italic bold 10px/1.5 \"B\"')", "3"),
+            ("got('1em B', '\u{44f}a')", "1,4"),
+            ("got('1em D') + document.fonts.check('1em D')", "true"),
+        ],
+    );
 }

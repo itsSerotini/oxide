@@ -31,7 +31,7 @@ rusqlite.workspace = true
 parking_lot.workspace = true
 flate2.workspace = true
 getrandom.workspace = true
-woff2-patched.workspace = true
+brotli-decompressor.workspace = true
 
 [lints]
 workspace = true

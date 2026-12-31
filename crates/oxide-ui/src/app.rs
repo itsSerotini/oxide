@@ -16,7 +16,7 @@ use oxide_core::TabId;
 use oxide_core::loader::Loader;
 use oxide_core::profile::Profile;
 use oxide_core::windows::{Start, Word};
-use oxide_gfx::{Gfx, Point, Scene};
+use oxide_gfx::{Gfx, Point, Rect, Scene};
 use oxide_setup::start;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -200,6 +200,8 @@ struct WindowState {
     quitting: bool,
     capture: Option<Capture>,
     capture_frame_at: Option<Instant>,
+    /// The next frame is kept, with this page (`looks_wrong.rs`).
+    looks_wrong: Option<TabId>,
     /// The viewport size last sent to each tab's broker, and the latest one shown.
     viewports: std::collections::HashMap<oxide_core::TabId, (u64, oxide_css::media::MediaContext)>,
     /// (In px of the window.)
@@ -434,6 +436,7 @@ impl App {
             prefs,
             capture,
             capture_frame_at: None,
+            looks_wrong: None,
             viewports: Default::default(),
             last_viewport: None,
             geometry_sent: Default::default(),
@@ -538,6 +541,14 @@ impl ApplicationHandler<Wake> for App {
                 if w.clicks.in_page(&w.shell, tab) && w.open_picker(tab, nav, node) {
                     // It doesn't come back by itself when the user closes it.
                     w.clicks.spend(&w.shell, tab);
+                    changed = true;
+                }
+                continue;
+            }
+            // Something is missing in a form that the user wanted to send.
+            if let LoadEvent::Complain { tab, nav, node, text } = ev {
+                if w.shell.on_screen(tab, nav) {
+                    w.shell.complaint = Some(crate::complaint::Complaint { tab, nav, node, text, until: None });
                     changed = true;
                 }
                 continue;
@@ -765,6 +776,10 @@ impl ApplicationHandler<Wake> for App {
             && let Some(c) = &w.capture
         {
             let now = Instant::now();
+            if c.is_wanted() && w.follow_orders(event_loop) {
+                return;
+            }
+            let Some(c) = &w.capture else { return };
             if c.is_wanted() || w.capture_frame_at.is_none_or(|t| now >= t) {
                 w.capture_frame_at = Some(now + Duration::from_secs(1));
                 w.frame(event_loop);
@@ -804,6 +819,64 @@ fn acts(event: &KeyEvent) -> bool {
 const GEOMETRY_PACE: Duration = Duration::from_millis(100);
 
 impl WindowState {
+    /// Does what a wish for a picture asks for (`capture.rs`). `true`: the window is closed.
+    fn follow_orders(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        use crate::capture::Order;
+        let orders = self.capture.as_mut().map(Capture::orders).unwrap_or_default();
+        if orders.is_empty() {
+            return false;
+        }
+        let tab = self.shell.browser.active_tab().map(|t| t.id);
+        let pane = tab.and_then(|t| self.shell.panes.iter().find(|p| p.0 == t)).map(|p| p.1);
+        for order in orders {
+            match order {
+                Order::Set(key, value) => {
+                    self.shell.settings.set(&key, &value);
+                }
+                Order::Size(w, h) => {
+                    let (now_w, now_h) = self.gfx.logical_size();
+                    if let Some(r) = pane {
+                        let size = winit::dpi::LogicalSize::new((now_w + w - r.w).max(300.0), (now_h + h - r.h).max(200.0));
+                        let _ = self.window.request_inner_size(size);
+                    }
+                }
+                Order::Open(address) => {
+                    let url = self.shell.typed(&address);
+                    self.shell.browser.open_tab(&url);
+                }
+                Order::Scroll(y) => {
+                    if let Some(t) = tab {
+                        self.shell.page_scroll.insert(t, y);
+                        self.shell.scroll_jumps.insert(t);
+                    }
+                }
+                Order::Page => {
+                    let scale = self.gfx.scale();
+                    let whole = self.gfx.logical_size();
+                    if let (Some(r), Some(c)) = (pane, &mut self.capture) {
+                        let r = r.intersect(&Rect::new(0.0, 0.0, whole.0, whole.1));
+                        c.only([r.x, r.y, r.w, r.h].map(|n| (n * scale).round().max(0.0) as u32));
+                    }
+                }
+                Order::Quit => {
+                    if let Some(c) = &self.capture {
+                        c.say("quit");
+                    }
+                    self.close(event_loop, true);
+                    return true;
+                }
+            }
+        }
+        if let (Some(t), Some(c)) = (self.shell.browser.active_tab(), &self.capture) {
+            let of = |m: &std::collections::HashMap<_, f32>| m.get(&t.id).copied().unwrap_or(0.0);
+            let stuck = self.shell.browser.is_unresponsive(t.id);
+            let (height, y) = (of(&self.shell.page_height), of(&self.shell.page_scroll));
+            let loading = t.load_progress().is_some();
+            c.say(&format!("height {height}\nscroll {y}\nloading {loading}\nstuck {stuck}\nurl {}\ntitle {}\n", t.url(), t.title));
+        }
+        false
+    }
+
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
         // The user left zen mode (Esc, F11): the page's fullscreen element is done.
         if !self.shell.zen
@@ -856,12 +929,19 @@ impl WindowState {
         if let Some(c) = &self.capture {
             c.before_frame(&mut self.gfx);
         }
+        if self.looks_wrong.is_some() {
+            self.gfx.capture_next_frame();
+        }
         let stats = self.gfx.render(&self.scene, theme.p().bg_sidebar);
         // (What was drawn before still counts as seen.)
         if stats.presented && std::mem::take(&mut self.closed) {
             self.gfx.trim_images();
         }
-        if let Some(c) = &self.capture {
+        if let Some(tab) = self.looks_wrong.take_if(|_| stats.presented) {
+            let picture = self.gfx.take_capture();
+            self.keep_what_looks_wrong(tab, picture);
+        }
+        if let Some(c) = &mut self.capture {
             c.after_frame(&mut self.gfx);
         }
         if stats.presented {
@@ -991,6 +1071,7 @@ impl WindowState {
         s.page_scroll.retain(|t, _| !gone(t));
         s.page_scroll_x.retain(|t, _| !gone(t));
         s.page_width.retain(|t, _| !gone(t));
+        s.no_bar_x.retain(|t| !gone(t));
         s.scroll_glides.retain(|t| !gone(t));
         s.scroll_jumps.retain(|t| !gone(t));
         s.find.retain(|t| !gone(&t));
@@ -1338,7 +1419,36 @@ impl WindowState {
             M::Copy(url) => set_clipboard(url.as_str()),
             M::SavePage => self.save_page(self.shell.frames.root_of(tab)),
             M::Reload => self.shell.browser.reload(self.shell.frames.root_of(tab)),
+            M::LooksWrong => self.looks_wrong = Some(self.shell.frames.root_of(tab)),
         }
+    }
+
+    /// Keeps the picture and the text of a page on this computer. Nothing is sent.
+    fn keep_what_looks_wrong(&mut self, tab: TabId, picture: Option<(u32, u32, Vec<u8>)>) {
+        let (Some(t), Some((_, page)), Some((w, h, rgba))) = (self.shell.browser.tab_any(tab), self.shell.page_of(tab), picture) else {
+            return;
+        };
+        let pane = self.shell.panes.iter().find(|p| p.0 == tab).map(|p| p.1);
+        let scale = self.gfx.scale();
+        let whole = self.gfx.logical_size();
+        let part = pane.map(|r| r.intersect(&Rect::new(0.0, 0.0, whole.0, whole.1)));
+        let wrong = crate::looks_wrong::LooksWrong {
+            address: t.url().to_owned(),
+            title: t.title.clone(),
+            size: part.map_or(whole, |r| (r.w, r.h)),
+            scale,
+            zoom: self.shell.zoom_of(tab),
+            scroll: self.shell.page_scroll.get(&tab).copied().unwrap_or(0.0),
+            picture: (w, h, rgba, part.map(|r| [r.x, r.y, r.w, r.h].map(|n| (n * scale).round().max(0.0) as u32))),
+            page: page.clone(),
+        };
+        let dir = self.loader.downloads().dir();
+        let said = match dir.ok_or_else(|| anyhow::anyhow!("there is no downloads folder")).and_then(|d| wrong.save(&d)) {
+            Ok(at) => format!("Kept in {}. Nothing was sent.", at.display()),
+            Err(e) => format!("This couldn't be kept: {e}"),
+        };
+        self.shell.said = Some((said, Instant::now()));
+        self.window.request_redraw();
     }
 
     /// Saves the page of a tab where the user says: with its pictures and styles, or if it is

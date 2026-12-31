@@ -34,6 +34,10 @@ pub fn matches(
     if scopes(Some(within)).next().is_none() {
         return selector.matches_originating(doc, state, el).then_some(u32::MAX);
     }
+    // (Before looking for one: rules of a scope are for few elements, mostly.)
+    if !selector.fits_itself(doc, state, el) {
+        return None;
+    }
     let mut work = MAX_WORK;
     let mut near = None;
     each_root(Some(within), owner, doc, state, el, &mut work, &mut |root, steps| {

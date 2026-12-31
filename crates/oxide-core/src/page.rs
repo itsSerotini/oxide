@@ -14,7 +14,7 @@ use crate::image::ImageStore;
 use crate::origin::{Principal, Sandbox};
 use oxide_html::{Document, NodeId};
 use oxide_js::Source;
-use oxide_net::{Asker, Destination, NetClient, NetError, Request};
+use oxide_net::{Asker, Destination, NetClient, NetError, Referrer, Request};
 use url::Url;
 
 /// Linked stylesheets fetched for a page as it loads.
@@ -119,8 +119,19 @@ pub struct PageScript {
     pub external: bool,
 }
 
-/// Parser-inserted scripts to run, in document order: classic scripts and module
-/// scripts. `nomodule` fallbacks are skipped, since modules are supported.
+/// What `<meta name=referrer>` asks for.
+fn referrer_meta(doc: &Document) -> Option<Referrer> {
+    let metas = doc.descendants(Document::ROOT).filter_map(|n| doc.element(n)).filter(|e| &*e.name == "meta");
+    metas
+        .filter(|e| e.attr("name").is_some_and(|n| n.eq_ignore_ascii_case("referrer")))
+        .filter_map(|e| Referrer::parse(e.attr("content")?))
+        .last()
+}
+
+/// Parser-inserted scripts, in the order they run: those the parser would stop at, then the
+/// ones for when it is done (`defer`, and modules), each in document order. `nomodule`
+/// fallbacks are skipped, since modules are supported. So are `async` ones, which hold nothing
+/// up: the page asks for them itself (`Runtime::start_async_scripts`).
 fn collect_scripts(doc: &Document, base: &Url) -> Vec<(NodeId, Option<Url>, String, bool)> {
     let mut out = Vec::new();
     for n in doc.descendants(Document::ROOT) {
@@ -130,7 +141,7 @@ fn collect_scripts(doc: &Document, base: &Url) -> Vec<(NodeId, Option<Url>, Stri
         }
         let ty = e.attr("type").map(|t| t.trim().to_ascii_lowercase());
         let module = ty.as_deref() == Some("module");
-        if !module && (!oxide_js::is_classic_script(ty.as_deref()) || e.attr("nomodule").is_some()) {
+        if !module && (!oxide_js::is_classic_script(ty.as_deref()) || e.attr("nomodule").is_some()) || oxide_js::is_async_script(e) {
             continue;
         }
         match e.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
@@ -142,6 +153,8 @@ fn collect_scripts(doc: &Document, base: &Url) -> Vec<(NodeId, Option<Url>, Stri
             None => out.push((n, None, doc.text_content(n), module)),
         }
     }
+    let waits = |n: NodeId| doc.element(n).is_some_and(|e| e.attr("defer").is_some() && e.attr("src").is_some());
+    out.sort_by_key(|(n, _, _, module)| *module || waits(*n));
     out
 }
 
@@ -503,6 +516,7 @@ pub async fn load_page_with(
             None => (None, asked_by),
         };
         req.document = frame.as_ref().map(|f| f.around.document.clone());
+        req.referrer = frame.as_ref().map(|f| f.around.referrer).unwrap_or_default();
         if let Some(p) = post {
             req = req.with_body(oxide_net::Method::POST, Some(p.body), Some(&p.content_type));
         }
@@ -541,14 +555,16 @@ pub async fn load_page_with(
         Some(c) => c.0.clone(),
         None => Principal::of(&final_url),
     };
-    let asker = match &frame {
+    let mut asker = match &frame {
         // In a page of another site, or in a frame of one, it is nobody's.
         Some(f) => {
             let site = if f.around.site == principal.site() { principal.site() } else { String::new() };
-            Asker { top: f.around.top.clone(), site, document: loaded_from.clone() }
+            Asker { top: f.around.top.clone(), site, document: loaded_from.clone(), referrer: Default::default() }
         }
-        None => Asker { top: final_url.clone(), site: principal.site(), document: final_url.clone() },
+        None => Asker { top: final_url.clone(), site: principal.site(), document: final_url.clone(), referrer: Default::default() },
     };
+    // (An `about:` document tells what its creator does: nothing says more than the usual.)
+    let said = resp.headers.get("referrer-policy").and_then(|v| v.to_str().ok()).and_then(Referrer::parse);
     let status = resp.status.as_u16();
     let http_version = http_version_of(&resp);
 
@@ -574,6 +590,9 @@ pub async fn load_page_with(
     .unwrap_or_default();
     stats.parse = t.elapsed();
     let title = document.title();
+    asker.referrer = referrer_meta(&document).or(said).unwrap_or_default();
+
+    tracing::trace!(url = %final_url, "parsed");
 
     // 3. Stylesheets, fetched concurrently, kept in document order.
     progress(0.7);
@@ -628,14 +647,17 @@ pub async fn load_page_with(
     stats.stylesheets = sheets.len();
     stats.style_rules = sheets.iter().map(Stylesheet::style_rule_count).sum();
 
+    tracing::trace!(url = %final_url, "stylesheets are there");
     let scripts = scripts.join_next().await.and_then(Result::ok).unwrap_or_default();
     let scripts = Arc::new(scripts);
 
+    tracing::trace!(url = %final_url, "scripts are there");
     // 4. Cascade (rayon inside, so keep it off the async workers).
     progress(0.92);
     let t = Instant::now();
     let sheets = Arc::new(sheets);
     let hiding = crate::hiding::Hiding::of(net.filters(), &loaded_from, &asker.top).await;
+    tracing::trace!(url = %final_url, "what is hidden is known");
     let (sheets_for_style, hides) = (sheets.clone(), hiding.clone());
     let (document, styles) = tokio::task::spawn_blocking(move || {
         let hide = hides.map(|h| h.sheet(&document));

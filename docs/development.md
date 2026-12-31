@@ -57,9 +57,10 @@ cargo test --workspace                     # unit and integration tests
 cargo test -p oxide-net -- --ignored       # tests that need the live network
 cargo clippy --workspace --all-targets
 cargo run --release -p oxide-wpt           # web platform tests, compared with the recorded results
+cargo run --release -p oxide-sites         # 50 sites in Oxide and in Edge, side by side (Windows, live network)
 ```
 
-The last one runs a pinned subset of [web-platform-tests](https://github.com/web-platform-tests/wpt), which it fetches into `target/wpt` the first time. It fails when a test that passed stops passing. `-- dom/nodes -v` runs some of them and prints why they fail; `-- --update` records new results in `crates/oxide-wpt/expectations.txt`.
+The last but one runs a pinned subset of [web-platform-tests](https://github.com/web-platform-tests/wpt), which it fetches into `target/wpt` the first time. It fails when a test that passed stops passing. `-- dom/nodes -v` runs some of them and prints why they fail; `-- --update` records new results in `crates/oxide-wpt/expectations.txt`.
 
 On Windows, a running `oxide.exe` locks the binary and makes builds of the `oxide` crate fail with "Access is denied"; close the browser first, or use `cargo test --workspace --exclude oxide`.
 
@@ -88,6 +89,7 @@ URL ─► oxide-net ─► oxide-html ─► oxide-css ─► oxide-layout ─�
 | [`oxide-setup`](../crates/oxide-setup) | Windows installer, the package format and signed release notes |
 | [`oxide-bench`](../crates/oxide-bench) | Benchmarks |
 | [`oxide-wpt`](../crates/oxide-wpt) | Runs the web platform tests and compares them with the recorded results |
+| [`oxide-sites`](../crates/oxide-sites) | Takes pictures of known sites in Oxide and in Edge and puts them side by side; `marks.txt` says how they looked |
 | [`oxide-js`](../crates/oxide-js) | JavaScript runtime on V8 behind Oxide's own engine interface, native DOM primitives and the JS prelude that builds the Web API |
 
 All third-party dependencies are pinned once in the root [`Cargo.toml`](../Cargo.toml) and inherited by the member crates.

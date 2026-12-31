@@ -16,6 +16,8 @@ pub enum Token {
     Number(f32),
     Percentage(f32),
     Dimension(f32, String),
+    /// The value of `unicode-range` as it was written (only in `@font-face`).
+    Ranges(String),
     Whitespace,
     Cdo,
     Cdc,
@@ -84,6 +86,7 @@ impl Token {
             Token::Dimension(n, u) => {
                 let _ = write!(out, "{n}{u}");
             }
+            Token::Ranges(s) => out.push_str(s),
             Token::Whitespace => out.push(' '),
             Token::Cdo => out.push_str("<!--"),
             Token::Cdc => out.push_str("-->"),
@@ -104,6 +107,8 @@ pub struct Tokenizer<'a> {
     s: &'a [u8],
     src: &'a str,
     pos: usize,
+    /// Whether [`Self::skip_block`] has skipped a `{}` block inside another.
+    pub nested: bool,
 }
 
 fn is_name_start(c: u8) -> bool {
@@ -120,7 +125,13 @@ fn is_ws(c: u8) -> bool {
 
 impl<'a> Tokenizer<'a> {
     pub fn new(src: &'a str) -> Self {
-        Self { s: src.as_bytes(), src, pos: 0 }
+        Self::part(src, 0, src.len())
+    }
+
+    /// For the text from `start` to `end`, with places in the whole.
+    pub fn part(src: &'a str, start: usize, end: usize) -> Self {
+        let src = src.get(..end).unwrap_or(src);
+        Self { s: src.as_bytes(), src, pos: start, nested: false }
     }
 
     /// Where the next token starts, in bytes.
@@ -161,6 +172,7 @@ impl<'a> Tokenizer<'a> {
                     }
                 }
                 b'(' | b'[' | b'{' => {
+                    self.nested |= c == b'{';
                     open.push(match c {
                         b'(' => b')',
                         b'[' => b']',

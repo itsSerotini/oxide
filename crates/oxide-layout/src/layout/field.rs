@@ -10,11 +10,11 @@
 
 use std::collections::HashMap;
 
-use oxide_css::style::ComputedStyle;
+use oxide_css::style::{ComputedStyle, TextAlign};
 
 use super::Ctx;
 use crate::boxes::{Editing, Field, LayoutBox};
-use crate::display::{FieldLine, Fragment, Hit, Item, Join, TextField};
+use crate::display::{Deco, FieldLine, Fragment, Hit, Item, Join, TextField};
 use crate::{FontSpec, Rect};
 
 /// A line of a text control: its first char's index and its text.
@@ -69,7 +69,7 @@ impl Ctx<'_, '_> {
         h: f32,
         frag: &mut Fragment,
     ) -> bool {
-        let font = FontSpec::from_style(s);
+        let font = FontSpec::of(s, self.m);
         let lh = font.line_height;
         let base = self.m.baseline(&font);
         let editing = field.and_then(|f| f.editing.as_ref());
@@ -89,13 +89,21 @@ impl Ctx<'_, '_> {
             }
             None => (text, placeholder),
         };
-        let mut color = s.color;
+        let mut color = s.text_color();
+        // (The hint may have letters of its own; the caret is that of the field.)
+        let (mut shown, mut shown_base) = (font.clone(), base);
         if placeholder {
-            color.a /= 2;
+            let hint = s.look.placeholder.clone();
+            let (its, style) = hint.unwrap_or((oxide_css::values::Rgba { a: s.color.a / 2, ..s.color }, None));
+            color = its;
+            if let Some(style) = style {
+                shown = FontSpec::of(&style, self.m);
+                shown_base = self.m.baseline(&shown);
+            }
         }
         let mut widths: HashMap<char, f32> = HashMap::new();
         let m = &mut *self.m;
-        let mut char_w = |c: char| *widths.entry(c).or_insert_with(|| m.width(c.encode_utf8(&mut [0; 4]), &font));
+        let mut char_w = |c: char| *widths.entry(c).or_insert_with(|| m.width(c.encode_utf8(&mut [0; 4]), &shown));
         let lines: Vec<Line> =
             if multiline { wrap_lines(text, w, &mut |t: &str| t.chars().map(&mut char_w).sum()) } else { vec![(0, text.to_string())] };
         // Character boundaries of each line (a sum of character widths: close to the
@@ -135,7 +143,14 @@ impl Ctx<'_, '_> {
         let lines_n = lines.len();
         // Single-line text is centred vertically; textareas start at the top.
         let top = if multiline { origin.1 - shift_y } else { origin.1 + (h - lh) / 2.0 };
-        let left = origin.0 - shift_x;
+        // (A line that is too long begins at its start.)
+        let room = if multiline { 0.0 } else { (w - xs[0].last().unwrap_or(&0.0)).max(0.0) };
+        let aligned = match s.text_align {
+            TextAlign::Center | TextAlign::WebkitCenter => room / 2.0,
+            TextAlign::Right | TextAlign::End => room,
+            _ => 0.0,
+        };
+        let left = origin.0 - shift_x + aligned;
         let mut overflow = shift_x > 0.0 || shift_y > 0.0;
 
         // The selection, under the text: Oxide's accent, translucent.
@@ -159,10 +174,11 @@ impl Ctx<'_, '_> {
         }
 
         for (i, (_, t)) in lines.iter().enumerate() {
-            let y = top + i as f32 * lh;
+            let own = shown.line_height;
+            let y = top + if multiline { i as f32 * own } else { (lh - own) / 2.0 };
             let tw = *xs[i].last().unwrap_or(&0.0);
-            overflow |= tw > w || y + lh > origin.1 + h + 0.5;
-            if t.is_empty() || y + lh <= origin.1 || y >= origin.1 + h {
+            overflow |= tw > w || y + own > origin.1 + h + 0.5;
+            if t.is_empty() || y + own <= origin.1 || y >= origin.1 + h {
                 continue;
             }
             frag.inside().items.push(Item::Text {
@@ -170,11 +186,11 @@ impl Ctx<'_, '_> {
                 y,
                 width: tw.min(w),
                 text: t.clone(),
-                font: font.clone(),
+                font: shown.clone(),
                 color,
-                baseline: base,
-                decoration: 0,
-                decoration_color: color,
+                baseline: shown_base,
+                deco: Deco::NONE,
+                look: None,
                 link: Hit { link: b.link, node: b.node },
                 source: None,
                 before: Join::Break,
@@ -197,8 +213,10 @@ impl Ctx<'_, '_> {
             }
         }
         if let Some((li, cx)) = caret_pos {
-            let mut caret_color = s.color;
-            caret_color.a = caret_color.a.max(200);
+            let mut caret_color = s.text_look.caret.map_or(s.color, |c| s.resolve_color(c));
+            if s.text_look.caret.is_none() {
+                caret_color.a = caret_color.a.max(200);
+            }
             frag.inside().items.push(Item::Rect {
                 rect: Rect::new((left + cx).round(), top + li as f32 * lh, 1.0, lh),
                 color: caret_color,
@@ -230,7 +248,7 @@ impl Ctx<'_, '_> {
         // What the text would take without scrolling (a textarea's `scrollHeight`).
         let widest = xs.iter().filter_map(|x| x.last()).fold(0.0f32, |a, b| a.max(*b));
         frag.content = (origin.0 + widest, origin.1 + if multiline { lines_n as f32 * lh } else { h });
-        frag.baseline = Some(if multiline { origin.1 + base } else { origin.1 + (h - s.line_height_px()) / 2.0 + base });
+        frag.baseline = Some(if multiline { origin.1 + base } else { origin.1 + (h - lh) / 2.0 + base });
         overflow
     }
 }

@@ -2,7 +2,7 @@
 
 What comes next, and in which order. What is done, with the numbers and the reasons, is in [docs/history.md](docs/history.md); how things work is in [HANDOFF.md](HANDOFF.md).
 
-**Where it stands (2026-12-30):** Phases 1–28 are done, except for macOS and Linux (see the end). Oxide 0.3.2 is [published](https://github.com/itsSerotini/oxide/releases) for Windows, with everything up to Phase 27; Phase 28 comes with the next release. 0.3.1 corrected the end of the update from 0.1.0 and 0.2.0, which 0.3.0 reported as failed. 0.3.2 corrected the self-test, which failed on busy computers, so that updates were taken back. The user chose the number 0.3.0 on 2026-12-28; the marks of the later releases moved with it.
+**Where it stands (2026-12-31):** Phases 1–29 are done, except for macOS and Linux (see the end). Oxide 0.3.2 is [published](https://github.com/itsSerotini/oxide/releases) for Windows, with everything up to Phase 27. Phases 28 and 29 come with 0.4.0, which the user moved forward on 2026-12-31: it was to follow Phase 30. 0.3.1 corrected the end of the update from 0.1.0 and 0.2.0, which 0.3.0 reported as failed. 0.3.2 corrected the self-test, which failed on busy computers, so that updates were taken back. The user chose the number 0.3.0 on 2026-12-28; the marks of the later releases moved with it.
 
 ## How the plan works
 
@@ -23,8 +23,8 @@ What comes next, and in which order. What is done, with the numbers and the reas
 | **26** ✅ | Modern CSS: container queries, rotation | 9 | |
 | **27** ✅ | A modern installer, and updates by themselves | 7 | 📦 0.3.0 |
 | **28** ✅ | Faster starts, less memory | 7 | |
-| **29** | Overall internet compatibility: most sites look right | 9 | |
-| **30** | Video in a window of its own, tab previews | 6 | 📦 0.4.0 |
+| **29** ✅ | Overall internet compatibility: most sites look right | 9 | 📦 0.4.0 |
+| **30** | Video in a window of its own, tab previews | 6 | |
 | **31** | For everyone: screen readers, right-to-left, printing | 5 | |
 | **32** | AI-Ready 1: the rules, and agents that see and inspect | 4 | 📦 0.5.0 |
 | **33** | AI-Ready 2: agents that act | 5 | |
@@ -44,7 +44,6 @@ Done on 2026-12-25, with all seven small fixes: [docs/history.md](docs/history.m
 | 20-B | Not tried by hand: the shortcuts with Ctrl, Alt or Shift, and the icon of a tab that really plays (both have tests) |
 | 20-C | A tab can't be dragged to another window, and a group can't be dragged as a whole |
 | 20-D | `Tab` leaves the sheet for clearing data; `Ui::forget_focus_order` is the way to keep it there |
-| 20-E | MDN's page for a wrong address has its columns now, but words for screen readers ("(external)") show in its footer, one letter wide: hidden text isn't cut off there |
 
 ## Phase 21: Forms that work ✅
 
@@ -52,7 +51,6 @@ Done on 2026-12-25, with all seven small fixes: [docs/history.md](docs/history.m
 
 | # | What |
 |---|---|
-| 21-A | A form that isn't filled in as it asks is sent all the same: there is no message at the field |
 | 21-B | A tab of the same origin opened by `window.open` can't be reached into (`w.document`), only spoken to. `Cross-Origin-Opener-Policy` isn't read |
 | 21-C | A tab opened from a sandboxed frame isn't sandboxed itself |
 | 21-D | While files are dragged over a page nothing shows where they would go; folders are left out; upload progress is only told at the end |
@@ -65,8 +63,7 @@ Done on 2026-12-26, with AVIF and all seven small fixes: [docs/history.md](docs/
 
 | # | What |
 |---|---|
-| 22-A | `loading=lazy`, so that pictures further down are only fetched when they are near |
-| 22-B | `image-set()`, `background-clip: text` and conic gradients aren't drawn; an inline element paints no background picture |
+| 22-B | An inline element paints no background picture |
 | 22-C | An AVIF that moves shows its first picture; HDR and wide colours are brought into sRGB |
 | 22-D | Canvas: no `OffscreenCanvas` (so none in workers) and no `ImageBitmap` in messages; an SVG drawn larger than it is gets blurred; an SVG's own `<image>` can't be drawn; `copy` and `source-in` only change what the shape covers |
 | 22-E | A canvas gets the first frame of a moving picture, not the one that shows |
@@ -107,7 +104,7 @@ Done on 2026-12-27, with all six small fixes: [docs/history.md](docs/history.md)
 | 24-E | The cache of the network isn't kept apart by the site at the top: a site can find out by timing whether an address was loaded elsewhere |
 | 24-F | On a page without protection (`http:`), a request to its own site that Oxide moves to `https:` still counts as one to its own origin |
 | 24-G | Saved pages: what is in frames, in canvases and typed into fields isn't in them. Oxide can't open `file:` addresses, so they open in other programs only |
-| 24-H | Seen on tldraw: drawn lines show only as dots, and the pictures on its buttons are missing. It keeps the drawing |
+| 24-H | Seen on tldraw: drawn lines show only as dots. It keeps the drawing |
 | 24-I | Scripts of a page's own origin are run whatever type the server gives them |
 | 24-J | Outside of Windows, other windows hear of wishes and deleted data only when they next look |
 | 24-K | The web tests of `fetch` that need other hosts or redirects aren't run: the runner has no such servers |
@@ -150,15 +147,12 @@ Done on 2026-12-29, with all nine small fixes: [docs/history.md](docs/history.md
 
 | # | What |
 |---|---|
-| 26-A | Turning in space: `rotateX()`, `rotateY()`, `perspective`, `backface-visibility`. They are read and do nothing, and `@supports` doesn't say so |
-| 26-B | Colours are kept as bytes of sRGB: `color()`, `lab()`, `oklch()` and `color-mix()` are written as `rgb()`, and gradients mix only there. About 4,200 of the web's checks |
-| 26-C | Rules in rules (CSS nesting) aren't read at all, conic gradients aren't drawn, and `border-style: dotted` and `dashed` are drawn as solid lines |
+| 26-B | Colours are kept as bytes of sRGB: `color()`, `lab()`, `oklch()` and `color-mix()` are written as `rgb()`. About 4,200 of the web's checks |
 | 26-D | `@property`: values aren't held against the `syntax` and aren't brought into its form, such a property isn't animated smoothly, and `CSS.registerProperty()` does nothing |
-| 26-E | Grid: no tracks before the first line, no baseline alignment, `auto-fit` keeps empty tracks, `fit-content()` is taken for `minmax(auto, …)`. Columns: no `break-before` and `break-after` |
-| 26-F | `@counter-style`: the long Chinese, Japanese and Korean styles count in plain numbers. `url()` in `content` shows nothing |
+| 26-E | Columns: no `break-before` and `break-after` |
+| 26-F | `@counter-style`: the long Chinese, Japanese and Korean styles count in plain numbers. |
 | 26-G | A click on a turned box that is moving, and its `getBoundingClientRect`, go by where it will end up (like 17-E) |
 | 26-H | Styling a page for the first time takes 5% longer than before the phase (Wikipedia: 14 ms, it was 12). What takes it isn't known. A turned box is painted as a picture of its own. All of them together take 256 MB of graphics memory at most: past that they are painted coarser |
-| 26-I | `@media (scripting)` says that there are no scripts, though there are. `<style>` with an `@import` fires no `load` |
 
 ## Phase 27: A modern installer, and updates by themselves ✅ 📦
 
@@ -194,45 +188,26 @@ Done on 2026-12-30: [docs/history.md](docs/history.md) has the list, HANDOFF §6
 | 28-F | A visit to YouTube hardly got faster as a whole: what is left are its network, and scripts that run (2 to 3 s of the page's thread) |
 | 28-G | Not tried on a slow computer or a simple graphics card, where the phase should matter most |
 
-## Phase 29: Overall internet compatibility
+## Phase 29: Overall internet compatibility ✅
 
-**Big: most sites look as their makers meant them to.** Wished for by the user on 2026-12-30. Looks come first here. What a site does with a click counts where it can't be used otherwise.
+Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 known sites 30 look right beside Edge, 19 have small faults and one is broken; before it were 5, 26 and 19. What is left:
 
-| # | Part | Done when |
-|---|---|---|
-| 29-1 | A list of 50 sites, and a way to compare | One command takes pictures of each site in Oxide and in Edge, at the same size, at the top and further down, and puts them side by side. Each site gets a mark: *right*, *small faults* or *broken*. The marks from before the phase are written down |
-| 29-2 | What is wrong there is repaired, the most frequent causes first | At least 45 of the 50 are *right* or have *small faults*, at least 30 of them are *right*, and none has text over text, missing pictures or empty areas because of Oxide. Each cause has a test |
-| 29-3 | Pages that stop responding | Reddit, Globo and Netflix load without "This page isn't responding" when they are opened at the same time as others |
-| 29-4 | CSS that sites use and Oxide doesn't know | Rules in rules (nesting), dotted and dashed borders, conic gradients (26-C), `background-clip: text` and `image-set()` (22-B), and turning in space (26-A) work, with their web tests in the subset |
-
-**Repairs are for the web, never for one site:** no special cases for names of sites. Sites that ask for a sign-in or check for bots count with what they show, and are marked as such. They are replaced if there is nothing to see.
-
-**Small:**
-
-| # | Fix |
+| # | What |
 |---|---|
-| 29-a | Parts of the web's interface that scripts stumbled over: `DOMMatrix`, `navigator.connection`, `navigator.javaEnabled()`, `removeAttribute` on an element's style (jQuery) |
-| 29-b | Signs a page's font doesn't have are found in another font, instead of an empty box |
-| 29-c | Pictures further down are only fetched when they are near (22-A) |
-| 29-d | A form says at the field what is missing, and isn't sent until then (21-A) |
-| 29-e | Grid: tracks before the first line, baselines, empty `auto-fit` tracks, `fit-content()` (26-E) |
-| 29-f | `@media (scripting)` says that there are scripts, and `<style>` with an `@import` fires `load` (26-I) |
-| 29-g | Colours are kept as they were written, and gradients mix where they are told to (26-B) |
-| 29-h | The missing pictures on tldraw's buttons (24-H), and the words for screen readers on MDN (20-E) |
-| 29-i | "Looks wrong here": a menu entry that saves the picture and the page on the computer, to be looked at later. Nothing is sent |
+| 29-A | **To decide:** what Oxide calls itself. Google, Spotify, Instagram and Facebook give it simpler pages or other style sheets, and Bradesco's server refuses pictures because of the web address in the user agent. `navigator.userAgent` also says 0.1 whatever the version is |
+| 29-B | `Referer` when a tab goes to another page, `document.referrer`, and `referrerPolicy` of `fetch()` |
+| 29-C | Heights of `-webkit-fill-available` and `stretch`; `<col width>` in tables of automatic width; children placed against an inline element |
+| 29-D | Fonts: optical size (Notion's letters are too wide), no ligatures with `letter-spacing`, page fonts in SVG text, `document.fonts` says that fonts aren't loaded. Netflix's letters are too thin for a reason not found |
+| 29-E | Masks that are sized or repeated, `background-blend-mode`, blending within a line, videos one can see through |
+| 29-F | Smaller: `text-wrap: pretty`, `<details>` without a summary, more cursors, the corner that sizes a `<textarea>`, a sign for pictures that are missing, `performance.getEntriesByType('resource')` |
+| 29-G | Sites that are slower than in Edge: parts of UOL, Terra, Estadão and Globo come after more than ten seconds. The card on web.dev loads for ever |
+| 29-H | Dark pages of real sites weren't compared |
+| 29-I | Several repairs have no test of their own yet: SVGs that fill a box, clipping at round corners, `image-set()` and `content: url()`, the look of form controls, light text |
+| 29-J | Speed: styling is about 15 % slower than before the phase and layout 2 to 11 % on real pages, up to 25 % on the small bench page (HANDOFF.md, 6z). A `ComputedStyle` is 1,328 bytes and is copied for every element: put what is rarely set behind one `Arc` |
+| 29-K | Web platform tests that passed before: `elementFromPoint` on list bullets, `<noscript>` in documents without scripts, `font-variant` read back from its shorthand, an SVG as a flex item with `max-height`, whole `matrix3d()` between two keyframes |
+| 29-L | Seen in the last pictures, causes not looked for: Amazon's tiles have no words under them, Samsung shows the shadow of a closed box under its header and no sign for the chat, NPR's player and buttons come after more than ten seconds |
 
-**What was seen on 2026-12-30** with 0.3.1, on 16 sites, about 30 seconds after they were opened, eight at a time:
-
-| How | Sites |
-|---|---|
-| Right, or nearly | GitHub, BBC, LinkedIn, Booking |
-| Faults | **Amazon:** no field for searching, the bar at the top is see-through, empty cards. **Microsoft:** the big picture is missing, the cookie bar is too wide. **UOL:** pictures stay grey. **Apple:** empty boxes instead of signs. **X:** a box lies over the heading. **Instagram:** the start picture stays over the sign-in, the fields have no borders. **Reddit:** signs are missing |
-| Stopped responding | Reddit, Globo, Netflix |
-| Showed a check or a sign-in only | New York Times, Stack Overflow, Mercado Livre |
-
-The causes aren't known yet, except for those in 29-a, which were in the log of Apple, Globo and Amazon. Whether the three also stop when each is opened alone wasn't tried.
-
-## Phase 30: Video and previews 📦
+## Phase 30: Video and previews
 
 **Big: picture-in-picture and tab previews.** Both show a page outside its place.
 
@@ -421,7 +396,7 @@ A person has to look or listen: these can't be closed by a test.
 
 ## Small and in no phase
 
-Taken along when someone works nearby: a click below the end of a short page, which no element gets (it belongs to `<html>`); XML documents, `moveBefore` and attribute namespaces (14-K); `blob:` pages in frames and stylesheets linked in shadow trees (14-L); customised built-in elements and `slotchange`; canvas text with fonts of one user (15-E); clicks on moving boxes (17-E); the zoomed address under a link (18-E); clearing on exit when Oxide was killed (18-D); fonts that belong to one page only; HDR.
+Taken along when someone works nearby: a click below the end of a short page, which no element gets (it belongs to `<html>`); XML documents, `moveBefore` and attribute namespaces (14-K); `blob:` pages in frames and stylesheets linked in shadow trees (14-L); customised built-in elements; canvas text with fonts of one user (15-E); clicks on moving boxes (17-E); the zoomed address under a link (18-E); clearing on exit when Oxide was killed (18-D); fonts that belong to one page only; HDR.
 
 ## Not planned
 

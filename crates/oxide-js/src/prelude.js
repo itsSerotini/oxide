@@ -300,14 +300,16 @@
   // something that turns for ever, and nobody who wants to know.
   const iterationTypes = new Set(['animationiteration', 'webkitAnimationIteration', 'webkitanimationiteration']);
   let iterating = false, iterationTimer = 0;
-  function hearIterations() { if (!iterating) { iterating = true; iterationTimer = global.setTimeout(iterate, 0); } }
+  function hearIterations() { if (!iterating) { iterating = true; iterationTimer = setTimeout(iterate, 0); } }
   function iterate() {
-    global.clearTimeout(iterationTimer);
+    clearTimeout(iterationTimer);
     const [next, ...all] = O.iterations();
     // (No more often than there are frames.)
-    if (next >= 0) iterationTimer = global.setTimeout(iterate, Math.max(next, 16));
+    if (next >= 0) iterationTimer = setTimeout(iterate, Math.max(next, 16));
     for (let i = 0; i < all.length; i += 4) global.__oxide_motion(all[i], 'animationiteration', all[i + 2], all[i + 3], all[i + 1] && '::' + all[i + 1]);
   }
+
+  let slotsHeard = false;
 
   class EventTarget {
     addEventListener(type, fn, opts) {
@@ -328,6 +330,7 @@
       m.set(type, list);
       if (wheelTypes.has(type)) wheelListenersChanged(this);
       if (iterationTypes.has(type)) hearIterations();
+      if (type === 'slotchange') slotsHeard = true;
     }
     removeEventListener(type, fn, opts) {
       const capture = typeof opts === 'boolean' ? opts : !!(opts && opts.capture);
@@ -346,14 +349,25 @@
   function parentTarget(t, ev) {
     if (t === global) return null;
     if (t[UP]) return t[UP];
-    if (t === document) return global;
+    // (`load` events of pictures and scripts stay out of the window: its own is another.)
+    if (t === document) return ev && ev.type === 'load' ? null : global;
     if (typeof t.__oxideId === 'number') {
-      const p = O.parent(t.__oxideId);
+      // (What is in a slot tells the shadow tree around that slot first.)
+      const p = O.eventParent(t.__oxideId);
       if (p !== null) return wrap(p);
       const h = O.shadowHost(t.__oxideId);
-      return h !== null && (!ev || ev.composed || ev.isTrusted) ? wrap(h) : null;
+      if (h === null) return null;
+      const leaves = !ev || ev.composed || (ev.isTrusted && ev.type !== 'slotchange');
+      return leaves || rootOf(ev._path[0]) !== t ? wrap(h) : null;
     }
     return null;
+  }
+
+  function rootOf(node) {
+    let id = node.__oxideId;
+    if (typeof id !== 'number') return node;
+    for (let p = O.parent(id); p !== null; p = O.parent(id)) id = p;
+    return wrap(id);
   }
 
   const ofWindow = new Set(['blur', 'error', 'focus', 'load', 'resize', 'scroll', 'afterprint', 'beforeprint', 'beforeunload', 'hashchange', 'languagechange',
@@ -439,13 +453,14 @@
   function dispatch(target, ev) {
     ev.target = target;
     const path = [];
-    for (let t = target; t; t = parentTarget(t, ev)) path.push(t);
     ev._path = path;
+    for (let t = target; t; t = parentTarget(t, ev)) path.push(t);
     // Retargeting: listeners outside a shadow tree see its host as the target.
     const targets = [];
     let seen = target;
     for (let i = 0; i < path.length; i++) {
-      if (i > 0 && isShadowRoot(path[i - 1])) seen = path[i];
+      // (Not one that is only shown in a slot there.)
+      if (i > 0 && isShadowRoot(path[i - 1]) && rootOf(seen) === path[i - 1]) seen = path[i];
       targets.push(seen);
     }
     for (let i = path.length - 1; i > 0 && !ev._stop; i--) { ev.target = targets[i]; invoke(path[i], ev, 1); }
@@ -475,10 +490,6 @@
     if (from) adopt(child, from);
     if (!O.insertBefore(idOf(parent), idOf(child), ref ? idOf(ref) : -1))
       throw new DOMException('The operation would yield an incorrect node tree.', 'HierarchyRequestError');
-    // (One that imports others would have to wait for them.)
-    if (child instanceof H.HTMLStyleElement && child.isConnected && !/@import/i.test(child.textContent)) {
-      setTimeout(() => { if (child.isConnected) dispatch(child, trusted(new Event('load'))); }, 0);
-    }
     return child;
   }
   // Nodes from another same-origin window: the subtree moves into this document, where the
@@ -698,12 +709,14 @@
     out.push(s.slice(start));
     return out;
   }
+  // `.5` is said as `0.5`: libraries find out by that what a browser can do.
+  const number = (v) => (v.includes('.') && !/["'(]/.test(v) ? v.replace(/(^|[\s,+-])\.(?=\d)/g, '$10.') : v);
   const propertyName = (k) => { k = String(k).trim(); return k.startsWith('--') ? k : k.toLowerCase(); };
   function parseStyle(s) {
     const m = new Map();
     for (const part of splitDeclarations(s || '')) {
       const i = part.indexOf(':');
-      if (i > 0) { const k = propertyName(part.slice(0, i)); m.delete(k); m.set(k, part.slice(i + 1).trim()); }
+      if (i > 0) { const k = propertyName(part.slice(0, i)); m.delete(k); m.set(k, number(part.slice(i + 1).trim())); }
     }
     return m;
   }
@@ -722,13 +735,19 @@
       const m = this._read();
       const name = propertyName(k);
       const value = v === null || v === undefined ? '' : String(v).trim();
-      if (value === '') { if (!m.delete(name)) return; } else m.set(name, value + (String(priority || '').toLowerCase() === 'important' ? ' !important' : ''));
-      this._write(joinStyle(m));
+      if (value === '') { if (!m.delete(name)) return; } else {
+        // What isn't valid changes nothing: `width: NaNpx` leaves the width as it was.
+        if (cssProperties.has(name) && !O.cssSupports(name, value)) return;
+        const next = number(value) + (String(priority || '').toLowerCase() === 'important' ? ' !important' : '');
+        if (m.get(name) === next) return;
+        m.set(name, next);
+      }
+      this._write(joinStyle(m), true);
     }
     removeProperty(k) {
       const old = this.getPropertyValue(k);
       const m = this._read();
-      if (m.delete(propertyName(k))) this._write(joinStyle(m));
+      if (m.delete(propertyName(k))) this._write(joinStyle(m), true);
       return old;
     }
     get parentRule() { return this._rule || null; }
@@ -753,10 +772,13 @@
   // `read` gives the declarations' text, `write` replaces it (none: read-only).
   function declaration(read, write, rule) {
     const d = Object.create(CSSStyleDeclaration.prototype);
+    // Scripts set hundreds of properties in a row: the text is only read again when
+    // somebody else has changed it.
+    let text = null, parsed = null;
     Object.defineProperties(d, {
       _text: { value: read },
-      _read: { value: () => parseStyle(read()) },
-      _write: { value: write },
+      _read: { value: () => { const s = read(); if (s !== text) { parsed = parseStyle(s); text = s; } return parsed; } },
+      _write: { value: write && ((s, own) => { text = own ? s : null; write(s); }) },
       _rule: { value: rule },
     });
     return new Proxy(d, declarationProxy);
@@ -841,27 +863,37 @@
   const mkRect = (x, y, w, h) => new DOMRect(x, y, w, h);
   const rect = () => new DOMRect();
   // Sizes and scrolling of elements. The root element stands for the viewport and the page.
+  // Sizes are said as if there were no CSS `zoom`.
+  const zoomOf = (id) => { const m = O.metrics(id); return m ? m[8] : 1; };
   const clientSize = (el, axis) => {
     if (el === document.documentElement) return axis ? innerHeight : innerWidth;
     const m = O.metrics(el.__oxideId), r = m && O.pageRect(el.__oxideId);
-    return r ? Math.max(0, Math.round(r[2 + axis] - (axis ? m[0] + m[2] : m[1] + m[3]))) : 0;
+    return r ? Math.max(0, Math.round((r[2 + axis] - (axis ? m[0] + m[2] : m[1] + m[3])) / m[8])) : 0;
   };
   const scrollSize = (el, axis) => {
     if (el === document.documentElement) return Math.max(axis ? innerHeight : innerWidth, Math.round(O.scrollState(true)[2 + axis]));
     const m = O.metrics(el.__oxideId, true);
-    return m ? Math.max(Math.round(m[4 + axis]), clientSize(el, axis)) : 0;
+    return m ? Math.max(Math.round(m[4 + axis] / m[8]), clientSize(el, axis)) : 0;
   };
   const offsetIn = (el, axis) => {
     const r = O.pageRect(el.__oxideId), parent = r && el.offsetParent;
-    if (!parent) return r ? Math.round(r[axis]) : 0;
-    if (parent === document.body) return Math.round(r[axis]);
+    if (!r) return 0;
+    const z = zoomOf(el.__oxideId);
+    if (!parent || parent === document.body) return Math.round(r[axis] / z);
     const p = O.pageRect(parent.__oxideId), m = O.metrics(parent.__oxideId);
-    return Math.round(r[axis] - (p ? p[axis] : 0) - (m ? m[axis ? 0 : 3] : 0));
+    return Math.round((r[axis] - (p ? p[axis] : 0) - (m ? m[axis ? 0 : 3] : 0)) / z);
   };
-  const scrollPosition = (el) => (el === document.documentElement ? O.scrollState() : O.elScroll(el.__oxideId));
+  const scrollPosition = (el) => {
+    if (el === document.documentElement) return O.scrollState();
+    const at = O.elScroll(el.__oxideId);
+    if (!at[0] && !at[1]) return at;
+    const z = zoomOf(el.__oxideId);
+    return z === 1 ? at : [at[0] / z, at[1] / z];
+  };
   // `behavior`: "smooth", "instant", or as the element's style says.
   const scrollElement = (el, x, y, behavior) => {
     const page = el === document.documentElement;
+    if (!page) { const z = zoomOf(el.__oxideId); if (z !== 1) { x *= z; y *= z; } }
     const how = behavior === 'smooth' ? 1 : behavior === 'instant' ? 2 : 0;
     if (page ? O.scrollTo(Number(x) || 0, Number(y) || 0, how, el.__oxideId) : O.setElScroll(el.__oxideId, Number(x) || 0, Number(y) || 0, how)) queueScroll(page ? document : el);
   };
@@ -975,7 +1007,7 @@
   class NamedNodeMap {
     get length() { return O.attrNames(this._el.__oxideId).length; }
     item(i) { const n = O.attrNames(this._el.__oxideId)[i]; return n === undefined ? null : attrNode(this._el, n); }
-    getNamedItem(name) { const n = String(name).toLowerCase(); return O.getAttr(this._el.__oxideId, n) === null ? null : attrNode(this._el, n); }
+    getNamedItem(name) { const k = String(name).toLowerCase(), n = O.attrNames(this._el.__oxideId).find((a) => a.toLowerCase() === k); return n === undefined ? null : attrNode(this._el, n); }
     getNamedItemNS(_, local) { return this.getNamedItem(local); }
     setNamedItem(attr) {
       const old = this.getNamedItem(attr.name);
@@ -1262,15 +1294,16 @@
     scrollBy(x, y) { const at = scrollPosition(this), by = scrollArguments(x, y, [0, 0]); scrollElement(this, at[0] + by[0], at[1] + by[1], scrollBehavior(x)); }
     getBoundingClientRect() { const r = O.rect(this.__oxideId); return r ? mkRect(...r) : rect(); }
     getClientRects() { const r = O.rect(this.__oxideId); return r ? [mkRect(...r)] : []; }
-    get offsetWidth() { const r = O.pageRect(this.__oxideId); return r ? Math.round(r[2]) : 0; }
-    get offsetHeight() { const r = O.pageRect(this.__oxideId); return r ? Math.round(r[3]) : 0; }
+    get offsetWidth() { const r = O.pageRect(this.__oxideId); return r ? Math.round(r[2] / zoomOf(this.__oxideId)) : 0; }
+    get offsetHeight() { const r = O.pageRect(this.__oxideId); return r ? Math.round(r[3] / zoomOf(this.__oxideId)) : 0; }
     get offsetParent() {
       const m = O.metrics(this.__oxideId);
       if (this === document.documentElement || this === document.body || (m ? m[7] : !O.rect(this.__oxideId))) return null;
       for (let e = this.parentElement; e; e = e.parentElement) {
         if (e === document.body) return e;
         const p = O.metrics(e.__oxideId);
-        if (p && p[6]) return e;
+        // (An inline element has no box of its own to say it.)
+        if (p ? p[6] : O.rect(e.__oxideId) && O.computed(e.__oxideId, '', 'position') !== 'static') return e;
         if (!(m && m[6]) && ['TD', 'TH', 'TABLE'].includes(e.tagName)) return e;
       }
       return null;
@@ -1407,6 +1440,7 @@
         m.set(t, typeof fn === 'function' ? fn : null);
         if (wheelTypes.has(t)) wheelListenersChanged(this);
         if (iterationTypes.has(t)) hearIterations();
+        if (t === 'slotchange') slotsHeard = true;
       },
       configurable: true,
     });
@@ -1562,7 +1596,12 @@
   for (const p of P(['HTMLCanvasElement', 'HTMLImageElement', 'HTMLIFrameElement', 'HTMLVideoElement', 'HTMLEmbedElement', 'HTMLObjectElement',
     'HTMLInputElement', 'HTMLSourceElement'])) give(p, ['width', 'height']);
   give(H.HTMLCanvasElement.prototype, ['getContext', 'toDataURL', 'toBlob']);
-  reflect(H.HTMLScriptElement.prototype, 'bool', ['async', 'defer', 'noModule']);
+  reflect(H.HTMLScriptElement.prototype, 'bool', ['defer', 'noModule']);
+  // One that a script made is async until it is told otherwise.
+  const asyncSaid = new WeakSet();
+  Object.defineProperty(H.HTMLScriptElement.prototype, 'async', accessor(
+    function () { return this.hasAttribute('async') || (!asyncSaid.has(this) && !this.isConnected); },
+    function (v) { asyncSaid.add(this); this.toggleAttribute('async', !!v); O.inOrder(this.__oxideId, !v); }));
   reflect(H.HTMLScriptElement.prototype, 'str', ['event']);
   const textAlias = accessor(function () { return this.textContent; }, function (v) { this.textContent = v; });
   Object.defineProperty(H.HTMLScriptElement.prototype, 'text', textAlias);
@@ -1645,14 +1684,32 @@
   const validationMessage = (el) => {
     const v = validityOf(el);
     if (!willValidate(el) || v.valid) return '';
-    return customValidity.get(el) || (v.valueMissing ? 'Please fill out this field.' : v.typeMismatch ? `Please enter a valid ${inputType(el)}.`
-      : v.patternMismatch ? 'Please match the requested format.' : 'Please enter a valid value.');
+    if (customValidity.get(el)) return customValidity.get(el);
+    const ty = el.tagName === 'INPUT' ? inputType(el) : '', n = el.value.length;
+    if (v.valueMissing) {
+      return ty === 'checkbox' ? 'Please check this box if you want to go on.' : ty === 'radio' ? 'Please choose one of these.'
+        : ty === 'file' ? 'Please choose a file.' : el.tagName === 'SELECT' ? 'Please choose one from the list.' : 'Please fill out this field.';
+    }
+    if (v.typeMismatch) return ty === 'url' ? 'Please enter a web address.' : 'Please enter an email address.';
+    if (v.patternMismatch) return 'Please match the requested format.' + (el.title ? ' ' + el.title : '');
+    if (v.tooShort) return `Please use at least ${el.minLength} characters (there are ${n}).`;
+    if (v.tooLong) return `Please use at most ${el.maxLength} characters (there are ${n}).`;
+    if (v.rangeUnderflow) return `Please choose nothing below ${el.getAttribute('min')}.`;
+    if (v.rangeOverflow) return `Please choose nothing above ${el.getAttribute('max')}.`;
+    return 'Please enter a valid value.';
   };
-  const reportValidity = (el) => {
-    if (checkValidity(el)) return true;
-    if (el.focus) el.focus();
-    return false;
+  // Checks fields, and says at the first bad one what is wrong, unless the page does so itself.
+  const reportAll = (fields) => {
+    const bad = Array.from(fields).filter((e) => willValidate(e) && !validityOf(e).valid);
+    const ours = bad.filter((e) => dispatch(e, trusted(new Event('invalid', { cancelable: true }))));
+    const first = ours.find((e) => e.isConnected);
+    if (first) {
+      first.focus();
+      O.complain(first.__oxideId, validationMessage(first));
+    }
+    return !bad.length;
   };
+  const reportValidity = (el) => reportAll([el]);
   for (const p of P(['HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'HTMLButtonElement', 'HTMLFieldSetElement', 'HTMLOutputElement'])) {
     Object.defineProperties(p, {
       validity: accessor(function () { return validityOf(this); }),
@@ -1667,11 +1724,7 @@
   }
   Object.assign(H.HTMLFormElement.prototype, {
     checkValidity() { return this.elements.filter((e) => !checkValidity(e)).length === 0; },
-    reportValidity() {
-      const bad = this.elements.filter((e) => !checkValidity(e));
-      if (bad.length) bad[0].focus();
-      return !bad.length;
-    },
+    reportValidity() { return reportAll(this.elements); },
   });
   Object.defineProperty(H.HTMLFormElement.prototype, 'length', accessor(function () { return this.elements.length; }));
   Object.defineProperty(H.HTMLSelectElement.prototype, 'selectedOptions', accessor(function () { return listOf(HTMLCollection, selectedOptions(this)); }));
@@ -1785,11 +1838,33 @@
     let w = imageWaiting.get(key);
     if (!w) imageWaiting.set(key, (w = new Set()));
     w.add(img);
-    if (!imageRequested.has(key)) {
-      imageRequested.add(key);
-      if (!O.loadImage(key, String(O.getAttr(img.__oxideId, 'loading')).toLowerCase() === 'lazy')) setTimeout(() => global.__oxide_imageLoaded(key, false), 0);
-    }
+    if (imageRequested.has(key)) return;
+    if (String(O.getAttr(img.__oxideId, 'loading')).toLowerCase() === 'lazy') { observeLazy(img); return; }
+    requestImage(key, false);
   }
+  const requestImage = (key, lazy) => {
+    imageRequested.add(key);
+    if (!O.loadImage(key, lazy)) setTimeout(() => global.__oxide_imageLoaded(key, false), 0);
+  };
+  // Lazy ones wait until they are near what the window shows (as far as in Chrome).
+  let lazily = null;
+  const lazyImages = () => lazily || (lazily = new IntersectionObserver((entries) => {
+    for (const e of entries) if (e.isIntersecting) eagerly(e.target);
+  }, { rootMargin: '1250px', scrollMargin: '1250px' }));
+  // Nothing is near before the first layout. (In case nobody lays the page out, they
+  // don't wait for ever.)
+  let early = null;
+  const observeLazy = (img) => {
+    if (O.laidOut()) { lazyImages().observe(img); return; }
+    if (!early) { early = []; setTimeout(watchEarly, 3000); }
+    early.push(img);
+  };
+  const watchEarly = () => { const all = early || []; early = null; for (const img of all) lazyImages().observe(img); };
+  const eagerly = (img, near = true) => {
+    if (lazily) lazily.unobserve(img);
+    const st = imgStates.get(img);
+    if (st && st.key && !st.done && !imageRequested.has(st.key)) requestImage(st.key, near);
+  };
   const updateImagesIn = (root) => {
     if (root === null || root === undefined || nodeDocument(root) !== document) return;
     if (O.nodeName(root) === 'IMG') updateImage(wrap(root));
@@ -1812,6 +1887,7 @@
     const insertBefore = O.insertBefore, remove = O.remove;
     const ofImages = new Set(['src', 'srcset', 'sizes', 'crossorigin', 'media', 'type']);
     const attrChanged = (id, name) => {
+      if (String(name).toLowerCase() === 'loading' && O.nodeName(id) === 'IMG') { if (String(O.getAttr(id, 'loading')).toLowerCase() !== 'lazy') eagerly(wrap(id), false); return; }
       if (!ofImages.has(String(name).toLowerCase())) return;
       const el = O.nodeName(id);
       if (el === 'IMG') updateImage(wrap(id));
@@ -2514,8 +2590,21 @@
     pauseAnimations() {}, unpauseAnimations() {}, suspendRedraw() { return 0; }, unsuspendRedraw() {}, forceRedraw() {},
   });
 
+  // Elements of XML that are neither of HTML nor of SVG: their namespace and name.
+  const xmlNames = new Map();
+  class XMLElement extends Element {
+    get tagName() { return xmlNames.get(this.__oxideId).name; }
+    get nodeName() { return this.tagName; }
+    get localName() { return this.tagName.replace(/^.*:/, ''); }
+    get prefix() { const n = this.tagName, i = n.indexOf(':'); return i < 0 ? null : n.slice(0, i); }
+    get namespaceURI() { return xmlNames.get(this.__oxideId).ns; }
+    get innerHTML() { return toXmlInside(this); }
+    get outerHTML() { return toXml(this, null, false); }
+  }
+
   // The interface of an element's wrapper.
   function elementProto(id) {
+    if (xmlNames.has(id)) return XMLElement.prototype;
     const name = O.nodeName(id).toLowerCase();
     let isSvg = name === 'svg' || svgCreated.has(id);
     if (!isSvg && svgTags.has(name))
@@ -2747,6 +2836,10 @@
     const id = O.cloneNode(node.__oxideId, !!deep);
     if (fragments.has(node.__oxideId)) fragments.add(id);
     if (svgCreated.has(node.__oxideId)) svgCreated.add(id);
+    if (xmlNames.has(node.__oxideId)) {
+      const all = (n) => [n, ...(deep ? O.qsa(n, '*', false) : [])], to = all(id);
+      all(node.__oxideId).forEach((n, i) => { if (xmlNames.has(n)) xmlNames.set(to[i], xmlNames.get(n)); });
+    }
     const clone = wrap(id);
     if (deep) {
       const from = [node.__oxideId, ...O.elementsNamed('template', node.__oxideId)];
@@ -3148,6 +3241,44 @@
     get childNodes() { return [this.documentElement]; }
     get firstChild() { return this.documentElement; }
   }
+  // One whose root is not an <html>.
+  class XMLDocument extends DetachedDocument {
+    get contentType() { return this.__type; }
+    get head() { return null; }
+    get body() { return null; }
+    get title() { const t = this.querySelector('title'); return t && t.namespaceURI !== null ? t.textContent : ''; }
+    querySelector(s) { return this.querySelectorAll(s)[0] ?? null; }
+    querySelectorAll(s) {
+      const root = this.documentElement;
+      return wrapAll([...(root.matches(String(s)) ? [root.__oxideId] : []), ...qsa(this.__html, s, false)]);
+    }
+    getElementsByTagName(t) {
+      const k = String(t).toLowerCase(), local = k.replace(/^.*:/, '');
+      return listOf(HTMLCollection, [...this.querySelectorAll(local === '*' ? '*' : CSS.escape(local))].filter((e) => local === '*' || e.tagName.toLowerCase() === k));
+    }
+    getElementsByTagNameNS(ns, t) {
+      return listOf(HTMLCollection, [...this.querySelectorAll(t === '*' ? '*' : CSS.escape(String(t)))].filter((e) => ns === '*' || e.namespaceURI === (ns || null)));
+    }
+    createElement(t) { return this.createElementNS(null, t); }
+    createElementNS(ns, t) { return wrap(xmlElement(ns || null, String(t))); }
+  }
+  function xmlElement(ns, name) {
+    if (ns === SVG_NS || ns === HTML_NS) return document.createElementNS(ns, name).__oxideId;
+    const id = O.createElement(name.replace(/^.*:/, ''));
+    xmlNames.set(id, { ns, name });
+    return id;
+  }
+  const parseXml = global.__oxide_xml({
+    element: xmlElement, text: (s) => O.createText(s), comment: (s) => O.createComment(s),
+    append: (p, n) => O.insertBefore(p, n, -1), attribute: (n, _ns, k, v) => O.setAttr(n, k, v),
+  });
+  delete global.__oxide_xml;
+  function createXmlDocument(root, type) {
+    const d = Object.create(XMLDocument.prototype);
+    otherDocuments.set(root, d);
+    for (const [k, value] of [['__html', root], ['__oxideId', root], ['__type', type]]) Object.defineProperty(d, k, { value });
+    return d;
+  }
   function createDetachedDocument(title) {
     const html = O.createElement('html');
     O.insertBefore(html, O.createElement('head'), -1);
@@ -3161,7 +3292,21 @@
     return d;
   }
   class DOMParser {
-    parseFromString(str, _type) {
+    parseFromString(str, type) {
+      type = String(type);
+      if (type !== 'text/html') {
+        if (!/^((text|application)\/xml|application\/xhtml\+xml|image\/svg\+xml)$/.test(type))
+          throw new TypeError(`Failed to execute 'parseFromString' on 'DOMParser': The provided value '${type}' is not a valid enum value of type SupportedType.`);
+        let root = parseXml(String(str));
+        if (typeof root === 'string') {
+          const why = root;
+          root = O.createElement('html');
+          O.setInnerHTML(root, '<body><parsererror></parsererror></body>');
+          const error = wrap(O.qsa(root, 'parsererror', true)[0]);
+          error.textContent = `This page contains the following errors: ${why}`;
+        }
+        return createXmlDocument(root, type);
+      }
       const d = createDetachedDocument();
       O.setInnerHTML(d.__html, String(str));
       return d;
@@ -3174,6 +3319,7 @@
   const XML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', '\t': '&#9;', '\n': '&#10;', '\r': '&#13;' };
   const escapeXml = (s, attribute) => String(s).replace(attribute ? /[&<>"\t\n\r]/g : /[&<>]/g, (c) => XML_ESCAPES[c]);
   const XML_VOID = /^(area|base|basefont|bgsound|br|col|embed|frame|hr|img|input|keygen|link|meta|param|source|track|wbr)$/;
+  const toXmlInside = (node) => Array.from(node.childNodes, (c) => toXml(c, node.namespaceURI, false)).join('');
   function toXml(node, ns, xlink) {
     const all = (n) => Array.from(n.childNodes, (c) => toXml(c, ns, xlink)).join('');
     switch (node.nodeType) {
@@ -3268,6 +3414,9 @@
   global.requestIdleCallback = (fn) => addTimer(() => fn({ didTimeout: false, timeRemaining: () => 10 }), 1, false, [], false);
   global.cancelIdleCallback = global.clearTimeout;
   global.queueMicrotask = (fn) => { Promise.resolve().then(fn); };
+  // What this file itself calls: pages put functions of their own in the place of these, some of
+  // them made of messages to a port, which wait for a timer here (Facebook, Instagram).
+  const { setTimeout, clearTimeout, requestAnimationFrame } = global;
 
   // ---------------------------------------------------------------- location & history
   const parts = () => O.urlParts(O.href(), '');
@@ -3647,7 +3796,7 @@
       const v = [a, b, c, d, e, f].map(Number); if (v.every(Number.isFinite)) this._s.m = v;
     }
     resetTransform() { this._s.m = [1, 0, 0, 1, 0, 0]; }
-    getTransform() { const [a, b, c, d, e, f] = this._s.m; return { a, b, c, d, e, f, m11: a, m12: b, m21: c, m22: d, m41: e, m42: f, is2D: true, isIdentity: a === 1 && b === 0 && c === 0 && d === 1 && e === 0 && f === 0 }; }
+    getTransform() { return new DOMMatrix(this._s.m); }
     translate(x, y) { this.transform(1, 0, 0, 1, x, y); }
     scale(x, y) { this.transform(x, 0, 0, y, 0, 0); }
     rotate(r) { const c = Math.cos(r), s = Math.sin(r); this.transform(c, s, -s, c, 0, 0); }
@@ -3872,8 +4021,7 @@
     takeRecords() { const q = this._queue; this._queue = []; return q; }
   }
   global.__oxide_deliverMutations = () => {
-    const raw = O.takeMutations();
-    if (!mutationObservers.size) return;
+    const raw = O.takeMutations(), slots = O.takeSlotChanges();
     // `chain`: the target's inclusive ancestors when the change happened, so `subtree`
     // observers see changes to nodes removed before delivery.
     for (const [type, target, added, removed, attributeName, oldValue, prev, next, chain] of raw) {
@@ -3902,6 +4050,7 @@
       const q = mo.takeRecords();
       try { mo._cb.call(mo, q, mo); } catch (e) { reportError(e); }
     }
+    if (slotsHeard) for (const s of slots) dispatch(wrap(s), trusted(new Event('slotchange', { bubbles: true })));
   };
 
   // ---------------------------------------------------------------- traversal
@@ -4175,11 +4324,15 @@
     }
   }
 
+  // A `<style>` that came into the page fires `load`, once it has what it imports.
+  const styleCame = (id) => { if (!O.awaitImports(id)) setTimeout(() => global.__oxide_fire(id, 'load')); };
+
   // Connection changes recorded by the DOM natives, in order.
   function ceFlush() {
-    if (!ceRegistry.size) { O.takeCeReactions(); return; }
     const due = [];
     for (const [id, connected] of O.takeCeReactions()) {
+      if (O.nodeName(id) === 'STYLE') { styleCame(id); continue; }
+      if (!ceRegistry.size) continue;
       const el = wrap(id);
       if (!ceRegistry.has(el.localName)) continue;
       const state = ceState.get(el);
@@ -4281,6 +4434,14 @@
   global.__oxide_idbNext = idb.next;
   global.__oxide_idbEnded = idb.ended;
   // `navigator.storage`. Nothing is thrown out by itself to make room.
+  // What the connection is like isn't told: the same good one for everybody.
+  class NetworkInformation extends EventTarget {
+    get effectiveType() { return '4g'; }
+    get downlink() { return 10; }
+    get rtt() { return 50; }
+    get saveData() { return false; }
+  }
+  eventHandler(NetworkInformation.prototype, 'change');
   class StorageManager {
     async estimate() { if (!mayStore()) throw new TypeError('This document may not keep anything.'); return idb.estimate(); }
     async persisted() { return mayStore(); }
@@ -4472,6 +4633,10 @@
       this._cb = cb; this._targets = new Map(); this.root = o.root || null;
       this._margin = parseRootMargin(o.rootMargin === undefined ? '0px' : o.rootMargin);
       this.rootMargin = this._margin.map((m) => m.v + (m.pct ? '%' : 'px')).join(' ');
+      // (As far on all sides as the first says.)
+      const near = parseRootMargin(o.scrollMargin === undefined ? '0px' : o.scrollMargin);
+      this.scrollMargin = near.map((m) => m.v + (m.pct ? '%' : 'px')).join(' ');
+      this._near = near[0].pct ? 0 : near[0].v;
       this.thresholds = Object.freeze([].concat(o.threshold === undefined ? 0 : o.threshold).map(Number).sort((a, b) => a - b));
       if (this.thresholds.some((t) => !(t >= 0 && t <= 1))) throw new RangeError('Threshold values must be numbers between 0 and 1');
       intersectionObservers.add(this);
@@ -4488,7 +4653,7 @@
       const root = mkRect(base.left - ml, base.top - mt, base.width + ml + mr, base.height + mt + mb);
       const entries = [];
       for (const [el, was] of this._targets) {
-        const r = laidOut && !(inRoot && !inRoot.contains(el)) ? O.finishedRect(el.__oxideId, inRoot ? inRoot.__oxideId : -1) : null;
+        const r = laidOut && !(inRoot && !inRoot.contains(el)) ? O.finishedRect(el.__oxideId, inRoot ? inRoot.__oxideId : -1, this._near) : null;
         let hit = !laidOut, ratio = hit ? 1 : 0, br = rect(), ir = rect();
         if (r) {
           br = mkRect(r[0], r[1], r[2], r[3]);
@@ -4716,12 +4881,12 @@
     WheelEvent, DragEvent, CompositionEvent, TouchEvent, AnimationEvent, TransitionEvent, ClipboardEvent, PopStateEvent, HashChangeEvent,
     PageTransitionEvent, BeforeUnloadEvent, PromiseRejectionEvent, SubmitEvent, FormDataEvent, ToggleEvent, MediaQueryListEvent,
     SecurityPolicyViolationEvent,
-    ...net.globals, URL, URLSearchParams, Storage, DOMParser, XMLSerializer,
+    ...net.globals, URL, URLSearchParams, Storage, DOMParser, XMLDocument, XMLSerializer,
     TextEncoder, TextDecoder, Blob, File, NodeFilter, TreeWalker, NodeIterator,
     MessageChannel, MessagePort, MessageEvent, BroadcastChannel, Worker, CanvasRenderingContext2D, CanvasGradient, CanvasPattern,
     ImageData, ImageBitmap, createImageBitmap, Path2D, TextMetrics, Image, Audio, Option, MutationRecord, MediaSource, SourceBuffer, SourceBufferList, TimeRanges, MediaError,
     MutationObserver, ResizeObserver, ResizeObserverEntry, ResizeObserverSize, PerformanceObserver, Performance, PerformanceNavigation, PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceNavigationTiming, IntersectionObserver, IntersectionObserverEntry,
-    sessionStorage: sessionStorageArea, StorageEvent,
+    sessionStorage: sessionStorageArea, StorageEvent, NetworkInformation,
     ...idb.globals, ...cacheApi.globals, StorageManager,
     navigator: {
       userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/0.1', appName: 'Netscape', appVersion: '5.0', platform: 'Win32',
@@ -4730,6 +4895,8 @@
       // No plugins, and PDFs don't open in the browser.
       plugins: Object.assign(Object.create(PluginArray.prototype), { length: 0 }), mimeTypes: Object.assign(Object.create(MimeTypeArray.prototype), { length: 0 }),
       pdfViewerEnabled: false,
+      javaEnabled: () => false,
+      connection: new NetworkInformation(),
       storage: new StorageManager(),
       sendBeacon: (url, data) => { startFetch(url, { method: 'POST', body: data, mode: 'no-cors', credentials: 'include' }).catch(() => {}); return true; },
       get clipboard() { return permits.clipboard(); }, get permissions() { return permits.permissions; },
@@ -4863,9 +5030,25 @@
   Object.defineProperty(global, 'innerHeight', { get: () => viewportPx(1), configurable: true });
 
   // ---------------------------------------------------------------- stylesheets
+  // The browser fetches a page's fonts and measures with them. Once its layout of the page as
+  // it is now has come and no font is on its way, scripts can measure, too. (A page nobody
+  // looks at gets no layouts: it goes on after a while.)
+  let fontWaits = [];
+  const fontsThere = () => {
+    cssom.flush();
+    const due = O.fontsDue();
+    if (due < 0) return Promise.resolve();
+    return new Promise((resolve) => { fontWaits.push({ due, resolve }); setTimeout(resolve, 2000); });
+  };
+  const fontsCame = () => {
+    const waits = fontWaits;
+    fontWaits = [];
+    for (const w of waits) if (O.fontsDue(w.due) < 0) w.resolve(); else fontWaits.push(w);
+  };
   const cssom = global.__oxide_cssom({
     O, wrap, dispatch, trusted, accessor, declaration, document, DOMException, EventTarget, Event, H, Document, ShadowRoot, URL,
     location: global.location, fetch: (u) => startFetch(u, {}), base64: (b) => btoa(byteString(b)), eventHandler,
+    fontsThere,
     loaded: () => (readyState === 'complete' ? Promise.resolve() : new Promise((r) => global.addEventListener('load', r, { once: true }))),
   });
   const animations = global.__oxide_animations({
@@ -4873,6 +5056,10 @@
     setTimer: (f, ms) => addTimer(f, ms, false, [], false), clearTimer: global.clearTimeout,
   });
   delete global.__oxide_animations;
+  const matrices = global.__oxide_matrix({ parse: (css) => O.matrixOf(css), DOMException });
+  delete global.__oxide_matrix;
+  const { DOMMatrix } = matrices;
+  Object.assign(global, matrices, { WebKitCSSMatrix: DOMMatrix });
   global.__oxide_motionCame = () => { animations.came(); if (iterating) iterate(); };
   Object.assign(global, animations.globals);
   // Rules and animations scripts change are handed over together, a little later; what
@@ -4938,6 +5125,9 @@
   // The tabs this page has opened, by number and by name; and the page that opened this one.
   const tabs = new Map(), tabsByName = new Map();
   let openerWindow = null, tabCount = 0;
+  // Whatever a page gives its window as a name becomes text.
+  let windowName = '';
+  Object.defineProperty(global, 'name', { get: () => windowName, set(v) { windowName = String(v); }, enumerable: true, configurable: true });
   global.__oxide_setOpened = (name) => { openerWindow = new RemoteWindow('opener'); global.name = name; };
   global.__oxide_windowClosed = (which) => {
     const w = which ? tabs.get(which) : openerWindow;
@@ -5164,6 +5354,8 @@
   const entryText = ([k, v]) => [k, isBlob(v) ? v.name : v];
   function submitForm(form, submitter) {
     if (!form) return;
+    // (One that isn't right isn't sent, unless the page looks after that itself.)
+    if (!form.hasAttribute('novalidate') && !(submitter && submitter.hasAttribute('formnovalidate')) && !reportAll(form.elements)) return;
     const ev = new Event('submit', { bubbles: true, cancelable: true });
     ev.submitter = submitter || null;
     ev.isTrusted = true;
@@ -5669,6 +5861,7 @@
     dispatch(document, new Event('readystatechange'));
     if (stage === 'interactive') {
       perfMark('domInteractive'); perfMark('domContentLoadedEventStart');
+      for (const s of document.querySelectorAll('style[onload]')) styleCame(s.__oxideId);
       dispatch(document, new Event('DOMContentLoaded', { bubbles: true }));
       perfMark('domContentLoadedEventEnd');
     }
@@ -5697,6 +5890,8 @@
   global.__oxide_resize = () => { clearTimeout(resizeDue); resizeDue = setTimeout(fireResize, 200); };
   let followFragment = true;
   global.__oxide_geometry = () => {
+    if (fontWaits.length) fontsCame();
+    if (early) watchEarly();
     if (followFragment && readyState !== 'loading') scrollToFragment(false);
     fireResize(); recheckIntersections(); recheckResizes();
   };
@@ -5763,7 +5958,7 @@
 
   const forms = global.__oxide_forms({
     O, H, HTMLElement, global, document, wrap, dispatch, trusted, inputType, validityOf, willValidate, listOf, doFocus, files, FileList,
-    DOMException, Event, ToggleEvent, DragEvent, DataTransfer, mouseInit, pointerAt, accessor,
+    DOMException, Event, ToggleEvent, DragEvent, DataTransfer, mouseInit, pointerAt, accessor, setTimeout,
     dialogs: {
       open: (d) => openDialog(d, true), close: closeDialog, ask: askToClose,
       // Popovers are in front of the page as modal dialogs are, but block nothing.
@@ -5773,7 +5968,7 @@
     },
   });
   delete global.__oxide_forms;
-  permits = global.__oxide_permits({ O, global, EventTarget, Event, DOMException, Blob, dispatch, trusted, eventHandler });
+  permits = global.__oxide_permits({ O, global, EventTarget, Event, DOMException, Blob, dispatch, trusted, eventHandler, setTimeout });
   delete global.__oxide_permits;
   Object.defineProperty(global, 'isSecureContext', { get: () => O.isSecure(), enumerable: true, configurable: true });
 
@@ -5826,6 +6021,12 @@
     if (type !== 'application/wasm') throw new TypeError("Incorrect response MIME type. Expected 'application/wasm'.");
     return res.arrayBuffer();
   }
+  // A function of the browser's doesn't show how it is made; scripts ask which are its own.
+  const asText = Function.prototype.toString;
+  Object.defineProperty(Function.prototype, 'toString', {
+    value: { toString() { return O.isOwn(this) ? `function ${this.name}() { [native code] }` : asText.call(this); } }.toString,
+    writable: true, configurable: true,
+  });
   // (V8 adds `WebAssembly` when it starts, not while the snapshot is made.)
   const streamWasm = () => {
     const { compile, instantiate } = WebAssembly;

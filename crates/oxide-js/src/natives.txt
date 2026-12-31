@@ -26,6 +26,8 @@ attachShadow 1
 shadowRoot 1
 shadowHost 1
 assignedNodes 1
+takeSlotChanges 0
+eventParent 1
 assignedSlot 1
 takeCeReactions 0
 elementsNamed 2
@@ -106,6 +108,9 @@ workerTerminate 1
 portSend 4
 newPortId 0
 submit 5
+inOrder 2
+isOwn 1
+fontsDue 1
 takeMutations 0
 setObserving 1
 getCookie 0
@@ -164,7 +169,7 @@ idbRenameIndex 4
 idbFillIndex 6
 rect 1
 pageRect 1
-finishedRect 2
+finishedRect 3
 metrics 2
 hitTest 2
 scrollers 1
@@ -185,6 +190,7 @@ setConstructedSheet 2
 setAdoptedSheets 2
 sheetOwners 1
 linkSheet 1
+awaitImports 1
 sheetText 1
 mediaText 1
 fontFaces 0
@@ -192,6 +198,7 @@ isChecked 1
 setChecked 2
 baseUrl 0
 easing 1
+matrixOf 1
 effect 7
 effects 0
 frameTime 0
@@ -224,6 +231,7 @@ setFlag 3
 sliderAt 2
 sliderBy 2
 openPicker 1
+complain 2
 recentlyUsed 0
 valueKept 1
 isInert 1

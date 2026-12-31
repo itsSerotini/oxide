@@ -48,6 +48,8 @@ impl Kind {
                 CACHES,
                 (include_str!("../../cssom.js"), "cssom.js"),
                 (include_str!("../../animations.js"), "animations.js"),
+                (include_str!("../../matrix.js"), "matrix.js"),
+                (include_str!("../../xml.js"), "xml.js"),
                 (include_str!("../../forms.js"), "forms.js"),
                 (include_str!("../../permits.js"), "permits.js"),
                 (include_str!("../../prelude.js"), "prelude.js"),

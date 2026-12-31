@@ -443,7 +443,7 @@ impl FrameTree {
     pub fn sync(&mut self, parent: TabId, parent_nav: u64, page: &Page, loader: &mut Loader) {
         let depth = self.depth_of(parent) + 1;
         let doc = &page.document;
-        let iframes = doc.descendants(Document::ROOT).filter(|&n| doc.element(n).is_some_and(|e| &*e.name == "iframe"));
+        let iframes = doc.descendants_and_shadows(Document::ROOT).filter(|&n| doc.element(n).is_some_and(|e| &*e.name == "iframe"));
         let mut wanted: Vec<(NodeId, Source)> =
             iframes.take(MAX_FRAMES_PER_PAGE).filter_map(|n| Some((n, iframe_source(doc, n, &page.base)?))).collect();
         self.refused.retain(|&(p, nav, _)| p != parent || nav == parent_nav);
@@ -780,6 +780,7 @@ impl FrameTree {
             | LoadEvent::PostMessage { tab, nav, .. }
             | LoadEvent::Copy { tab, nav, .. }
             | LoadEvent::OpenPicker { tab, nav, .. }
+            | LoadEvent::Complain { tab, nav, .. }
             | LoadEvent::Site { tab, nav, .. }
             | LoadEvent::Fullscreen { tab, nav, .. } => (*tab, *nav),
         };
@@ -856,6 +857,7 @@ impl FrameTree {
             | LoadEvent::PostMessage { .. }
             | LoadEvent::Copy { .. }
             | LoadEvent::OpenPicker { .. }
+            | LoadEvent::Complain { .. }
             | LoadEvent::Site { .. }
             | LoadEvent::OpenTab { .. }
             | LoadEvent::TellWindow { .. }

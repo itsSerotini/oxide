@@ -366,7 +366,7 @@ fn web_fonts_are_unpacked_in_the_sandboxed_renderer() {
     woff.extend(table);
     let url = |b: &[u8]| b.iter().map(|b| format!("%{b:02x}")).collect::<String>();
     let html = format!(
-        "<style>@font-face {{ font-family: Bad; src: url('data:font/woff2,{}') }} @font-face {{ font-family: Good; src: url('data:font/woff,{}') }}</style><title>t</title>x",
+        "<style>@font-face {{ font-family: Bad; src: url('data:font/woff2,{}') }} @font-face {{ font-family: Good; src: url('data:font/woff,{}') }}</style><title>t</title><p style='font-family: Bad, Good'>x",
         url(b"wOF2 and then nothing"),
         url(&woff)
     );
@@ -377,9 +377,9 @@ fn web_fonts_are_unpacked_in_the_sandboxed_renderer() {
         LoadEvent::Done { result: Ok(p), .. } => Some(p.clone()),
         _ => None,
     });
-    wait(&mut loader, |_| (page.fonts.version() > 0).then_some(()));
+    wait(&mut loader, |_| (!page.fonts.are_coming()).then_some(()));
     let all = page.fonts.all();
-    assert_eq!(all.iter().map(|f| &*f.family).collect::<Vec<_>>(), ["Good"]);
+    assert_eq!(all.iter().map(|f| &*f.face.family).collect::<Vec<_>>(), ["Good"]);
     assert!(all[0].data.starts_with(&[0, 1, 0, 0]) && all[0].data.windows(54).any(|w| w == table));
 }
 

@@ -73,6 +73,8 @@ pub struct Picture {
     pub raster_height: u32,
     pub pixels: Blob,
     pub moving: Option<Movement>,
+    /// An SVG that only says what shape it has: as a background it is as large as fits.
+    pub shape_only: bool,
 }
 
 /// How a moving picture moves.
@@ -328,7 +330,7 @@ pub fn decode(bytes: &Arc<Blob>, kind: PictureKind) -> Option<Picture> {
         PictureKind::SvgAt(px) => decode_svg(&bytes.0, Some(px)),
         PictureKind::Font => {
             let pixels = Blob(crate::fonts::decode(&bytes.0)?);
-            Some(Picture { width: 0.0, height: 0.0, raster_width: 0, raster_height: 0, pixels, moving: None })
+            Some(Picture { width: 0.0, height: 0.0, raster_width: 0, raster_height: 0, pixels, moving: None, shape_only: false })
         }
     }
 }
@@ -372,7 +374,15 @@ fn still(img: DynamicImage) -> Picture {
     let mut rgba: RgbaImage = img.into_rgba8();
     let (raster_width, raster_height) = rgba.dimensions();
     premultiply(&mut rgba);
-    Picture { width: w as f32, height: h as f32, raster_width, raster_height, pixels: Blob(rgba.into_raw()), moving: None }
+    Picture {
+        width: w as f32,
+        height: h as f32,
+        raster_width,
+        raster_height,
+        pixels: Blob(rgba.into_raw()),
+        moving: None,
+        shape_only: false,
+    }
 }
 
 fn premultiply(px: &mut [u8]) {
@@ -386,6 +396,9 @@ fn premultiply(px: &mut [u8]) {
     }
 }
 
+/// Fewest pixels on the longer side of an SVG: style sheets show small ones larger.
+const LEAST_SVG: f32 = 128.0;
+
 /// Draws an SVG with `px` pixels on its longer side, or at twice its own size, so that it
 /// stays crisp on HiDPI screens.
 fn decode_svg(bytes: &[u8], px: Option<u32>) -> Option<Picture> {
@@ -394,7 +407,9 @@ fn decode_svg(bytes: &[u8], px: Option<u32>) -> Option<Picture> {
     let size = tree.size();
     let (width, height) = (size.width().max(1.0), size.height().max(1.0));
     let most = MAX_DIM as f32 / width.max(height);
-    let scale = px.map_or(2.0f32.min(most), |px| px.clamp(1, MAX_DIM) as f32 / width.max(height));
+    let shape_only = !crate::svg::has_size(bytes);
+    let least = LEAST_SVG * if shape_only { 4.0 } else { 1.0 } / width.max(height);
+    let scale = px.map_or(least.max(2.0).min(most), |px| px.clamp(1, MAX_DIM) as f32 / width.max(height));
     let side = |v: f32| {
         let v = v * scale;
         (if px.is_some() { v.round() } else { v.ceil() } as u32).clamp(1, MAX_DIM)
@@ -404,7 +419,7 @@ fn decode_svg(bytes: &[u8], px: Option<u32>) -> Option<Picture> {
     let mut pixmap = tiny_skia::Pixmap::new(raster_width, raster_height)?;
     resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
     // (tiny-skia's are premultiplied already.)
-    Some(Picture { width, height, raster_width, raster_height, pixels: Blob(pixmap.take()), moving: None })
+    Some(Picture { width, height, raster_width, raster_height, pixels: Blob(pixmap.take()), moving: None, shape_only })
 }
 
 #[cfg(test)]

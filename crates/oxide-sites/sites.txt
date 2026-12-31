@@ -1,0 +1,68 @@
+# The sites that Oxide is compared on (Phase 29). A name, and an address.
+# Public pages only: nothing here needs a sign-in to be seen.
+
+# Searching
+google            https://www.google.com/
+bing              https://www.bing.com/search?q=rust+programming
+duckduckgo        https://duckduckgo.com/
+wikipedia         https://en.wikipedia.org/wiki/Brazil
+
+# News
+g1                https://g1.globo.com/
+globo             https://www.globo.com/
+uol               https://www.uol.com.br/
+folha             https://www.folha.uol.com.br/
+estadao           https://www.estadao.com.br/
+terra             https://www.terra.com.br/
+cnnbrasil         https://www.cnnbrasil.com.br/
+bbc               https://www.bbc.com/
+guardian          https://www.theguardian.com/international
+cnn               https://edition.cnn.com/
+npr               https://www.npr.org/
+
+# Shops
+amazon            https://www.amazon.com.br/
+kabum             https://www.kabum.com.br/
+nike              https://www.nike.com/
+allbirds          https://www.allbirds.com/
+aliexpress        https://www.aliexpress.com/
+ikea              https://www.ikea.com/us/en/
+apple             https://www.apple.com/
+samsung           https://www.samsung.com/br/
+
+# Social
+reddit            https://www.reddit.com/r/rust/
+x                 https://x.com/
+instagram         https://www.instagram.com/
+facebook          https://www.facebook.com/
+linkedin          https://www.linkedin.com/
+pinterest         https://www.pinterest.com/ideas/
+
+# Video, music, games
+youtube           https://www.youtube.com/results?search_query=rust
+netflix           https://www.netflix.com/br/
+twitch            https://www.twitch.tv/
+spotify           https://open.spotify.com/
+imdb              https://www.imdb.com/
+steam             https://store.steampowered.com/
+
+# Work
+microsoft         https://www.microsoft.com/pt-br/
+github            https://github.com/rust-lang/rust
+notion            https://www.notion.com/
+figma             https://www.figma.com/
+stripe            https://stripe.com/
+
+# Documentation
+mdn               https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/display
+python            https://docs.python.org/3/library/stdtypes.html
+webdev            https://web.dev/learn/css
+rustdoc           https://doc.rust-lang.org/std/vec/struct.Vec.html
+
+# Travel, banks and authorities
+booking           https://www.booking.com/
+airbnb            https://www.airbnb.com/
+govbr             https://www.gov.br/pt-br
+nubank            https://nubank.com.br/
+inter             https://inter.co/
+bradesco          https://banco.bradesco/html/classic/index.shtm

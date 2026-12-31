@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::color::Space;
 use crate::parser::ComponentValue as CV;
 use crate::tokenizer::Token;
 use crate::values::{self, ColorValue, LengthContext, LengthPercentage as LP, significant};
@@ -86,6 +87,15 @@ pub enum GradientShape {
     Linear { angle: f32 },
     /// Centre (percentages of the box) and whether it's a circle (else an ellipse).
     Radial { circle: bool, size: RadialSize, center: (LP, LP) },
+    /// Around a point, from this many degrees clockwise from the top. Its stops are at
+    /// percentages of a whole turn.
+    Conic { from: f32, center: (LP, LP) },
+}
+
+impl Default for GradientShape {
+    fn default() -> Self {
+        GradientShape::Linear { angle: 180.0 }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -95,11 +105,26 @@ pub struct ColorStop {
     pub position: Option<LP>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Where the colours between two stops are taken from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MixIn {
+    pub space: Space,
+    /// Around the circle of hues: `shorter`, `longer`, `increasing` or `decreasing`.
+    pub way: &'static str,
+}
+
+impl Default for MixIn {
+    fn default() -> Self {
+        MixIn { space: Space::Srgb, way: "shorter" }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Gradient {
     pub shape: GradientShape,
     pub stops: Vec<ColorStop>,
     pub repeating: bool,
+    pub mix: MixIn,
 }
 
 /// Stops of a gradient and shadows of a box, which every element has for itself: what
@@ -121,7 +146,11 @@ fn split_commas(args: &[CV]) -> Vec<Vec<&CV>> {
     out
 }
 
-fn color_stops(groups: &[Vec<&CV>], ctx: &LengthContext) -> Option<Vec<ColorStop>> {
+fn color_stops(groups: &[Vec<&CV>], ctx: &LengthContext, conic: bool) -> Option<Vec<ColorStop>> {
+    let place = |c: &CV| match values::angle(c).filter(|_| conic) {
+        Some(a) => Some(LP { px: 0.0, percent: a / 3.6 }),
+        None => values::lp_from(c, ctx).filter(|l| !conic || l.px == 0.0),
+    };
     let mut stops = Vec::new();
     for g in groups {
         let (mut color, mut positions) = (None, Vec::new());
@@ -129,7 +158,7 @@ fn color_stops(groups: &[Vec<&CV>], ctx: &LengthContext) -> Option<Vec<ColorStop
             if let Some(col) = values::color_from(c) {
                 color = Some(col);
             } else {
-                positions.push(values::lp_from(c, ctx)?);
+                positions.push(place(c)?);
             }
         }
         // A colour hint (a lone position) isn't supported: skip it.
@@ -246,10 +275,22 @@ pub fn gradient(c: &CV, ctx: &LengthContext) -> Option<Gradient> {
         None => (false, name.as_str()),
     };
     let mut groups = split_commas(args);
-    // `in <space>`: where its colours are mixed. That is sRGB here, whatever it says.
+    // `in <space>`: where its colours are mixed.
+    let mut mix = MixIn::default();
+    if groups.iter().flatten().any(|c| crate::color::is_newer(c)) {
+        mix.space = Space::Oklab;
+    }
     if let Some(i) = groups.first()?.iter().position(|c| c.ident().is_some_and(|i| i.eq_ignore_ascii_case("in"))) {
         let hue = groups[0].get(i + 3).is_some_and(|c| c.ident().is_some_and(|i| i.eq_ignore_ascii_case("hue")));
         let end = (i + if hue { 4 } else { 2 }).min(groups[0].len());
+        let word = |at: usize| groups[0].get(at).and_then(|c| c.ident()).map(str::to_ascii_lowercase);
+        let way = match word(i + 2).as_deref() {
+            Some("longer") if hue => "longer",
+            Some("increasing") if hue => "increasing",
+            Some("decreasing") if hue => "decreasing",
+            _ => "shorter",
+        };
+        mix = MixIn { space: word(i + 1).and_then(|w| Space::parse(&w)).unwrap_or(Space::Srgb), way };
         groups[0].drain(i..end);
         if groups[0].is_empty() {
             groups.remove(0);
@@ -269,7 +310,7 @@ pub fn gradient(c: &CV, ctx: &LengthContext) -> Option<Gradient> {
             } else {
                 (180.0, &groups[..])
             };
-            Some(Gradient { shape: GradientShape::Linear { angle }, stops: color_stops(rest, ctx)?, repeating })
+            Some(Gradient { shape: GradientShape::Linear { angle }, stops: color_stops(rest, ctx, false)?, repeating, mix })
         }
         "radial-gradient" => {
             // An optional first group: a shape, a size and `at <position>`.
@@ -314,7 +355,27 @@ pub fn gradient(c: &CV, ctx: &LengthContext) -> Option<Gradient> {
                 &groups[1..]
             };
             let (circle, size) = (circle.unwrap_or(false), size.unwrap_or_default());
-            Some(Gradient { shape: GradientShape::Radial { circle, size, center }, stops: color_stops(rest, ctx)?, repeating })
+            Some(Gradient { shape: GradientShape::Radial { circle, size, center }, stops: color_stops(rest, ctx, false)?, repeating, mix })
+        }
+        "conic-gradient" => {
+            // An optional first group: `from <angle>` and `at <position>`.
+            let word = |c: &&CV, w: &str| c.ident().is_some_and(|i| i.eq_ignore_ascii_case(w));
+            let half = LP { px: 0.0, percent: 50.0 };
+            let (mut from, mut center) = (0.0, (half, half));
+            let mut rest = &groups[..];
+            if first.first().is_some_and(|c| word(c, "from") || word(c, "at")) {
+                let at = first.iter().position(|c| word(c, "at"));
+                match &first[..at.unwrap_or(first.len())] {
+                    [] => {}
+                    [f, angle] if word(f, "from") => from = values::angle(angle)?,
+                    _ => return None,
+                }
+                if let Some(at) = at {
+                    center = position(&first[at + 1..], ctx)?;
+                }
+                rest = &groups[1..];
+            }
+            Some(Gradient { shape: GradientShape::Conic { from, center }, stops: color_stops(rest, ctx, true)?, repeating, mix })
         }
         _ => None,
     }
@@ -326,7 +387,7 @@ pub fn image_sources(v: &[CV], ctx: &LengthContext) -> Option<Layers<Option<Imag
 }
 
 /// The first layer of a `background-image` / `mask-image` value: `Some(None)` for
-/// `none` or an image Oxide can't show (`image-set()`), `None` if invalid.
+/// `none` or an image Oxide can't show, `None` if invalid.
 pub fn image_source(v: &[CV], ctx: &LengthContext) -> Option<Option<ImageSource>> {
     let first = v.split(|c| matches!(c, CV::Token(Token::Comma))).next()?;
     match values::single(first) {
@@ -339,9 +400,48 @@ pub fn image_source(v: &[CV], ctx: &LengthContext) -> Option<Option<ImageSource>
         Some(c @ CV::Function { name, .. }) if name.to_ascii_lowercase().ends_with("gradient") => {
             Some(gradient(c, ctx).map(|g| ImageSource::Gradient(Arc::new(g))))
         }
+        Some(CV::Function { name, args }) if name.trim_start_matches("-webkit-") == "image-set" => image_set(args, ctx),
         Some(CV::Function { .. }) => Some(None),
         _ => None,
     }
+}
+
+/// `image-set()`: the image for a density of 1, or the next one; of a type that can be shown.
+fn image_set(args: &[CV], ctx: &LengthContext) -> Option<Option<ImageSource>> {
+    let mut best: Option<(f32, ImageSource)> = None;
+    for option in split_commas(args) {
+        let (first, rest) = option.split_first()?;
+        let image = match first {
+            CV::Token(Token::String(u)) => Some(ImageSource::Url(Arc::from(u.as_str()))),
+            CV::Function { name, .. } if name.ends_with("image-set") => return None,
+            c => image_source(std::slice::from_ref(*c), ctx)?,
+        };
+        let mut density = 1.0;
+        let mut shown = true;
+        for c in rest {
+            match c {
+                CV::Token(Token::Dimension(n, unit)) => match unit.to_ascii_lowercase().as_str() {
+                    "x" | "dppx" => density = *n,
+                    "dpi" => density = n / 96.0,
+                    "dpcm" => density = n * 2.54 / 96.0,
+                    _ => return None,
+                },
+                CV::Function { name, args } if name.eq_ignore_ascii_case("type") => {
+                    let ty = significant(args).find_map(|c| if let CV::Token(Token::String(t)) = c { Some(t.as_str()) } else { None });
+                    shown = ty.is_some_and(crate::srcset::decodes);
+                }
+                _ => return None,
+            }
+        }
+        // Those too coarse only if there is nothing else.
+        let worth = |d: f32| if d >= 1.0 { d } else { 1000.0 - d };
+        if let Some(image) = image.filter(|_| shown)
+            && best.as_ref().is_none_or(|b| worth(density) < worth(b.0))
+        {
+            best = Some((density, image));
+        }
+    }
+    Some(best.map(|b| b.1))
 }
 
 /// One `box-shadow` layer.
@@ -456,6 +556,11 @@ mod tests {
             (false, RadialSize::Radii(LP::px(20.0), half), (LP { px: -5.0, percent: 100.0 }, LP::ZERO))
         );
         assert!(!size("ellipse in oklch longer hue").0);
+        let mix = |s: &str| (grad(&format!("linear-gradient({s})")).mix.space, grad(&format!("linear-gradient({s})")).mix.way);
+        assert_eq!(mix("red, blue"), (Space::Srgb, "shorter"));
+        assert_eq!(mix("in lab, red, blue"), (Space::Lab, "shorter"));
+        assert_eq!(mix("to right in hsl decreasing hue, red, blue"), (Space::Hsl, "decreasing"));
+        assert_eq!(mix("red, oklch(0.5 0.2 200)"), (Space::Oklab, "shorter"), "newer colours");
         for bad in ["circle 10%", "circle 1px 2px", "ellipse 3px", "-1px", "circle circle", "1px 2px 3px", "closest-side 4px"] {
             assert_eq!(image_source(&parse_values(&format!("radial-gradient({bad}, red, blue)")), &ctx()), Some(None), "{bad}");
         }

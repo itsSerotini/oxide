@@ -1,0 +1,17 @@
+[package]
+name = "oxide-sites"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Takes pictures of popular sites in Oxide and in Edge, and puts them side by side."
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+image.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

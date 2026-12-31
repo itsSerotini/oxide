@@ -201,7 +201,8 @@ fn feature(f: &[CV], ctx: &MediaContext) -> bool {
     if let [CV::Token(Token::Ident(name))] = f {
         let name = name.to_ascii_lowercase();
         return match name.as_str() {
-            "hover" | "any-hover" | "pointer" | "any-pointer" | "color" | "width" | "height" => true,
+            "hover" | "any-hover" | "pointer" | "any-pointer" | "color" | "width" | "height" | "scripting" | "update" => true,
+            "prefers-color-scheme" | "orientation" | "display-mode" | "overflow-block" | "overflow-inline" => true,
             "prefers-reduced-motion" => ctx.reduced_motion,
             _ => feature_value(&name, ctx).is_some_and(|v| v != 0.0),
         };
@@ -211,13 +212,15 @@ fn feature(f: &[CV], ctx: &MediaContext) -> bool {
         let name = name.to_ascii_lowercase();
         if let [CV::Token(Token::Ident(kw))] = rest {
             let kw = kw.to_ascii_lowercase();
+            // Of two words one is true; others never are.
+            let either = |(yes, no): (&str, &str), is: bool| kw == if is { yes } else { no };
             return match name.as_str() {
-                "prefers-color-scheme" => (kw == "dark") == ctx.dark,
-                "prefers-reduced-motion" => (kw == "reduce") == ctx.reduced_motion,
-                "orientation" => (kw == "landscape") == (ctx.width >= ctx.height),
+                "prefers-color-scheme" => either(("dark", "light"), ctx.dark),
+                "prefers-reduced-motion" => either(("reduce", "no-preference"), ctx.reduced_motion),
+                "orientation" => either(("landscape", "portrait"), ctx.width >= ctx.height),
                 "hover" | "any-hover" => kw == "hover",
                 "pointer" | "any-pointer" => kw == "fine",
-                "scripting" => kw == "none",
+                "scripting" => kw == "enabled",
                 "forced-colors" | "inverted-colors" => kw == "none",
                 "prefers-contrast" | "prefers-reduced-transparency" | "prefers-reduced-data" => kw == "no-preference",
                 "display-mode" => kw == "browser",
@@ -302,6 +305,14 @@ pub(crate) fn split_range(f: &[CV], value: &dyn Fn(&CV) -> Option<f32>) -> Vec<P
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_that_are_neither_never_match() {
+        // Pages switch a picture off with `(prefers-color-scheme: none)`.
+        let is = |s: &str| m(s, &MediaContext::default());
+        assert!(!is("(prefers-color-scheme: none)") && !is("(orientation: x)") && is("(prefers-color-scheme: light)"));
+        assert!(is("(scripting) and (prefers-color-scheme)") && !is("(prefers-contrast)"));
+    }
     use crate::parser::parse_values;
 
     fn m(s: &str, ctx: &MediaContext) -> bool {

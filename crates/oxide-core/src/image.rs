@@ -19,7 +19,7 @@ use oxide_css::media::MediaContext;
 use oxide_css::srcset::Chosen;
 use oxide_css::style::Display;
 use oxide_html::{Document, NodeId};
-use oxide_net::{Destination, NetClient, Request};
+use oxide_net::{Destination, NetClient, Referrer, Request};
 use url::Url;
 
 use crate::ipc::{Blob, PicturePixels};
@@ -27,8 +27,8 @@ use crate::page::Page;
 use crate::picture::{MAX_DIM, Movement, Picture, PictureJob, PictureKind};
 
 /// Images fetched per page.
-const MAX_IMAGES: usize = 160;
-const CONCURRENCY: usize = 8;
+const MAX_IMAGES: usize = 2000;
+const CONCURRENCY: usize = 12;
 /// Most bytes of decoded pixels one page may have.
 const MAX_BYTES: usize = 2 << 30;
 /// Files a page's process has to decode at a time, and their bytes: more wait here, as it
@@ -83,6 +83,8 @@ pub struct DecodedImage {
     pub pixels: Arc<[u8]>,
     /// The page may read what it shows (its own origin's, or one that lets it).
     pub clean: bool,
+    /// An SVG without a size of its own ([`Picture::shape_only`]).
+    pub shape_only: bool,
 }
 
 /// What a page's process says a picture is, if it can be one.
@@ -100,6 +102,7 @@ fn checked(p: Picture, clean: bool) -> Option<(DecodedImage, Option<Movement>)> 
             raster_height: h,
             pixels: p.pixels.0.into(),
             clean,
+            shape_only: p.shape_only,
         };
         (img, p.moving)
     })
@@ -385,11 +388,15 @@ impl Reel {
 /// [`oxide_css::srcset::Chosen::key`], for those an element fetched otherwise).
 #[derive(Debug, Default)]
 pub struct ImageStore {
+    /// Some of the page's SVGs are as large as only a layout says.
+    pub(crate) by_layout: std::sync::atomic::AtomicBool,
     map: Mutex<HashMap<String, Arc<DecodedImage>>>,
     /// Bytes of all their pixels.
     bytes: AtomicUsize,
     /// URLs that couldn't be fetched or decoded (pages get an `error` event for them).
     failed: Mutex<HashSet<String>>,
+    /// Those whose servers are not told where they are asked from (`referrerpolicy`).
+    unsaid: Mutex<HashSet<String>>,
     version: AtomicU64,
     desk: Desk,
     /// Those of them that move.
@@ -707,7 +714,7 @@ impl Sources {
     /// Those of `doc`, after `was` at `media` (or at another).
     pub fn of(doc: &Document, base: &Url, media: &MediaContext, was: Option<(&Self, &MediaContext)>, images: &ImageStore) -> Self {
         let mut out = HashMap::new();
-        for n in doc.descendants(Document::ROOT) {
+        for n in doc.descendants_and_shadows(Document::ROOT) {
             let Some(e) = doc.element(n).filter(|e| &*e.name == "img") else { continue };
             let sources = oxide_css::srcset::sources(doc, n);
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -724,6 +731,11 @@ impl Sources {
                 continue;
             }
             let chosen = oxide_css::srcset::choose(doc, n, base, media);
+            if let (Some(c), Some(Referrer::Nothing)) = (&chosen, e.attr("referrerpolicy").and_then(Referrer::parse))
+                && let Ok(mut u) = images.unsaid.lock()
+            {
+                u.insert(c.key.clone());
+            }
             let showed = old.and_then(|(s, _)| s.shown(images)).filter(|_| chosen.is_some());
             out.insert(n, Shows { before: showed.filter(|c| Some(*c) != chosen.as_ref()).cloned(), chosen, asked, choice });
         }
@@ -748,8 +760,9 @@ impl Shows {
     }
 }
 
-/// Every image the page displays, by its key: `<img>` sources and CSS background and mask
-/// images.
+/// Every image the page displays, by its key: `<img>` sources, CSS background and mask
+/// images, and those in generated content. Without the lazy ones: the page's process asks for
+/// those as they come near (`prelude.js`).
 pub fn image_urls(page: &Page) -> Vec<String> {
     let doc = &page.document;
     let mut out: Vec<String> = Vec::new();
@@ -760,18 +773,21 @@ pub fn image_urls(page: &Page) -> Vec<String> {
             out.push(u);
         }
     };
-    for n in doc.descendants(Document::ROOT) {
+    for n in doc.descendants_and_shadows(Document::ROOT) {
         let Some(e) = doc.element(n) else { continue };
         let Some(s) = page.styles.get(n) else { continue };
         if s.display == Display::None || page.is_hidden(n) {
             continue;
         }
+        let lazy = || !page.no_scripts && e.attr("loading").is_some_and(|l| l.eq_ignore_ascii_case("lazy"));
         if &*e.name == "img"
+            && !lazy()
             && let Some(c) = page.sources.chosen(n)
         {
             push(c.key.clone());
         }
-        for u in s.image_urls() {
+        let generated = [page.styles.before(n), page.styles.after(n)].into_iter().flatten().map(|s| &**s);
+        for u in std::iter::once(s).chain(generated).flat_map(|s| s.image_urls()) {
             if let Ok(u) = page.base.join(u) {
                 push(u.into());
             }
@@ -802,7 +818,10 @@ pub async fn fetch_image(net: &NetClient, key: &str, page: &Page) -> Option<(f32
     };
     let known = fetched.and_then(|(bytes, mime, clean)| {
         let url = source.as_ref().map_or("", |(u, _)| u.as_str());
-        Some((kind_of(&bytes, mime.as_deref(), url)?, bytes, clean))
+        let kind = kind_of(&bytes, mime.as_deref(), url)?;
+        let part = source.as_ref().filter(|_| kind == PictureKind::Svg).and_then(|(u, _)| u.fragment());
+        let bytes = part.and_then(|p| crate::svg::with_target(&bytes, p)).unwrap_or(bytes);
+        Some((kind, bytes, clean))
     });
     let Some((kind, bytes, clean)) = known else {
         tracing::debug!(url = key, "image not loaded");
@@ -815,7 +834,10 @@ pub async fn fetch_image(net: &NetClient, key: &str, page: &Page) -> Option<(f32
 /// A file, its media type, and whether it is the page's own to read: every address that led
 /// to it is of its origin.
 async fn fetch_any(net: &NetClient, url: &Url, page: &Page) -> Option<(Vec<u8>, Option<String>, bool)> {
-    let req = Request::subresource(url.clone(), Destination::Image, &page.asker);
+    let mut req = Request::subresource(url.clone(), Destination::Image, &page.asker);
+    if page.images.unsaid.lock().is_ok_and(|u| u.contains(url.as_str())) {
+        req.referrer = Referrer::Nothing;
+    }
     match net.fetch(req, &|_, _| {}).await {
         Ok(r) if r.status.is_success() => {
             let clean = r.way.iter().chain([&r.url]).all(|u| page.principal.has(u));
@@ -993,7 +1015,7 @@ pub(crate) mod tests {
 
     fn says(w: u32, h: u32, own: (f32, f32), bytes: usize) -> Picture {
         let moving = Some(Movement { plays: Some(0), delay: 0 });
-        Picture { width: own.0, height: own.1, raster_width: w, raster_height: h, pixels: Blob(vec![9; bytes]), moving }
+        Picture { width: own.0, height: own.1, raster_width: w, raster_height: h, pixels: Blob(vec![9; bytes]), moving, shape_only: false }
     }
 
     #[test]

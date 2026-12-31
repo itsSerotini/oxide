@@ -56,7 +56,8 @@ pub enum SpaceKind {
     /// Stays at least `inset` (top, right, bottom, left) inside what scrolls it, as far as
     /// its container `within` reaches.
     Sticky { rect: Rect, within: Rect, inset: [Option<f32>; 4] },
-    /// Where it puts what is in it. Its `clip` is about how far that reaches.
+    /// Where it puts what is in it. Its `clip` is about how far that reaches. (Something with
+    /// a `filter` is one too: it is painted apart, and [`crate::DisplayList::filters`] says how.)
     Turned { to: Affine },
 }
 
@@ -73,6 +74,8 @@ pub struct Space {
     pub kind: SpaceKind,
     /// The padding box, before any scrolling. Only [`Space::clips`] kinds cut at it.
     pub clip: Rect,
+    /// Its corners: top left, top right, bottom right, bottom left.
+    pub round: [f32; 4],
     /// How far it can scroll, in its own px.
     pub max: (f32, f32),
     /// How large one of its px is on the page (transforms).
@@ -108,6 +111,7 @@ impl Space {
             return;
         }
         self.clip = xf.rect(self.clip);
+        self.round = self.round.map(|r| r * xf.sx.min(xf.sy));
         self.scale = (self.scale.0 * xf.sx, self.scale.1 * xf.sy);
         if let SpaceKind::Sticky { rect, within, .. } = &mut self.kind {
             (*rect, *within) = (xf.rect(*rect), xf.rect(*within));
@@ -126,6 +130,8 @@ pub struct Metrics {
     /// Positioned: an `offsetParent`.
     pub positioned: bool,
     pub fixed: bool,
+    /// CSS `zoom`, which scripts aren't told of in sizes (0: none).
+    pub zoom: f32,
 }
 
 /// An element's border box, and the space it is in.
@@ -200,6 +206,8 @@ pub struct Geometry {
     pub grids: Vec<(NodeId, std::sync::Arc<oxide_css::grid::Tracks>)>,
     /// The fonts the page has text in.
     pub fonts: std::sync::Arc<Vec<crate::text::FontWidths>>,
+    /// More of its own fonts were on their way.
+    pub fonts_coming: bool,
 }
 
 /// A point of the page, as each space has it: which place of the unscrolled page is there
@@ -241,6 +249,11 @@ impl Geometry {
                 continue;
             }
             let (dx, dy) = self.moved(sp, s);
+            if sp.kind == SpaceKind::Fixed {
+                // What only cuts it off doesn't take it along.
+                out.push(Placed { shift: (dx, dy), ..p });
+                continue;
+            }
             let seen = if sp.clips() { sp.clip.translate(p.shift.0, p.shift.1).intersect(&p.seen) } else { p.seen };
             out.push(Placed { shift: (p.shift.0 + dx, p.shift.1 + dy), seen, turn: p.turn });
         }
@@ -265,6 +278,12 @@ impl Geometry {
         let mut spaces: Vec<Option<(f32, f32)>> = Vec::with_capacity(self.spaces.len());
         for sp in &self.spaces {
             let at = sp.parent.map_or(Some((x, y)), |i| spaces[i]);
+            // Fixed boxes don't move with what only cuts them off.
+            let still = || match self.around(sp.parent).find(|&i| matches!(self.spaces[i].kind, SpaceKind::Turned { .. })) {
+                Some(i) => spaces[i],
+                None => Some((x, y)),
+            };
+            let at = if sp.kind == SpaceKind::Fixed && at.is_some() { still() } else { at };
             spaces.push(at.filter(|p| !sp.clips() || sp.clip.contains(p.0, p.1)).and_then(|p| match &sp.kind {
                 SpaceKind::Turned { to } => to.undone().map(|m| m.point(p)),
                 _ => {
@@ -508,6 +527,57 @@ mod tests {
         assert_eq!(p.at(5.0, 215.0, 200.0, &[])[0], "k", "10px below the viewport's top");
         assert_eq!(p.at(5.0, 595.0, 700.0, &[])[0], "k", "no further than its container");
         assert_eq!(p.list.height, 1600.0);
+    }
+
+    #[test]
+    fn a_clip_path_cuts_off_fixed_boxes_but_leaves_them_in_place() {
+        let p = page(
+            "<div style='height:100px'></div><div id=c style='height:100px;clip-path:inset(0)'>\
+             <div id=f style='position:fixed;top:0;left:0;width:300px;height:400px'></div></div><div style='height:3000px'></div>",
+        );
+        assert_eq!(p.at(50.0, 150.0, 0.0, &[])[0], "f");
+        assert_ne!(p.at(50.0, 50.0, 0.0, &[])[0], "f", "above what cuts it off");
+        assert_ne!(p.at(50.0, 250.0, 0.0, &[])[0], "f", "and below");
+        assert_eq!(p.at(50.0, 190.0, 90.0, &[])[0], "f", "the hole moves with the page");
+        assert_ne!(p.at(50.0, 650.0, 600.0, &[]).first().map(String::as_str), Some("f"), "it is gone with it");
+        assert_eq!(
+            p.list.geometry.box_of(p.id("f"), &Scrolled { page: (0.0, 90.0), ..Scrolled::NOT }),
+            Some(Rect::new(0.0, 90.0, 300.0, 400.0))
+        );
+    }
+
+    #[test]
+    fn fixed_boxes_are_stacked_in_the_element_they_are_in() {
+        let fixed = |id: &str, z: i32, inside: &str| {
+            format!("<div id={id} style='position:fixed;top:0;left:0;width:100px;height:100px;z-index:{z}'>{inside}</div>")
+        };
+        // Both in one layer above the page's own; a box of the page that is higher than either.
+        let layer = format!("<div style='position:relative;z-index:100'>{}{}</div>", fixed("shade", 1, ""), fixed("dialog", 2, ""));
+        let p = page(&format!("{layer}{}<div style='height:900px'></div>", fixed("page", 50, "")));
+        assert_eq!(p.at(50.0, 50.0, 0.0, &[])[..3], ["dialog", "shade", "page"]);
+        // A layer under the page keeps what is in it there.
+        let layer = format!("<div style='position:relative;z-index:1'>{}</div>", fixed("low", 999, ""));
+        let p = page(&format!("{layer}{}", fixed("page", 2, "")));
+        assert_eq!(p.at(50.0, 50.0, 0.0, &[])[..2], ["page", "low"]);
+        // One in another, and an inline element, which has no box of its own.
+        let p = page(&format!(
+            "{}<span style='position:relative;z-index:3'>{}</span>",
+            fixed("out", 5, &fixed("in", 1, "")),
+            fixed("i", 9, "")
+        ));
+        let at = p.at(50.0, 50.0, 0.0, &[]);
+        assert!(at.iter().any(|n| n == "i"), "{at:?}");
+        assert!(at.iter().position(|n| n == "in") < at.iter().position(|n| n == "out"), "{at:?}");
+    }
+
+    #[test]
+    fn inline_elements_do_not_hold_sticky_boxes_back() {
+        let p = page(
+            "<div><span><div id=k style='position:sticky;top:0;height:20px;width:100px'></div></span><div style='height:900px'></div></div>\
+             <div style='height:2000px'></div>",
+        );
+        assert_eq!(p.at(5.0, 305.0, 300.0, &[])[0], "k");
+        assert_ne!(p.at(5.0, 1005.0, 1000.0, &[]).first().map(String::as_str), Some("k"), "no further than the block around it");
     }
 
     #[test]

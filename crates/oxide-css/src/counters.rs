@@ -78,6 +78,8 @@ impl ListStyleType {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Part {
     Text(Arc<str>),
+    /// `url(…)`.
+    Image(Arc<str>),
     /// `counter(name, style)`; with `join`, `counters(name, join, style)`.
     Counter {
         name: Arc<str>,

@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 use smallvec::SmallVec;
 
 use crate::dom::{Atom, Attr, Document, ElementData, NodeData, NodeId};
+use crate::svg_names;
 use crate::tree_builder::{Ns, TreeBuilder};
 
 pub fn is_void(n: &str) -> bool {
@@ -228,11 +229,22 @@ impl Document {
         if include_self {
             self.serialize_into(node, &mut out);
         } else {
+            let raw = self.element(node).is_some_and(|e| is_raw(&e.name));
             for c in self.children(node) {
-                self.serialize_into(c, &mut out);
+                match self.node(c).text() {
+                    Some(t) if raw => out.push_str(t),
+                    _ => self.serialize_into(c, &mut out),
+                }
             }
         }
         out
+    }
+
+    /// An attribute's name as SVG writes it, if the element is of it.
+    pub fn attribute_name<'a>(&self, n: NodeId, name: &'a str) -> &'a str {
+        let own = svg_names::attribute(name);
+        let is_svg = |n: NodeId| self.element(n).is_some_and(|e| &*e.name == "svg");
+        if own != name && std::iter::successors(Some(n), |n| self.node(*n).parent).any(is_svg) { own } else { name }
     }
 
     fn serialize_into(&self, node: NodeId, out: &mut String) {
@@ -246,24 +258,24 @@ impl Document {
                 Step::Open(n) => n,
                 Step::Close(n) => {
                     if let Some(e) = self.element(n) {
-                        let _ = write!(out, "</{}>", e.name);
+                        let _ = write!(out, "</{}>", svg_names::tag(&e.name));
                     }
                     continue;
                 }
             };
             let raw = match &self.node(n).data {
                 NodeData::Element(e) => {
-                    let _ = write!(out, "<{}", e.name);
+                    let _ = write!(out, "<{}", svg_names::tag(&e.name));
                     for a in &e.attrs {
                         let v = a.value.replace('&', "&amp;").replace('"', "&quot;").replace('\u{a0}', "&nbsp;");
-                        let _ = write!(out, " {}=\"{v}\"", a.name);
+                        let _ = write!(out, " {}=\"{v}\"", self.attribute_name(n, &a.name));
                     }
                     out.push('>');
                     if is_void(&e.name) {
                         continue;
                     }
                     todo.push(Step::Close(n));
-                    matches!(&*e.name, "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" | "plaintext")
+                    is_raw(&e.name)
                 }
                 NodeData::Text(t) => {
                     out.push_str(&t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\u{a0}', "&nbsp;"));
@@ -288,6 +300,11 @@ impl Document {
             }
         }
     }
+}
+
+/// Elements whose text is taken as it stands: `&` and `<` mean nothing in it.
+fn is_raw(name: &str) -> bool {
+    matches!(name, "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "noscript" | "plaintext")
 }
 
 fn sync_cached(e: &mut ElementData, changed: &str) {
@@ -341,5 +358,10 @@ mod tests {
         assert_eq!(d.serialize(div, true), "<div><p class=\"x\">a &amp; <b>b</b></p><br>tail</div>");
         d.set_text_content(div, "<plain>");
         assert_eq!(d.serialize(div, false), "&lt;plain&gt;");
+        // What a script says is given as it is: pages take it from there to run it.
+        d.set_inner_html(div, "<script>a && b < c</script>");
+        let script = d.children(div).next().unwrap();
+        assert_eq!(d.serialize(script, false), "a && b < c");
+        assert_eq!(d.serialize(div, false), "<script>a && b < c</script>");
     }
 }

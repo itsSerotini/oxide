@@ -32,8 +32,9 @@ const HEAD_START: Duration = Duration::from_millis(150);
 /// How long the network may take to answer the first packet.
 const HANDSHAKE: Duration = Duration::from_secs(5);
 /// A connection has ended if nothing comes in this time, though it is asked now and then.
-const SILENCE: Duration = Duration::from_secs(30);
-const ASK: Duration = Duration::from_secs(10);
+/// (Soon enough to ask for a page again whose answer stopped on the way.)
+const SILENCE: Duration = Duration::from_secs(12);
+const ASK: Duration = Duration::from_secs(4);
 /// One without requests is closed after so long.
 const UNUSED: Duration = Duration::from_secs(60);
 /// Nothing at all came for this long since a request went out: it is sent again over TCP.

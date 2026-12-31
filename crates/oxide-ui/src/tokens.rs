@@ -230,7 +230,7 @@ pub struct Typography {
 }
 
 const fn style(size: f32, line_height: f32, weight: u16, role: FontRole, tracking: f32) -> TextStyle {
-    TextStyle { size, line_height, weight, role, tracking, wrap: None, italic: false }
+    TextStyle { size, line_height, weight, role, tracking, wrap: None, italic: false, features: 0 }
 }
 
 impl Typography {

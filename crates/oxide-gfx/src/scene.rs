@@ -1,5 +1,5 @@
 use crate::image::ImageDraw;
-use crate::{Color, Point, Rect, TextKey};
+use crate::{Color, Cut, Point, Rect, TextKey};
 
 const KIND_RECT_H: f32 = 0.0;
 const KIND_RECT_V: f32 = 1.0;
@@ -22,6 +22,8 @@ pub struct Quad {
     /// Segment endpoints for strokes; corner radii (top-left, top-right, bottom-right,
     /// bottom-left) for rects and shadows.
     line: [f32; 4],
+    /// A rounded rect around it that cuts it off (x, y, width, height), and its corners.
+    cut: [[f32; 4]; 2],
 }
 
 /// A quad's places apart from the rest of it, to compare it with others elsewhere.
@@ -59,7 +61,8 @@ impl Quad {
             && self.params[2] != KIND_SIDES
             && self.color == self.color2
             && self.params[1] == 0.0
-            && self.line == [0.0; 4];
+            && self.line == [0.0; 4]
+            && self.cut[1] == [0.0; 4];
         parts.reach = if self.params[2] == KIND_SHADOW { self.params[3] } else { 0.0 };
         parts
     }
@@ -98,6 +101,7 @@ impl Quad {
         (self.rect[0], self.rect[1]) = (self.rect[0] + dx, self.rect[1] + dy);
         let edges = |v: &mut [f32; 4]| *v = [v[0] + dx, v[1] + dy, v[2] + dx, v[3] + dy];
         edges(&mut self.clip);
+        (self.cut[0][0], self.cut[0][1]) = (self.cut[0][0] + dx, self.cut[0][1] + dy);
         if self.params[2] == KIND_SEGMENT {
             edges(&mut self.line);
         }
@@ -147,6 +151,7 @@ impl Quad {
             clip: [e.x, e.y, e.right(), e.bottom()],
             params: [0.0, 0.0, kind, 0.0],
             line: [0.0; 4],
+            cut: [[0.0; 4]; 2],
         }
     }
 
@@ -231,6 +236,18 @@ impl Quad {
         self.color2 = to.to_array();
         self.params[2] = KIND_RECT_V;
         self
+    }
+
+    /// A rounded box around it cuts it off. As with its clip, set it last.
+    pub fn cut(mut self, cut: Cut) -> Self {
+        self.cut = cut.floats();
+        self
+    }
+
+    /// The box that [`Self::cut`] set, from the corner of its own, and its corners.
+    pub(crate) fn cut_from(&self) -> Option<[f32; 8]> {
+        let [[x, y, w, h], [a, b, c, d]] = self.cut;
+        (self.cut[1] != [0.0; 4]).then(|| [x - self.rect[0], y - self.rect[1], w, h, a, b, c, d])
     }
 
     pub fn clip(mut self, clip: Rect) -> Self {
@@ -384,6 +401,7 @@ impl Scene {
             l.under.iter_mut().chain(&mut l.over).for_each(|q| *q = q.moved(dx, dy));
             for (_, d) in &mut l.images {
                 (d.rect, d.clip, d.round) = (d.rect.translate(dx, dy), d.clip.translate(dx, dy), d.round.translate(dx, dy));
+                d.cut = d.cut.translate(dx, dy);
             }
             for t in &mut l.text {
                 (t.x, t.y, t.clip) = (t.x + dx, t.y + dy, t.clip.translate(dx, dy));

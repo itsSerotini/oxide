@@ -209,7 +209,7 @@ pub struct ScriptHandle {
 impl ScriptHandle {
     pub fn send(&self, msg: HostMsg) -> bool {
         if let HostMsg::Layout { geometry, .. } = &msg
-            && !geometry.containers.is_empty()
+            && (!geometry.containers.is_empty() || self.images.by_layout.load(Ordering::Relaxed))
         {
             let _ = self.broker.send(BrokerMsg::Containers(geometry.clone()));
         }
@@ -312,7 +312,7 @@ enum BrokerMsg {
     SheetLoaded(String),
     /// The page's viewport changed size (or another media feature changed).
     Viewport(oxide_css::media::MediaContext),
-    /// A layout says how large the containers in the page are.
+    /// A layout says how large the containers in the page are, and its SVGs.
     Containers(Arc<oxide_layout::Geometry>),
     /// The user gave the page files (`None`: they chose none after all).
     Files(To, Option<Vec<PathBuf>>),
@@ -491,7 +491,7 @@ pub fn spawn(
         me: broker_tx.clone(),
         sheets_requested: Default::default(),
         sheets_awaited: Default::default(),
-        fonts_requested: crate::fonts::font_faces(&page_for_images.sheets).into_iter().collect(),
+
         tab,
         nav,
         page,
@@ -619,8 +619,7 @@ struct Broker {
     /// Stylesheets fetched since the page loaded, and those a `<link>` waits to hear of.
     sheets_requested: std::collections::HashSet<String>,
     sheets_awaited: std::collections::HashSet<String>,
-    /// Web fonts fetched, by the page loader or here.
-    fonts_requested: std::collections::HashSet<crate::fonts::FontFace>,
+
     nav: u64,
     /// The latest snapshot (sent or not): styles diff against it.
     page: Arc<Page>,
@@ -918,12 +917,9 @@ impl Broker {
         (self.wake)();
     }
 
-    /// Fetches web fonts that stylesheets added since the page loaded declare.
+    /// Fetches web fonts that the page's text needs only now.
     fn fetch_new_fonts(&mut self, page: &Arc<Page>) {
-        let faces: Vec<_> = crate::fonts::font_faces(&page.sheets)
-            .into_iter()
-            .filter(|f| self.fonts_requested.len() < crate::fonts::MAX_FONTS && self.fonts_requested.insert(f.clone()))
-            .collect();
+        let faces = page.fonts.want(page);
         if faces.is_empty() {
             return;
         }
@@ -1047,6 +1043,9 @@ impl Broker {
             self.sheets_changed();
         }
         if let Some(g) = containers {
+            if self.svgs.are_as_large_as(&g) {
+                self.draw_svgs(&self.page.clone());
+            }
             self.containers_are(&g);
         }
         if let Some(m) = viewport {
@@ -1081,6 +1080,7 @@ impl Broker {
         let animations = self.motion.animations().clone();
         self.page = Arc::new(Page { styles, animations, scripts: Arc::new(Vec::new()), ..(*p).clone() });
         self.fetch_new_images(&self.page.clone());
+        self.fetch_new_fonts(&self.page.clone());
         self.events.send(LoadEvent::Updated { tab: self.tab, nav: self.nav, page: self.page.clone() });
         (self.wake)();
     }
@@ -1428,6 +1428,12 @@ impl Broker {
                 self.events.send(LoadEvent::OpenPicker { tab: self.tab, nav: self.nav, node });
                 (self.wake)();
             }
+            FromPage::Complain { node, text } => {
+                if text.len() <= 4096 && self.page.document.get_element(node).is_some() {
+                    self.events.send(LoadEvent::Complain { tab: self.tab, nav: self.nav, node, text });
+                    (self.wake)();
+                }
+            }
             FromPage::Copy(text) => {
                 if text.len() <= 16 << 20 {
                     self.events.send(LoadEvent::Copy { tab: self.tab, nav: self.nav, text });
@@ -1493,6 +1499,7 @@ impl Broker {
                         raster_height: height,
                         pixels: pixels.into(),
                         clean: false,
+                        shape_only: false,
                     };
                     p.images.insert_quiet(crate::image::canvas_key(node), Arc::new(img));
                     self.events.send(LoadEvent::ImagesUpdated { tab: self.tab, nav: self.nav });
@@ -1546,6 +1553,7 @@ impl Broker {
             let page = Arc::new(Page { media, styles: Arc::new(p.styles.same_for(media)), sources, ..(*p).clone() });
             self.page = page.clone();
             // (Moving pictures stop or go on.)
+            self.fetch_new_fonts(&self.page.clone());
             if page.sources != p.sources || p.media.reduced_motion != media.reduced_motion {
                 let page = Arc::new(Page { scripts: Arc::new(Vec::new()), ..(*page).clone() });
                 self.fetch_new_images(&page);
@@ -1563,6 +1571,7 @@ impl Broker {
         let snapshot = Arc::new(Page { media, styles, animations, sources, scripts: Arc::new(Vec::new()), ..(*p).clone() });
         self.page = snapshot.clone();
         self.fetch_new_images(&snapshot);
+        self.fetch_new_fonts(&snapshot);
         tracing::debug!(tab = self.tab.0, width = media.width, ms = t.elapsed().as_secs_f32() * 1000.0, "restyled for the viewport");
         self.events.send(LoadEvent::Updated { tab: self.tab, nav: self.nav, page: snapshot });
         (self.wake)();
@@ -1698,7 +1707,7 @@ impl Broker {
         self.page = snapshot.clone();
         self.draw_svgs(&snapshot);
         self.fetch_new_images(&snapshot);
-        if !Arc::ptr_eq(&snapshot.sheets, &p.sheets) {
+        if dom || restyled != 0 || !Arc::ptr_eq(&snapshot.sheets, &p.sheets) {
             self.fetch_new_fonts(&snapshot);
         }
         if !visible {
@@ -2438,7 +2447,7 @@ mod hostile_tests {
 
         fn message(&mut self) -> FromPage {
             let (node, id) = (self.node(), self.of(&[0u32, 1, 2, u32::MAX]));
-            match self.next() % 57 {
+            match self.next() % 58 {
                 0 | 1 => {
                     // The state below names more nodes than an empty page has, which ends the
                     // browser's trust: rare, so that most pages live to send the rest.
@@ -2512,6 +2521,7 @@ mod hostile_tests {
                 17 => FromPage::EvalResult(Ok(self.text())),
                 18 => FromPage::Copy(self.text()),
                 19 => FromPage::OpenPicker(node),
+                57 => FromPage::Complain { node, text: self.text() },
                 56 => FromPage::Site(match self.next() % 5 {
                     0 => oxide_js::SiteAsk::Power(id, oxide_js::Power::Clipboard),
                     1 => oxide_js::SiteAsk::ReadClip(id),
@@ -2579,6 +2589,7 @@ mod hostile_tests {
                         raster_height: 1,
                         pixels: crate::ipc::Blob(vec![1; 4]),
                         moving: Some(crate::picture::Movement { plays: Some(self.next() as u32), delay: self.next() as u32 }),
+                        shape_only: false,
                     })),
                 ),
                 37 => FromPage::Frame {
@@ -2673,6 +2684,7 @@ mod hostile_tests {
                     LoadEvent::History { change: HistoryChange::Push { url, .. } | HistoryChange::Replace { url, .. }, .. } => {
                         assert!(!url.contains('\n') && Url::parse(&url).is_ok(), "{url}");
                     }
+                    LoadEvent::Complain { node, text, .. } => assert!(node.index() < 20 && text.len() <= 4096),
                     LoadEvent::OpenPicker { node, .. } => assert!(node.index() < 20),
                     LoadEvent::Download { url, name, .. } => assert!(url.host_str() == Some("site.example") && name.len() <= 1024),
                     LoadEvent::SaveData { name, mime, .. } => assert!(name.len() <= 1024 && mime.len() <= 256),

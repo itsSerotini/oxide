@@ -83,7 +83,7 @@ fn hue_of(a: f64, b: f64) -> f64 {
 
 /// Where colours are mixed, or numbers mean one.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Space {
+pub enum Space {
     Srgb,
     Linear,
     P3,
@@ -98,7 +98,7 @@ enum Space {
 }
 
 impl Space {
-    fn parse(name: &str) -> Option<Self> {
+    pub fn parse(name: &str) -> Option<Self> {
         Some(match name.to_ascii_lowercase().as_str() {
             "srgb" => Space::Srgb,
             "srgb-linear" => Space::Linear,
@@ -245,6 +245,11 @@ fn hue(c: &CV) -> Option<f64> {
     values::hue(c).map(|h| (h as f64).rem_euclid(360.0)).filter(|h| h.is_finite())
 }
 
+/// Whether `c` is a colour of the newer kinds, which mix in Oklab where nothing is said.
+pub fn is_newer(c: &CV) -> bool {
+    matches!(c, CV::Function { name, .. } if is_own(&name.to_ascii_lowercase()))
+}
+
 fn is_own(name: &str) -> bool {
     matches!(name, "color-mix" | "color" | "lab" | "lch" | "oklab" | "oklch")
 }
@@ -335,6 +340,23 @@ fn mix(args: &[&CV]) -> Option<Wide> {
         return None;
     }
     let (t, less) = (pb / sum, sum.min(1.0));
+    let mixed = between(a, b, t, space, &way)?;
+    Some(Wide(mixed.0, mixed.1 * less))
+}
+
+/// The colour `t` of the way from one to another in a gradient (red, green, blue and alpha,
+/// from 0 to 1).
+pub fn mixed(a: [f32; 4], b: [f32; 4], t: f32, how: crate::paint::MixIn) -> [f32; 4] {
+    use crate::paint::MixIn;
+    let MixIn { space, way } = how;
+    let wide = |[r, g, b, a]: [f32; 4]| Wide([r, g, b].map(|v| to_linear(f64::from(v))), f64::from(a));
+    let Some(Wide(rgb, alpha)) = between(wide(a), wide(b), f64::from(t), space, way) else { return a };
+    let [r, g, b] = rgb.map(|v| to_gamma(v).clamp(0.0, 1.0) as f32);
+    [r, g, b, alpha.clamp(0.0, 1.0) as f32]
+}
+
+/// The colour `t` of the way from `a` to `b` in `space`, around its hues `way`.
+fn between(a: Wide, b: Wide, t: f64, space: Space, way: &str) -> Option<Wide> {
     let (mut ca, mut cb) = (space.of_rgb(a.0), space.of_rgb(b.0));
     // A colour without a hue takes the other's.
     if let Some(h) = space.hue() {
@@ -350,7 +372,7 @@ fn mix(args: &[&CV]) -> Option<Wide> {
             _ => {}
         }
         let d = cb[h] - ca[h];
-        cb[h] += match way.as_str() {
+        cb[h] += match way {
             "shorter" if d > 180.0 => -360.0,
             "shorter" if d < -180.0 => 360.0,
             "longer" if (0.0..180.0).contains(&d) => -360.0,
@@ -369,7 +391,7 @@ fn mix(args: &[&CV]) -> Option<Wide> {
         }
         if alpha <= 0.0 { 0.0 } else { (ca[i] * a.1 * (1.0 - t) + cb[i] * b.1 * t) / alpha }
     });
-    Some(Wide(space.to_rgb(mixed), alpha * less))
+    Some(Wide(space.to_rgb(mixed), alpha))
 }
 
 /// A colour function of this module.
@@ -384,6 +406,7 @@ fn dark(name: &str) -> Option<Rgba> {
         "field" => 0x3b3b3b,
         "canvastext" | "fieldtext" | "buttontext" => 0xffffff,
         "buttonface" => 0x6b6b6b,
+        "buttonborder" => 0x858585,
         "linktext" => 0x9e9eff,
         "visitedtext" => 0xd0adf0,
         "graytext" => 0x9a9a9a,

@@ -293,6 +293,36 @@ impl Slider {
     }
 }
 
+/// What a `<progress>` or `<meter>` shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gauge {
+    /// How far along it is, from 0 to 1 (`None`: nobody knows).
+    pub place: Option<f32>,
+    /// Of a `<meter>`: how good that is, 0 for the best and 2 for the worst.
+    pub worse: Option<u8>,
+}
+
+pub fn gauge(doc: &Document, n: NodeId) -> Option<Gauge> {
+    let e = doc.element(n)?;
+    let of = |name: &str| e.attr(name).and_then(number);
+    if &*e.name == "progress" {
+        let max = of("max").filter(|m| *m > 0.0).unwrap_or(1.0);
+        return Some(Gauge { place: of("value").map(|v| (v / max).clamp(0.0, 1.0) as f32), worse: None });
+    }
+    if &*e.name != "meter" {
+        return None;
+    }
+    let min = of("min").unwrap_or(0.0);
+    let max = of("max").unwrap_or(1.0).max(min);
+    let value = of("value").unwrap_or(0.0).clamp(min, max);
+    let low = of("low").unwrap_or(min).clamp(min, max);
+    let high = of("high").unwrap_or(max).clamp(low, max);
+    let best = of("optimum").unwrap_or((min + max) / 2.0).clamp(min, max);
+    let part = |v: f64| if v < low { 0i32 } else { 1 + i32::from(v > high) };
+    let place = if max > min { ((value - min) / (max - min)) as f32 } else { 0.0 };
+    Some(Gauge { place: Some(place), worse: Some((part(value) - part(best)).unsigned_abs() as u8) })
+}
+
 /// The range of an `<input type=range>`.
 pub fn slider(doc: &Document, n: NodeId) -> Option<Slider> {
     let e = doc.element(n)?;

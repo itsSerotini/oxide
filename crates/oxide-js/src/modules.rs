@@ -20,7 +20,7 @@ use oxide_html::{Document, NodeId};
 use url::Url;
 
 use crate::Source;
-use crate::engine::{Cx, Engine, Import, Loader, Module};
+use crate::engine::{Cx, Engine, Import, Loader, Module, Value};
 use crate::natives::{self, HostRequest};
 
 enum Entry {
@@ -66,6 +66,20 @@ struct Inner {
     /// Modules a load found missing (requested now or earlier).
     missing: usize,
     roots: Vec<Root>,
+    /// Requested ones that the page made itself (`blob:`).
+    blobs: Vec<String>,
+}
+
+impl Inner {
+    /// Asks for a module that isn't known yet.
+    fn request(&mut self, url: &str) {
+        self.map.insert(url.to_string(), Entry::Fetching);
+        if url.starts_with("blob:") {
+            self.blobs.push(url.to_string());
+        } else {
+            natives::with(|st| st.requests.push(HostRequest::LoadModule { url: url.to_string() }));
+        }
+    }
 }
 
 /// The page's module map and loader. Shared by the runtime and its engine.
@@ -155,6 +169,28 @@ impl Modules {
     /// only after every earlier ordered root.
     pub fn drive(&self, engine: &mut Engine) -> Vec<Finished> {
         let _ = engine.run_jobs();
+        self.load(engine);
+        // What scripts made themselves is there at once. (Each can only name what was there
+        // before it, so this ends.)
+        loop {
+            let blobs = std::mem::take(&mut self.inner.borrow_mut().blobs);
+            if blobs.is_empty() {
+                break;
+            }
+            for url in blobs {
+                let source = match engine.call("__oxide_blobText", &[Value::from(url.as_str())]) {
+                    Ok(Value::Str(s)) => Ok(s.into()),
+                    _ => Err("no such object".to_string()),
+                };
+                self.arrived(&url, source, engine);
+            }
+            self.load(engine);
+        }
+        self.finished()
+    }
+
+    /// Loads every waiting root's graph as far as the map allows.
+    fn load(&self, engine: &mut Engine) {
         let count = self.inner.borrow().roots.len();
         for i in 0..count {
             let (url, module) = {
@@ -182,8 +218,7 @@ impl Modules {
                         }
                         Some(Entry::Fetching) => continue,
                         None => {
-                            inner.map.insert(key.clone(), Entry::Fetching);
-                            natives::with(|st| st.requests.push(HostRequest::LoadModule { url: key }));
+                            inner.request(&key);
                             continue;
                         }
                     }
@@ -199,7 +234,10 @@ impl Modules {
             };
             self.inner.borrow_mut().roots[i].state = state;
         }
+    }
 
+    /// Takes the roots that can run now.
+    fn finished(&self) -> Vec<Finished> {
         let mut out = Vec::new();
         let mut inner = self.inner.borrow_mut();
         let mut blocked = false;
@@ -295,7 +333,7 @@ impl Modules {
 
     fn import(&self, cx: &mut Cx, from: &str, spec: &str) -> Result<Module, String> {
         let url = self.locate(from, spec, cx)?;
-        if !matches!(url.scheme(), "http" | "https" | "data") {
+        if !matches!(url.scheme(), "http" | "https" | "data" | "blob") {
             return Err(format!("Unsupported module URL scheme: {url}"));
         }
         let key = url.to_string();
@@ -305,8 +343,7 @@ impl Modules {
             Some(Entry::Failed(e)) => return Err(e.clone()),
             Some(Entry::Fetching) => {}
             None => {
-                inner.map.insert(key.clone(), Entry::Fetching);
-                natives::with(|st| st.requests.push(HostRequest::LoadModule { url: key.clone() }));
+                inner.request(&key);
             }
         }
         inner.missing += 1;

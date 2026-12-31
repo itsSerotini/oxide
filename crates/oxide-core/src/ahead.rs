@@ -40,7 +40,9 @@ pub(crate) fn hints(doc: &Document, base: &Url, media: &oxide_css::media::MediaC
                 "style" => Hint::Get(url, Destination::Style),
                 "font" => Hint::Get(url, Destination::Font),
                 // One of several is chosen once the page is laid out.
-                "image" if !cors && e.attr("imagesrcset").is_none() => Hint::Get(url, Destination::Image),
+                "image" if !cors && e.attr("imagesrcset").is_none() && e.attr("referrerpolicy").is_none() => {
+                    Hint::Get(url, Destination::Image)
+                }
                 _ => continue,
             }
         } else if is("modulepreload") {
@@ -89,6 +91,7 @@ mod tests {
             "<link rel=preconnect href=https://a.example/x crossorigin><link rel='DNS-Prefetch' href=//b.example>
              <link rel=preload as=script href=s.js><link rel=preload as=script href=s.js><link rel=preload as=font crossorigin href=f.woff2>
              <link rel=preload as=style media=print href=p.css><link rel=preload as=image imagesrcset='a 1x, b 2x' href=a>
+             <link rel=preload as=image referrerpolicy=no-referrer href=i>
              <link rel=preload as=fetch href=d.json><link rel=preload as=script href='data:text/javascript,1'><link rel=preconnect href='file:///c:/x'>
              <link rel=modulepreload href=m.js><link rel=preconnect><link rel=stylesheet href=s.css>",
         );

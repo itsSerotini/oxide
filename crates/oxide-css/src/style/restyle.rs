@@ -77,6 +77,8 @@ impl Subject {
             Subject::Attr(a.name.clone())
         } else if let Some(tag) = &c.tag {
             Subject::Tag(tag.clone())
+        } else if c.pseudos.iter().any(|p| matches!(p, Pseudo::Part(_))) {
+            Subject::Attr("part".into())
         } else {
             Subject::Any
         }
@@ -176,7 +178,7 @@ impl Features {
                 && let Some(how) = i.checked_sub(1).map(|j| s.combinators[j])
             {
                 reach = reach.max(match how {
-                    Combinator::Descendant | Combinator::Child => Reach::Inside,
+                    Combinator::Descendant | Combinator::Child | Combinator::Part => Reach::Inside,
                     Combinator::NextSibling | Combinator::SubsequentSibling => Reach::Siblings,
                     Combinator::Slotted => Reach::Anywhere,
                 });
@@ -268,8 +270,9 @@ impl Features {
                     self.note(Key::Tree, reach, subject, Some(has));
                     l.iter().for_each(|s| self.add(s, reach, subject, Some(has)));
                 }
+                Pseudo::Part(_) => attrs(&["exportparts"], Reach::Inside),
                 // These never change for an element that stays where it is.
-                Pseudo::Root | Pseudo::Host(None) | Pseudo::Anchor | Pseudo::Scope | Pseudo::Never => {}
+                Pseudo::Root | Pseudo::Host(None) | Pseudo::Anchor | Pseudo::Scope | Pseudo::Nest | Pseudo::Never => {}
             }
         }
     }
@@ -621,7 +624,7 @@ impl Restyler {
             self.queries = Some((old.sheets.clone(), old.shadow.clone(), Asked::by(&old.sheets, &old.shadow)));
         }
         let asked = &self.queries.as_ref().expect("just made").2;
-        let root_font_size = doc.document_element().and_then(|r| old.get(r)).map_or(16.0, |s| s.font_size);
+        let root_font_size = doc.document_element().and_then(|r| old.get(r)).map_or(16.0, |s| s.rem());
         // (A `style` attribute can have the units too.)
         let inline = |n: NodeId| {
             doc.descendants(n).any(|n| doc.element(n).and_then(|e| e.attr("style")).is_some_and(crate::dependence::mentions_container_unit))
@@ -903,6 +906,11 @@ fn old_doc_or<'a>(new: &'a Document, old: &'a Document, n: NodeId) -> &'a Docume
     if n.index() < old.len() { old } else { new }
 }
 
+/// Whether `n` can be styled by rules of the trees around its own.
+fn is_part(doc: &Document, n: NodeId) -> bool {
+    doc.element(n).is_some_and(|e| e.attr("part").is_some())
+}
+
 /// A shadow tree's sheets style what is in it, its host, and what is slotted into it.
 fn mark_shadow_sheet_changes(m: &mut Marker<'_>, old: &ShadowSheets, new: &ShadowSheets) {
     if same_shadow_sheets(old, new) {
@@ -916,7 +924,16 @@ fn mark_shadow_sheet_changes(m: &mut Marker<'_>, old: &ShadowSheets, new: &Shado
             continue;
         }
         let Some(host) = doc.shadow_host(*root) else { continue };
-        let all: Vec<NodeId> = std::iter::once(host).chain(doc.children(host)).chain(doc.descendants(*root)).collect();
+        let mut all: Vec<NodeId> = std::iter::once(host).chain(doc.children(host)).chain(doc.descendants(*root)).collect();
+        // (And what the hosts in it show of theirs.)
+        m.inside(*root, |n| all.extend(is_part(doc, n).then_some(n)));
+        // (And into the slots that are given to it.)
+        let mut given: Vec<NodeId> = doc.children(host).collect();
+        while let Some(n) = given.pop() {
+            let nodes = doc.assigned_nodes(n);
+            all.extend(&nodes);
+            given.extend(nodes);
+        }
         m.work += all.len();
         all.into_iter().filter(|&n| doc.element(n).is_some()).for_each(|n| m.mark(n, SELF));
     }
@@ -924,19 +941,17 @@ fn mark_shadow_sheet_changes(m: &mut Marker<'_>, old: &ShadowSheets, new: &Shado
 
 /// Marks the elements that rules of these sheets match in `doc`.
 fn mark_matches(m: &mut Marker<'_>, sheets: &[&Stylesheet], doc: &Document, ctx: &StyleContext) {
-    let indexes = PSEUDOS.map(|pseudo| {
-        let mut index = RuleIndex { pseudo, ..Default::default() };
-        let mut order = 0;
-        for s in sheets.iter().filter(|s| s.applies(&ctx.media)) {
-            index.add_sheet(s, Origin::Author, ctx, &mut order);
-        }
-        index
-    });
+    let mut indexes = PSEUDOS.map(RuleIndex::of);
+    let mut to = Indexing::new(&mut indexes, ctx);
+    sheets.iter().filter(|s| s.applies(&ctx.media)).for_each(|s| to.add_sheet(s, Origin::Author));
     if indexes.iter().all(|i| i.count == 0) {
         return;
     }
-    // (These sheets don't reach into shadow trees.)
-    let all: Vec<NodeId> = doc.descendants(Document::ROOT).collect();
+    // (These sheets reach only parts in shadow trees.)
+    let mut all: Vec<NodeId> = doc.descendants(Document::ROOT).collect();
+    for root in doc.shadow_hosts().filter_map(|h| doc.shadow_root(h)) {
+        all.extend(doc.descendants(root).filter(|n| is_part(doc, *n)));
+    }
     let hit = |n: &NodeId| {
         let mut found = SmallVec::new();
         indexes.iter().any(|i| {
@@ -955,9 +970,12 @@ fn inherited_differs(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         || a.pointer_events != b.pointer_events
         || a.user_select != b.user_select
         || a.fill != b.fill
+        || a.text_look != b.text_look
+        || a.font_absolute != b.font_absolute
         || a.cursor != b.cursor
         || a.color != b.color
         || a.color_scheme != b.color_scheme
+        || a.zoom != b.zoom
         || a.dark != b.dark
         || a.font_family != b.font_family
         || a.font_size != b.font_size
@@ -969,7 +987,10 @@ fn inherited_differs(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         || a.text_indent != b.text_indent
         || a.white_space != b.white_space
         || a.overflow_wrap != b.overflow_wrap
+        || a.wrap_anywhere != b.wrap_anywhere
+        || a.text_balance != b.text_balance
         || a.word_break_all != b.word_break_all
+        || a.letters != b.letters
         || a.letter_spacing != b.letter_spacing
         || a.word_spacing != b.word_spacing
         || a.list_style_type != b.list_style_type
@@ -1037,7 +1058,7 @@ fn cascade_levels(
     let initial = index.initial(ctx);
     let old = from.map(|(_, old)| old);
     let mark_of = |n: NodeId| from.map_or(ALL, |(marks, _)| marks[n.index()]);
-    let mut root_font_size = doc.document_element().and_then(|r| old?.get(r)).map_or(16.0, |s| s.font_size);
+    let mut root_font_size = doc.document_element().and_then(|r| old?.get(r)).map_or(16.0, |s| s.rem());
     let mut level: Vec<Todo> = Vec::new();
     let mut next: Vec<Todo> = Vec::new();
     let mut count = 0;
@@ -1083,7 +1104,7 @@ fn cascade_levels(
                 match new {
                     Some(mut new) => {
                         if doc.node(t.id).parent == Some(Document::ROOT) && new.own.font_size != root_font_size {
-                            root_font_size = new.own.font_size;
+                            root_font_size = new.own.rem();
                             if from.is_some() {
                                 return None;
                             }
@@ -1115,7 +1136,7 @@ fn cascade_levels(
                             children = match was {
                                 None => Children::Everything,
                                 Some(o) if Arc::ptr_eq(o, &new) => Children::Marked,
-                                Some(o) if inherited_differs(o, &new) || holds_items(o) != holds_items(&new) => Children::All,
+                                Some(o) if inherited_differs(o, &new) || o.holds_items != new.holds_items => Children::All,
                                 Some(_) => Children::Inheriting,
                             };
                         }
@@ -1151,11 +1172,6 @@ fn cascade_levels(
         std::mem::swap(&mut level, &mut next);
     }
     Some(count)
-}
-
-/// Whether it makes blocks of its children.
-fn holds_items(s: &ComputedStyle) -> bool {
-    matches!(s.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)
 }
 
 /// The first difference between two sets of styles for `doc`.
@@ -1224,7 +1240,20 @@ mod tests {
             .map(|_| match r.below(16) {
                 0..8 => ("class", format!("{} {}", r.pick(CLASSES), r.pick(CLASSES))),
                 8 => ("id", r.pick(&["i", "j"]).to_string()),
-                9 => ("style", r.pick(&["color: red", "--v: 9px", "display: flex", "font-size: 30px", "display: inherit", ""]).to_string()),
+                9 => (
+                    "style",
+                    r.pick(&[
+                        "color: red",
+                        "--v: 9px",
+                        "display: flex",
+                        "display: contents",
+                        "font-size: 30px",
+                        "zoom: 2",
+                        "display: inherit",
+                        "",
+                    ])
+                    .to_string(),
+                ),
                 10 => (
                     r.pick(&[
                         "disabled", "checked", "selected", "required", "readonly", "open", "href", "popover", "inert", "multiple", "min",
@@ -1235,6 +1264,7 @@ mod tests {
                 12 => ("data-x", r.pick(&["1", "2"]).to_string()),
                 13 => ("dir", r.pick(&["rtl", "ltr"]).to_string()),
                 14 => (r.pick(&["cellpadding", "border", "width", "align"]), r.pick(&["3", "center"]).to_string()),
+                _ if r.below(2) == 0 => (r.pick(&["part", "part", "exportparts"]), r.pick(&["p", "q", "p q", "p, q", "p: q"]).to_string()),
                 _ => (r.pick(&["slot", "name"]), r.pick(&["s", "t"]).to_string()),
             })
             .collect()
@@ -1306,15 +1336,17 @@ mod tests {
         let mut s = String::new();
         for _ in 0..1 + r.below(6) {
             let selector = match r.below(6) {
-                0 if shadow => {
-                    r.pick(&[":host", ":host(.a)", ":host(:hover) .b", ":host .c", "::slotted(.a)", ".a::slotted(*)", "slot"]).to_string()
-                }
+                0 if shadow => r
+                    .pick(&[":host", ":host(.a)", ":host(:hover) .b", ":host .c", "::slotted(.a)", ".a::slotted(*)", "slot", "::part(p)"])
+                    .to_string(),
+                1 => selector(r, 0) + r.pick(&["::part(p)", "::part(q)", "::part(p q)", "::part(p):hover", "::part(q)::before"]),
                 _ => selector(r, 0) + r.pick(&["", "", "", "::before", "::after", "::backdrop"]),
             };
             let value = r.below(30);
             let body = match r.below(14) {
                 0 => format!("color: rgb({value}, 0, 0)"),
                 1 => format!("width: {value}px"),
+                2 if r.below(4) == 0 => "zoom: 150%".into(),
                 2 => format!("font-size: {value}px"),
                 3 => "width: 2em; font-size: 110%".into(),
                 4 => format!("--v: {value}px"),
@@ -1372,7 +1404,8 @@ mod tests {
                 }
             }
             6..8 => {
-                let name = r.pick(&["class", "id", "style", "disabled", "slot", "name", "lang", "cellpadding", "open"]);
+                let name =
+                    r.pick(&["class", "id", "style", "disabled", "slot", "name", "lang", "cellpadding", "open", "part", "exportparts"]);
                 doc.remove_attr(n, name);
             }
             8..11 => {

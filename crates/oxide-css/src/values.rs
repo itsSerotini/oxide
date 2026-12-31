@@ -45,6 +45,7 @@ pub struct LengthPercentage {
 pub const MAX_LENGTH: f32 = 33_554_428.0;
 
 /// `v` as a length that layout can count with.
+#[inline]
 pub fn clamp_length(v: f32) -> f32 {
     if v.is_nan() { 0.0 } else { v.clamp(-MAX_LENGTH, MAX_LENGTH) }
 }
@@ -63,6 +64,7 @@ impl LengthPercentage {
         Self { px, percent: 0.0 }
     }
 
+    #[inline]
     pub fn resolve(self, reference: f32) -> f32 {
         clamp_length(self.px + self.percent * reference / 100.0)
     }
@@ -82,12 +84,14 @@ impl std::fmt::Display for LengthPercentage {
     }
 }
 
-/// `min-content`, `max-content` and `fit-content`: a size found from what is in the box.
+/// `min-content`, `max-content` and `fit-content`: a size found from what is in the box. And
+/// `stretch`, which many pages write `-webkit-fill-available`: all the room there is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContentSize {
     Min,
     Max,
     Fit,
+    Fill,
 }
 
 /// `auto | <length-percentage>`, and for `width` and `height` the content sizes.
@@ -102,10 +106,12 @@ pub enum LengthPercentageAuto {
 impl LengthPercentageAuto {
     pub const ZERO: Self = Self::Lp(LengthPercentage::ZERO);
 
+    #[inline]
     pub fn is_auto(self) -> bool {
         matches!(self, Self::Auto)
     }
 
+    #[inline]
     pub fn lp(self) -> Option<LengthPercentage> {
         match self {
             Self::Auto | Self::Content(_) => None,
@@ -120,6 +126,7 @@ impl std::fmt::Display for LengthPercentageAuto {
             Self::Content(ContentSize::Min) => f.write_str("min-content"),
             Self::Content(ContentSize::Max) => f.write_str("max-content"),
             Self::Content(ContentSize::Fit) => f.write_str("fit-content"),
+            Self::Content(ContentSize::Fill) => f.write_str("stretch"),
             Self::Auto => f.write_str("auto"),
             Self::Lp(l) => l.fmt(f),
         }
@@ -136,6 +143,10 @@ pub struct LengthContext {
     /// Of the nearest containers that have one, for `cqw` and `cqh`.
     pub container_width: f32,
     pub container_height: f32,
+    /// `zoom`: how much longer all but `em` is. (The font size has it already.)
+    pub zoom: f32,
+    /// How wide a "0" is, of an `em`. Layout, which knows the fonts, does widths over.
+    pub ch: f32,
 }
 
 impl LengthContext {
@@ -148,6 +159,8 @@ impl LengthContext {
             viewport_height: viewport.1,
             container_width: viewport.0,
             container_height: viewport.1,
+            zoom: 1.0,
+            ch: 0.5,
         }
     }
 }
@@ -170,15 +183,16 @@ pub fn keyword(v: &[CV]) -> Option<String> {
 pub fn number(v: &[CV]) -> Option<f32> {
     match single(v)? {
         CV::Token(Token::Number(n)) => Some(*n),
-        CV::Function { name, args } if name == "calc" => match calc(args, None)? {
-            Calc { px, percent, number, has_length: false, .. } if px == 0.0 && percent == 0.0 => Some(number),
-            _ => None,
-        },
+        CV::Function { name, args } => math_number(name, args, None),
         _ => None,
     }
 }
 
 fn unit_to_px(n: f32, unit: &str, ctx: Option<&LengthContext>) -> Option<f32> {
+    let n = match ctx {
+        Some(c) if c.zoom != 1.0 && !matches!(unit, "em" | "ex" | "ch" | "cap" | "lh") => n * c.zoom,
+        _ => n,
+    };
     Some(clamp_length(match unit {
         "px" => n,
         "pt" => n * 96.0 / 72.0,
@@ -193,7 +207,7 @@ fn unit_to_px(n: f32, unit: &str, ctx: Option<&LengthContext>) -> Option<f32> {
                 "em" => n * c.font_size,
                 "rem" => n * c.root_font_size,
                 "ex" => n * c.font_size * 0.5,
-                "ch" => n * c.font_size * 0.5,
+                "ch" => n * c.font_size * c.ch,
                 "cap" => n * c.font_size * 0.7,
                 "lh" => n * c.font_size * 1.2,
                 "cqw" | "cqi" => n * c.container_width / 100.0,
@@ -252,6 +266,16 @@ impl Calc {
         Calc { number: n, ..Default::default() }
     }
 
+    /// How long, how far turned or how much.
+    fn value(self) -> f32 {
+        if self.has_length { self.px } else { self.number }
+    }
+
+    /// `v` of the same kind.
+    fn with(self, v: f32) -> Self {
+        if self.has_length { Calc { px: v, has_length: true, angle: self.angle, ..Default::default() } } else { Calc::num(v) }
+    }
+
     fn is_number(self) -> bool {
         !self.has_length && self.px == 0.0 && self.percent == 0.0
     }
@@ -296,6 +320,11 @@ fn calc_term(v: &CV, ctx: Option<&LengthContext>) -> Option<Calc> {
     })
 }
 
+/// Something whose value is known before layout.
+fn one(c: Calc) -> Option<Calc> {
+    (c.percent == 0.0).then_some(c)
+}
+
 fn math_fn(name: &str, args: &[CV], ctx: Option<&LengthContext>) -> Option<Calc> {
     let parts = || args.split(|c| matches!(c, CV::Token(Token::Comma))).map(|p| calc(p, ctx));
     match name {
@@ -323,7 +352,70 @@ fn math_fn(name: &str, args: &[CV], ctx: Option<&LengthContext>) -> Option<Calc>
             }
             let key = |c: Calc| if c.has_length { c.px } else { c.number };
             let v = key(val).min(key(hi)).max(key(lo));
-            Some(if val.has_length { Calc { px: v, has_length: true, angle: val.angle, ..Default::default() } } else { Calc::num(v) })
+            Some(val.with(v))
+        }
+        "abs" | "sign" | "sqrt" | "exp" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" => {
+            let c = one(calc(args, ctx)?)?;
+            let (x, angle) = (c.value(), Calc { has_length: true, angle: true, ..Default::default() });
+            // Angles are kept in degrees; a number is one in radians.
+            let turn = if c.angle { x.to_radians() } else { x };
+            Some(match name {
+                "abs" => c.with(x.abs()),
+                "sign" => Calc::num(if x == 0.0 { 0.0 } else { x.signum() }),
+                _ if c.has_length && !c.angle => return None,
+                "sin" => Calc::num(turn.sin()),
+                "cos" => Calc::num(turn.cos()),
+                "tan" => Calc::num(turn.tan()),
+                _ if c.angle => return None,
+                "sqrt" => Calc::num(x.sqrt()),
+                "exp" => Calc::num(x.exp()),
+                "asin" => angle.with(x.asin().to_degrees()),
+                "acos" => angle.with(x.acos().to_degrees()),
+                _ => angle.with(x.atan().to_degrees()),
+            })
+            .filter(|c| c.value().is_finite())
+        }
+        "pow" | "atan2" | "mod" | "rem" | "hypot" | "log" => {
+            let vals = parts().map(|c| c.and_then(one)).collect::<Option<Vec<Calc>>>()?;
+            let first = *vals.first()?;
+            if vals.iter().any(|v| (v.has_length, v.angle) != (first.has_length, first.angle)) {
+                return None;
+            }
+            let v: Vec<f32> = vals.iter().map(|v| v.value()).collect();
+            Some(match (name, &v[..]) {
+                ("pow", [a, b]) if !first.has_length => Calc::num(a.powf(*b)),
+                ("log", [a]) if !first.has_length => Calc::num(a.ln()),
+                ("log", [a, b]) if !first.has_length => Calc::num(a.log(*b)),
+                ("atan2", [a, b]) => Calc { px: a.atan2(*b).to_degrees(), has_length: true, angle: true, ..Default::default() },
+                ("mod", [a, b]) => first.with(a - b * (a / b).floor()),
+                ("rem", [a, b]) => first.with(a % b),
+                ("hypot", v) => first.with(v.iter().map(|x| x * x).sum::<f32>().sqrt()),
+                _ => return None,
+            })
+            .filter(|c| c.value().is_finite())
+        }
+        "round" => {
+            let mut args = args;
+            let way = args.iter().position(|c| matches!(c, CV::Token(Token::Comma))).and_then(|i| {
+                let way = keyword(&args[..i]).filter(|w| matches!(&**w, "nearest" | "up" | "down" | "to-zero"))?;
+                args = &args[i + 1..];
+                Some(way)
+            });
+            let vals =
+                args.split(|c| matches!(c, CV::Token(Token::Comma))).map(|p| calc(p, ctx).and_then(one)).collect::<Option<Vec<Calc>>>()?;
+            let (a, step) = match vals[..] {
+                [a] if a.is_number() => (a, 1.0),
+                [a, b] if (a.has_length, a.angle) == (b.has_length, b.angle) => (a, b.value()),
+                _ => return None,
+            };
+            let n = a.value() / step;
+            let n = match way.as_deref() {
+                Some("up") => n.ceil(),
+                Some("down") => n.floor(),
+                Some("to-zero") => n.trunc(),
+                _ => (n + 0.5).floor(),
+            };
+            Some(a.with(n * step)).filter(|c| c.value().is_finite())
         }
         _ => None,
     }
@@ -449,11 +541,17 @@ pub fn color_from(c: &CV) -> Option<ColorValue> {
                 "transparent" => Some(ColorValue::Rgba(Rgba::TRANSPARENT)),
                 // System colours, light-scheme values.
                 "canvas" | "field" => Some(ColorValue::Rgba(Rgba::WHITE)),
-                "canvastext" | "fieldtext" | "buttontext" => Some(ColorValue::Rgba(Rgba::BLACK)),
+                "canvastext" | "fieldtext" | "buttontext" | "marktext" | "selecteditemtext" => Some(ColorValue::Rgba(Rgba::BLACK)),
                 "linktext" => Some(ColorValue::Rgba(Rgba::rgb(0x0000ee))),
                 "visitedtext" => Some(ColorValue::Rgba(Rgba::rgb(0x551a8b))),
                 "graytext" => Some(ColorValue::Rgba(Rgba::rgb(0x808080))),
                 "buttonface" => Some(ColorValue::Rgba(Rgba::rgb(0xefefef))),
+                "buttonborder" => Some(ColorValue::Rgba(Rgba::rgb(0x767676))),
+                "mark" => Some(ColorValue::Rgba(Rgba::rgb(0xffff00))),
+                "highlighttext" => Some(ColorValue::Rgba(Rgba::WHITE)),
+                "activetext" => Some(ColorValue::Rgba(Rgba::rgb(0xff0000))),
+                "-webkit-link" => Some(ColorValue::Rgba(Rgba::rgb(0x0000ee))),
+                "-webkit-focus-ring-color" | "accentcolor" | "selecteditem" => Some(ColorValue::Rgba(Rgba::rgb(0xd96b43))),
                 "highlight" => Some(ColorValue::Rgba(Rgba::rgb(0x3390ff))),
                 _ => named(&n).map(|h| ColorValue::Rgba(Rgba::rgb(h))),
             }
@@ -765,6 +863,8 @@ mod tests {
         viewport_height: 500.0,
         container_width: 1000.0,
         container_height: 500.0,
+        zoom: 1.0,
+        ch: 0.5,
     };
 
     fn c(s: &str) -> Option<Rgba> {

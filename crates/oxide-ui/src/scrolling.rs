@@ -385,7 +385,7 @@ mod tests {
 
     fn space(node: u32, y: f32, h: f32, max: (f32, f32), parent: Option<usize>, user: bool) -> Space {
         let kind = SpaceKind::Scroll { user: (user, user) };
-        Space { node: Some(NodeId(node)), kind, clip: R::new(0.0, y, 100.0, h), max, scale: (1.0, 1.0), parent }
+        Space { node: Some(NodeId(node)), kind, clip: R::new(0.0, y, 100.0, h), round: [0.0; 4], max, scale: (1.0, 1.0), parent }
     }
 
     fn two(user: bool) -> Geometry {

@@ -5,7 +5,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
+use oxide_css::ComputedStyle;
 use oxide_css::animate::Composited;
+use oxide_css::look::{Fade, Filtered, LineStyle, Shape};
 use oxide_css::paint::{ImageSource, Shadow};
 use oxide_css::style::{BgRepeat, BgSize, ObjectFit};
 use oxide_css::transform::{Affine, Transform};
@@ -123,6 +125,11 @@ impl Xf {
                 *rect = self.rect(*rect);
                 *radius = radius.map(|r| r * s);
             }
+            PaintItem::Behind { rect, radius, filter, .. } => {
+                *rect = self.rect(*rect);
+                *radius = radius.map(|r| r * s);
+                Arc::make_mut(filter).blur *= s;
+            }
             PaintItem::Border { rect, paint } => {
                 *rect = self.rect(*rect);
                 paint.widths = paint.widths.map(|w| w * s);
@@ -134,7 +141,16 @@ impl Xf {
                 *radius = radius.map(|r| r * s);
                 *blur *= s;
             }
-            PaintItem::Text { x, y, width, font, baseline, .. } => {
+            PaintItem::Text { x, y, width, font, baseline, look, .. } => {
+                if let Some(look) = look {
+                    let l = Arc::make_mut(look);
+                    for g in &mut l.shadows {
+                        (g.x, g.y, g.blur) = (g.x * self.sx, g.y * self.sy, g.blur * s);
+                    }
+                    if let Some(f) = &mut l.fill {
+                        f.0 = self.rect(f.0);
+                    }
+                }
                 *x = *x * self.sx + self.tx;
                 *y = *y * self.sy + self.ty;
                 *width *= self.sx.abs();
@@ -211,6 +227,152 @@ pub struct BorderPaint {
     pub widths: [f32; 4],
     pub colors: [Rgba; 4],
     pub radius: Radii,
+    /// What each side is drawn with. A wavy one is only a line of text.
+    pub lines: [LineStyle; 4],
+}
+
+impl BorderPaint {
+    /// The same on each side.
+    pub fn plain(width: f32, color: Rgba, radius: Radii) -> Self {
+        Self { widths: [width; 4], colors: [color; 4], radius, lines: [LineStyle::Solid; 4] }
+    }
+}
+
+/// The lines at a run of text (`text-decoration`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Deco {
+    /// `DECORATION_…` bits.
+    pub lines: u8,
+    pub color: Rgba,
+    pub style: LineStyle,
+    /// In px, or [`Deco::BY_FONT`].
+    pub width: f32,
+    /// How far an underline is from the baseline, or [`Deco::BY_FONT`].
+    pub offset: f32,
+}
+
+impl Deco {
+    pub const NONE: Self =
+        Self { lines: 0, color: Rgba::TRANSPARENT, style: LineStyle::Solid, width: Self::BY_FONT, offset: Self::BY_FONT };
+    /// (No length is that long. Every word has one of these: they are kept small.)
+    const BY_FONT: f32 = f32::INFINITY;
+
+    pub(crate) fn of(s: &ComputedStyle) -> Self {
+        let px = |l: Option<LP>| l.map_or(Self::BY_FONT, |l| l.resolve(s.font_size));
+        Self {
+            lines: s.text_decoration_line,
+            color: s.resolve_color(s.text_decoration_color),
+            style: s.look.line_style,
+            width: px(s.look.line_width),
+            offset: px(s.text_look.underline_offset),
+        }
+    }
+
+    /// Paints the lines of a run that starts at `x`, `width` wide.
+    fn paint(&self, x: f32, base: f32, width: f32, size: f32, opacity: f32, out: &mut Vec<PaintItem>) {
+        use oxide_css::style::{DECORATION_LINE_THROUGH, DECORATION_OVERLINE, DECORATION_UNDERLINE};
+        let or = |l: f32, by_font: f32| if l == Self::BY_FONT { by_font } else { l };
+        let t = or(self.width, size / 14.0).max(1.0);
+        let color = fade(self.color, opacity);
+        let under = or(self.offset, size * 0.12);
+        for (bit, dy) in
+            [(DECORATION_UNDERLINE, under), (DECORATION_OVERLINE, -size * 0.9), (DECORATION_LINE_THROUGH, -size * 0.3 - (t - 1.0) / 2.0)]
+        {
+            if self.lines & bit == 0 {
+                continue;
+            }
+            let y = (base + dy).round();
+            let mut line = |y: f32, h: f32| {
+                let rect = Rect::new(x, y, width, h);
+                out.push(match self.style {
+                    LineStyle::Solid | LineStyle::Double => PaintItem::Rect { rect, color, radius: [0.0; 4] },
+                    style => {
+                        let clear = Rgba::TRANSPARENT;
+                        let paint = BorderPaint {
+                            widths: [h, 0.0, 0.0, 0.0],
+                            colors: [color, clear, clear, clear],
+                            radius: [0.0; 4],
+                            lines: [style; 4],
+                        };
+                        PaintItem::Border { rect, paint }
+                    }
+                });
+            };
+            line(y, t);
+            if self.style == LineStyle::Double {
+                line(y + 2.0 * t, t);
+            }
+        }
+    }
+}
+
+/// What a run of text has that most don't.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TextPaint {
+    /// Behind it; the first is on top.
+    pub shadows: Vec<Glow>,
+    /// It shows this, placed in that box, wherever its own colour lets it (`background-clip:
+    /// text`), and how opaque.
+    pub fill: Option<(Rect, Arc<Layer>, f32)>,
+}
+
+/// A shadow of text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Glow {
+    pub x: f32,
+    pub y: f32,
+    pub blur: f32,
+    pub color: Rgba,
+}
+
+impl TextPaint {
+    pub(crate) fn of(s: &ComputedStyle, opacity: f32) -> Option<Arc<Self>> {
+        if s.text_look.shadows.is_empty() {
+            return None;
+        }
+        let glow = |g: &Shadow| Glow { x: g.x, y: g.y, blur: g.blur, color: fade(s.resolve_color(g.color), opacity) };
+        let shadows: Vec<Glow> = s.text_look.shadows.iter().take(MAX_GLOWS).map(glow).filter(|g| g.color.a > 0).collect();
+        (!shadows.is_empty()).then(|| Arc::new(Self { shadows, fill: None }))
+    }
+
+    fn fade(&mut self, by: f32) {
+        self.shadows.iter_mut().for_each(|g| g.color = fade(g.color, by));
+        if let Some(f) = &mut self.fill {
+            f.2 *= by;
+        }
+    }
+}
+
+/// Most shadows of a run of text that are painted.
+const MAX_GLOWS: usize = 16;
+
+/// What cuts a box off, with all that is in it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cutting {
+    /// `clip-path`.
+    Shape(Arc<Shape>),
+    /// `clip`: where its top, right, bottom and left are, from the corner of the box.
+    Sides([Option<f32>; 4]),
+}
+
+impl Cutting {
+    /// What is left of a box at `r`.
+    fn of(&self, r: Rect) -> (Rect, Radii) {
+        match self {
+            Cutting::Shape(s) => {
+                let ([x, y, w, h], radii) = s.cut((r.w, r.h));
+                let most = w.min(h) / 2.0;
+                (Rect::new(r.x + x, r.y + y, w, h), radii.map(|v| v.min(most)))
+            }
+            Cutting::Sides([t, rt, b, l]) => {
+                // (A side that isn't said is as far as anything goes.)
+                let far = 1e6;
+                let (x0, y0) = (l.unwrap_or(-far), t.unwrap_or(-far));
+                let (x1, y1) = (rt.unwrap_or(far), b.unwrap_or(far));
+                (Rect::new(r.x + x0, r.y + y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)), [0.0; 4])
+            }
+        }
+    }
 }
 
 /// Where in the page's document a run of text comes from.
@@ -284,8 +446,8 @@ pub enum Item {
         color: Rgba,
         /// Baseline offset from `y`.
         baseline: f32,
-        decoration: u8,
-        decoration_color: Rgba,
+        deco: Deco,
+        look: Option<Arc<TextPaint>>,
         link: Hit,
         source: Option<Source>,
         before: Join,
@@ -298,6 +460,18 @@ pub enum Item {
     Border {
         rect: Rect,
         paint: BorderPaint,
+    },
+    /// A picture behind an inline element, whose border box is `rect`.
+    Layer {
+        rect: Rect,
+        radius: Radii,
+        layer: Arc<Layer>,
+        opacity: f32,
+    },
+    /// What the text after it that is in `rect` is painted in, up to the next of these.
+    Fill {
+        rect: Rect,
+        layer: Arc<Layer>,
     },
     /// An `<img>`; the painter looks up its decoded image by element.
     Image {
@@ -320,9 +494,12 @@ impl Item {
                 *x += dx;
                 *y += dy;
             }
-            Item::Rect { rect, .. } | Item::Border { rect, .. } | Item::Placeholder { rect } | Item::Image { rect, .. } => {
-                *rect = rect.translate(dx, dy)
-            }
+            Item::Rect { rect, .. }
+            | Item::Border { rect, .. }
+            | Item::Layer { rect, .. }
+            | Item::Fill { rect, .. }
+            | Item::Placeholder { rect }
+            | Item::Image { rect, .. } => *rect = rect.translate(dx, dy),
             Item::Field(f) => f.translate(dx, dy),
         }
     }
@@ -408,13 +585,27 @@ pub struct Fragment {
     pub background: Option<Background>,
     pub border: Option<BorderPaint>,
     /// `outline`, drawn outside the border box (offset by `.1`) after the content.
-    pub outline: Option<(BorderPaint, f32)>,
+    pub outline: Option<Box<(BorderPaint, f32)>>,
     /// The first is on top.
     pub layers: Vec<Arc<Layer>>,
+    /// What its text is painted in (`background-clip: text`).
+    pub text_fill: Option<Arc<Layer>>,
+    /// What it is cut off by, with all that is in it.
+    pub shape: Option<Cutting>,
+    /// It is painted apart, and shown through this.
+    pub filter: Option<Arc<Filtered>>,
+    /// What is behind it is seen through this.
+    pub behind: Option<Arc<Filtered>>,
+    /// The gradient that masks it, and its colour.
+    pub fade: Option<(Arc<oxide_css::paint::Gradient>, Rgba)>,
+    /// It is turned away from the user, and isn't seen then.
+    pub away: bool,
+    /// It scrolls without scrollbars.
+    pub no_bars: bool,
     /// `box-shadow`, and its `currentcolor`.
     pub shadows: Option<(Arc<[Shadow]>, Rgba)>,
     /// `transform` and its origin, resolved against the border box when painting.
-    pub transform: Option<(Transform, (LP, LP))>,
+    pub transform: Option<Box<(Transform, (LP, LP))>>,
     /// The painter moves or fades it.
     pub effect: Option<Composited>,
     /// Clip descendants to the padding box (`overflow` other than visible).
@@ -436,10 +627,17 @@ pub struct Fragment {
     pub(crate) shift: u32,
     /// `position: fixed`: stays in place when the page scrolls.
     pub fixed: bool,
+    /// What cuts it off all the same, and what it is stacked in ([`crate::boxes::Attrs`]).
+    pub cut_by: Option<NodeId>,
+    pub stacked_in: Option<NodeId>,
+    /// A box that is only there for what is in it, and doesn't hold sticky boxes.
+    pub loose: bool,
     /// `position: sticky`: how far from each edge of what scrolls it stays (top, right,
     /// bottom, left).
-    pub sticky: Option<[Option<f32>; 4]>,
+    pub sticky: Option<Box<[Option<f32>; 4]>>,
     pub positioned: bool,
+    /// CSS `zoom` (0: none).
+    pub zoom: f32,
     /// `position: absolute | fixed`: out of its parent's flow.
     pub absolute: bool,
     pub z: i32,
@@ -507,9 +705,12 @@ impl Fragment {
             for it in self.items() {
                 match it {
                     Item::Text { x, y, width, font, .. } => add(Rect::new(*x, *y, *width, font.line_height)),
-                    Item::Rect { rect, .. } | Item::Border { rect, .. } | Item::Placeholder { rect } | Item::Image { rect, .. } => {
-                        add(*rect)
-                    }
+                    Item::Rect { rect, .. }
+                    | Item::Border { rect, .. }
+                    | Item::Layer { rect, .. }
+                    | Item::Fill { rect, .. }
+                    | Item::Placeholder { rect }
+                    | Item::Image { rect, .. } => add(*rect),
                     // A text field scrolls by itself.
                     Item::Field(_) => {}
                 }
@@ -519,7 +720,7 @@ impl Fragment {
             add(Rect::new(0.0, 0.0, self.content.0 + pr, self.content.1 + pb));
             for c in self.children().iter().filter(|c| !c.fixed) {
                 let mut r = c.extent();
-                if let Some((t, origin)) = c.transform {
+                if let Some((t, origin)) = c.transform.as_deref().copied() {
                     r = bounds(&about(&t, origin, Rect::new(0.0, 0.0, c.rect.w, c.rect.h)), r);
                 }
                 let mut r = r.translate(c.rect.x + c.rel.0, c.rect.y + c.rel.1);
@@ -588,6 +789,7 @@ pub enum PaintItem {
         font: FontSpec,
         color: Rgba,
         baseline: f32,
+        look: Option<Arc<TextPaint>>,
         /// `None`: it is in no text node (a list's bullets, a text field's value).
         source: Option<Source>,
         before: Join,
@@ -614,6 +816,13 @@ pub enum PaintItem {
         opacity: f32,
         /// How large its own px are.
         scale: (f32, f32),
+    },
+    /// What is painted so far, seen through a filter.
+    Behind {
+        rect: Rect,
+        radius: Radii,
+        filter: Arc<Filtered>,
+        opacity: f32,
     },
     /// An inner box shadow: `around` is painted, but for a blurred hole at `rect`.
     Inset {
@@ -648,12 +857,17 @@ pub enum PaintItem {
 impl PaintItem {
     fn fade(&mut self, by: f32) {
         match self {
-            PaintItem::Rect { color, .. }
-            | PaintItem::Text { color, .. }
-            | PaintItem::Shadow { color, .. }
-            | PaintItem::Inset { color, .. } => *color = fade(*color, by),
+            PaintItem::Text { color, look, .. } => {
+                *color = fade(*color, by);
+                if let Some(look) = look {
+                    Arc::make_mut(look).fade(by);
+                }
+            }
+            PaintItem::Rect { color, .. } | PaintItem::Shadow { color, .. } | PaintItem::Inset { color, .. } => *color = fade(*color, by),
             PaintItem::Border { paint, .. } => paint.colors = paint.colors.map(|c| fade(c, by)),
-            PaintItem::Image { opacity, .. } | PaintItem::BackgroundImage { opacity, .. } => *opacity *= by,
+            PaintItem::Image { opacity, .. } | PaintItem::BackgroundImage { opacity, .. } | PaintItem::Behind { opacity, .. } => {
+                *opacity *= by
+            }
             _ => {}
         }
     }
@@ -667,6 +881,7 @@ impl PaintItem {
             | PaintItem::Border { rect, .. }
             | PaintItem::Placeholder { rect }
             | PaintItem::Image { rect, .. }
+            | PaintItem::Behind { rect, .. }
             | PaintItem::Inset { around: (rect, _), .. }
             | PaintItem::BackgroundImage { rect, .. } => Some(*rect),
             _ => None,
@@ -680,6 +895,7 @@ impl PaintItem {
             | PaintItem::Border { rect, .. }
             | PaintItem::Placeholder { rect }
             | PaintItem::Image { rect, .. }
+            | PaintItem::Behind { rect, .. }
             | PaintItem::Inset { around: (rect, _), .. }
             | PaintItem::BackgroundImage { rect, .. } => Some((rect.y, rect.bottom())),
             PaintItem::Shadow { rect, blur, .. } => Some((rect.y - blur, rect.bottom() + blur)),
@@ -713,6 +929,8 @@ pub struct DisplayList {
     pub fields: Vec<TextField>,
     /// What the painter moves or fades.
     pub effects: Vec<Effect>,
+    /// What these of the spaces are shown through.
+    pub filters: std::collections::HashMap<usize, Arc<Filtered>>,
     /// How large the elements with a `container-type` are.
     pub containers: Vec<(NodeId, (f32, f32))>,
 }
@@ -750,6 +968,7 @@ impl DisplayList {
             .or_else(|| list("link", &self.links, &other.links))
             .or_else(|| list("field", &self.fields, &other.fields))
             .or_else(|| list("effect", &self.effects, &other.effects))
+            .or_else(|| (self.filters != other.filters).then(|| "the filters differ".to_owned()))
             .or_else(|| list("container", &self.containers, &other.containers))
             .or_else(|| list("hit region", &g.hits, &h.hits))
             .or_else(|| list("box", &g.boxes, &h.boxes))
@@ -845,7 +1064,7 @@ const MAX_WORK: usize = 300_000_000;
 /// Most items in a display list.
 const MAX_ITEMS: usize = 4_000_000;
 
-struct Flattener {
+struct Flattener<'f> {
     out: DisplayList,
     geo: Geometry,
     /// Steps taken so far.
@@ -854,14 +1073,22 @@ struct Flattener {
     blocks: u32,
     /// For each space, the innermost turned one that it is in, or is.
     turned: Vec<Option<usize>>,
+    /// Fixed boxes that wait for the element they are stacked in.
+    strays: std::collections::HashMap<NodeId, Vec<Deferred<'f>>>,
+    /// The spaces of elements with a `clip-path`.
+    shaped: std::collections::HashMap<NodeId, usize>,
+    /// The boxes under a mask, by their spaces.
+    masked: std::collections::HashMap<usize, Rect>,
     /// The turned box being painted.
     turn: Option<usize>,
+    /// What text is painted in: a box, and what is in that.
+    fill: Option<(Rect, Arc<Layer>)>,
 }
 
 /// A turned box whose space is still open, and whether one is around that to move it.
 type Turn = (usize, bool);
 
-impl Flattener {
+impl<'f> Flattener<'f> {
     fn region(rect: Rect, node: NodeId, space: Option<usize>, kind: RegionKind) -> Region {
         Region { rect, node, space: space.map(|s| s as u32), kind }
     }
@@ -968,7 +1195,18 @@ impl Flattener {
         let moves = |i: &PaintItem| matches!(i, PaintItem::PushEffect(e) if self.out.effects[*e].of.moves);
         // What moves in it may go anywhere.
         let all = Rect::new(-1e7, -1e7, 2e7, 2e7);
-        self.geo.spaces[turn].clip = if items.iter().any(moves) { all } else { self.reach_since(from) };
+        let mut reach = if items.iter().any(moves) { all } else { self.reach_since(from) };
+        if let Some(f) = self.out.filters.get(&turn)
+            && reach.w < 1e6
+        {
+            let d = f.reach();
+            reach = Rect::new(reach.x - d, reach.y - d, reach.w + 2.0 * d, reach.h + 2.0 * d);
+        }
+        // (Nothing is seen outside of a mask.)
+        if let Some(r) = self.masked.get(&turn) {
+            reach = if reach.w < 1e6 { reach.intersect(r) } else { *r };
+        }
+        self.geo.spaces[turn].clip = reach;
         self.out.items.push(PaintItem::PopSpace);
         if moving {
             self.out.items.push(PaintItem::PopSpace);
@@ -977,7 +1215,7 @@ impl Flattener {
 
     /// Paints a box that stacks its own, up to what [`Self::paint_positioned`] is to paint
     /// in it: that, and where it goes. In a turned box, all of it is painted.
-    fn paint_whole<'f>(&mut self, f: &'f Fragment, at: Place, chain: &[Xf]) -> (Vec<Deferred<'f>>, Mark) {
+    fn paint_whole(&mut self, f: &'f Fragment, at: Place, chain: &[Xf]) -> (Vec<Deferred<'f>>, Mark) {
         let (mut nested, mut content) = (Vec::new(), self.mark());
         let from = self.out.items.len();
         if let Some(turn) = self.paint(f, at, chain, &mut nested, Some(&mut content)) {
@@ -987,6 +1225,13 @@ impl Flattener {
             self.close_from(turn, from);
         }
         (nested, content)
+    }
+
+    /// What was painted since `from` shows its back to the user: it is only measured.
+    fn put_away(&mut self, from: Mark) {
+        let hits = self.geo.hits.split_off(from.hits);
+        self.geo.boxes.extend(hits.into_iter().filter(|r| r.kind == RegionKind::Box));
+        self.out.links.truncate(from.links);
     }
 
     /// Ends a turned box whose first item is after `from`.
@@ -1021,7 +1266,7 @@ impl Flattener {
     /// With `content`, records where this box's own content starts (after its background,
     /// borders and clip): negative z-index descendants are moved there.
     /// Returns the space it made if it is turned: that is still open.
-    fn paint<'f>(
+    fn paint(
         &mut self,
         f: &'f Fragment,
         at: Place,
@@ -1039,14 +1284,20 @@ impl Flattener {
         let (content_size, shift) = (f.scroll_size(), at.shift.wrapping_add(f.shift));
         let x = at.parent.x + f.rect.x + f.rel.0;
         let y = at.parent.y + f.rect.y + f.rel.1;
-        let opacity = at.opacity * f.opacity;
+        let opacity = if f.away { 0.0 } else { at.opacity * f.opacity };
         // Transparent boxes paint nothing, but pages measure them and the pointer hits them.
         let painted = f.visible && opacity > 0.0;
         let r = Rect::new(x, y, f.rect.w, f.rect.h);
         let start = self.mark();
         // This box's transform, about its origin, applied to everything it paints.
-        let turned = f.transform.is_some_and(|(t, _)| !t.is_upright()) || f.effect.is_some_and(|e| e.turns);
-        let mut xf = f.transform.filter(|_| !turned).map(|(t, origin)| Xf::of(&t, origin, r));
+        // (What is seen through a filter is painted apart, like something turned; and so is what
+        // gets narrower but not lower, with the letters in it.)
+        let transform = f.transform.as_deref().copied();
+        let turned = transform.is_some_and(|(t, _)| !t.is_upright() || (t.m[0] - t.m[3]).abs() > 1e-3)
+            || f.effect.is_some_and(|e| e.turns)
+            || f.filter.is_some()
+            || f.fade.is_some();
+        let mut xf = transform.filter(|_| !turned).map(|(t, origin)| Xf::of(&t, origin, r));
         if f.effect.is_some()
             && let Some(e) = self.out.effects.last_mut()
         {
@@ -1058,28 +1309,58 @@ impl Flattener {
         let child_chain: Vec<Xf> = if turned { Vec::new() } else { chain.iter().copied().chain(xf).collect() };
         // Fixed and sticky boxes move on their own when things scroll.
         let mut space = at.space;
-        let moves =
-            if f.fixed { Some(SpaceKind::Fixed) } else { f.sticky.map(|inset| SpaceKind::Sticky { rect: r, within: at.reach, inset }) };
+        let moves = if f.fixed {
+            Some(SpaceKind::Fixed)
+        } else {
+            f.sticky.as_deref().map(|&inset| SpaceKind::Sticky { rect: r, within: at.reach, inset })
+        };
         let moving = moves.is_some();
         if let Some(kind) = moves {
-            space = Some(self.open(Space { node: f.node, kind, clip: r, max: (0.0, 0.0), scale: (1.0, 1.0), parent: at.space }, 0.0));
+            space =
+                Some(self.open(
+                    Space { node: f.node, kind, clip: r, round: [0.0; 4], max: (0.0, 0.0), scale: (1.0, 1.0), parent: at.space },
+                    0.0,
+                ));
             if f.effect.is_some()
                 && let Some(e) = self.out.effects.last_mut()
             {
                 e.space = space;
             }
         }
+        let mask = f.fade.as_ref().and_then(|(g, c)| Fade::of(g, *c, (r.x, r.y), (r.w, r.h)));
+        // (Under all of it, and not a part of what is painted apart. Where something turned
+        // is seen through, what is behind it stays as it is.)
+        if let Some(behind) = f.behind.as_ref().filter(|_| painted && !(turned && transform.is_some())) {
+            let filter = if mask.is_some() { Arc::new(Filtered { fade: mask, ..(**behind).clone() }) } else { behind.clone() };
+            self.out.items.push(PaintItem::Behind { rect: r, radius: f.radius, filter, opacity });
+        }
         let mut turn = None;
         if turned {
-            let to = f.transform.map_or(Affine::IDENTITY, |(t, origin)| about(&t, origin, r));
+            let to = transform.map_or(Affine::IDENTITY, |(t, origin)| about(&t, origin, r));
             let kind = SpaceKind::Turned { to };
-            let i = self.open(Space { node: f.node, kind, clip: r, max: (0.0, 0.0), scale: (1.0, 1.0), parent: space }, 0.0);
+            let i =
+                self.open(Space { node: f.node, kind, clip: r, round: [0.0; 4], max: (0.0, 0.0), scale: (1.0, 1.0), parent: space }, 0.0);
             (space, turn) = (Some(i), Some((i, moving)));
             if f.effect.is_some()
                 && let Some(e) = self.out.effects.last_mut()
             {
                 e.turn = Some(i);
             }
+            let fade = mask;
+            if fade.is_some() {
+                let own = f.filter.as_ref().map_or(Filtered::NOTHING, |f| (**f).clone());
+                self.out.filters.insert(i, Arc::new(Filtered { fade, ..own }));
+                self.masked.insert(i, r);
+            } else if let Some(filter) = &f.filter {
+                self.out.filters.insert(i, filter.clone());
+            }
+        }
+        if let Some(shape) = &f.shape {
+            let (clip, round) = shape.of(r);
+            space = Some(
+                self.open(Space { node: None, kind: SpaceKind::Clip, clip, round, max: (0.0, 0.0), scale: (1.0, 1.0), parent: space }, 0.0),
+            );
+            self.shaped.extend(f.node.zip(space));
         }
         if painted {
             // The first shadow is on top.
@@ -1133,7 +1414,13 @@ impl Flattener {
             } else {
                 self.geo.boxes.push(Self::region(r, n, space, RegionKind::Box));
             }
-            if f.border_widths != [0.0; 4] || f.positioned || content_size.0 > r.w || content_size.1 > r.h || f.contains_absolute || f.fixed
+            if f.border_widths != [0.0; 4]
+                || f.positioned
+                || content_size.0 > r.w
+                || content_size.1 > r.h
+                || f.contains_absolute
+                || f.fixed
+                || f.zoom != 0.0
             {
                 self.geo.metrics.push((
                     n,
@@ -1142,6 +1429,7 @@ impl Flattener {
                         content: content_size,
                         positioned: f.positioned || f.contains_absolute,
                         fixed: f.fixed,
+                        zoom: f.zoom,
                     },
                 ));
             }
@@ -1150,20 +1438,34 @@ impl Flattener {
             let kind = f.scrolls.map_or(SpaceKind::Clip, |user| SpaceKind::Scroll { user });
             let max = ((content_size.0 - c.w).max(0.0), (content_size.1 - c.h).max(0.0));
             space = Some(self.open(
-                Space { node: f.node, kind, clip: c.translate(x, y), max, scale: (1.0, 1.0), parent: space },
-                if f.visible { opacity } else { 0.0 },
+                Space {
+                    node: f.node,
+                    kind,
+                    clip: c.translate(x, y),
+                    round: inner_radii(f.radius, f.border_widths),
+                    max,
+                    scale: (1.0, 1.0),
+                    parent: space,
+                },
+                if f.visible && !f.no_bars { opacity } else { 0.0 },
             ));
         }
         if let Some(c) = content {
             *c = self.mark();
         }
+        let fill = f.text_fill.as_ref().map(|l| (r, l.clone()));
+        let around = fill.is_some().then(|| std::mem::replace(&mut self.fill, fill));
         if f.visible {
             self.blocks += 1;
+            // (An inline element's only goes as far as the text beside it.)
+            let block = self.fill.clone();
             for it in f.items() {
                 self.item(it, x, y, opacity, space);
             }
+            self.fill = block;
         }
-        let mut reach = r;
+        // (An anonymous box holds nothing back.)
+        let mut reach = if f.loose { at.reach } else { r };
         if f.scrolls.is_some() {
             reach = r.union(&Rect::new(r.x, r.y, content_size.0, content_size.1).translate(f.border_widths[3], f.border_widths[0]));
         }
@@ -1172,18 +1474,30 @@ impl Flattener {
             if c.positioned {
                 // A fixed box is only in the viewport (or the root is turned).
                 let space = if c.fixed { space.and_then(|s| self.turned[s]) } else { space };
-                deferred.push((c, Place { space, ..inside }, child_chain.clone()));
+                let d = (c, Place { space, ..inside }, child_chain.clone());
+                match c.stacked_in {
+                    // (What stacks comes after everything that doesn't.)
+                    Some(n) => self.strays.entry(n).or_default().push(d),
+                    None => deferred.push(d),
+                }
             } else {
                 let from = self.out.items.len();
+                let start = self.mark();
                 if let Some(turn) = self.paint(c, inside, &child_chain, deferred, None) {
                     self.close_from(turn, from);
                 }
+                if c.away {
+                    self.put_away(start);
+                }
             }
+        }
+        if let Some(around) = around {
+            self.fill = around;
         }
         if f.clip.is_some() {
             self.out.items.push(PaintItem::PopSpace);
         }
-        if painted && let Some((o, offset)) = &f.outline {
+        if painted && let Some((o, offset)) = f.outline.as_deref() {
             let d = offset + o.widths[0];
             let mut paint = o.clone();
             for c in &mut paint.colors {
@@ -1196,6 +1510,9 @@ impl Flattener {
             }
             let rect = Rect::new(r.x - d, r.y - d, r.w + 2.0 * d, r.h + 2.0 * d);
             self.out.items.push(PaintItem::Border { rect, paint });
+        }
+        if f.shape.is_some() {
+            self.out.items.push(PaintItem::PopSpace);
         }
         if turn.is_some() {
             return turn;
@@ -1258,8 +1575,21 @@ impl Flattener {
     fn item(&mut self, it: &Item, x: f32, y: f32, opacity: f32, space: Option<usize>) {
         let from = self.out.items.len();
         match it {
-            Item::Text { x: tx, y: ty, width, text, font, color, baseline, decoration, decoration_color, link, source, before } => {
+            Item::Text { x: tx, y: ty, width, text, font, color, baseline, deco, look, link, source, before } => {
                 let (ax, ay) = (x + tx, y + ty);
+                let mut look = look.clone();
+                if opacity < 1.0
+                    && let Some(l) = &mut look
+                {
+                    Arc::make_mut(l).fade(opacity);
+                }
+                let at = (ax + width / 2.0, ay + baseline / 2.0);
+                let inside = |r: &Rect| at.0 >= r.x && at.0 <= r.right() && at.1 >= r.y - 4.0 && at.1 <= r.bottom() + 4.0;
+                if color.a < 255
+                    && let Some((r, layer)) = self.fill.as_ref().filter(|f| inside(&f.0))
+                {
+                    Arc::make_mut(look.get_or_insert_default()).fill = Some((*r, layer.clone(), opacity));
+                }
                 self.out.items.push(PaintItem::Text {
                     x: ax,
                     y: ay,
@@ -1268,26 +1598,12 @@ impl Flattener {
                     font: font.clone(),
                     color: fade(*color, opacity),
                     baseline: *baseline,
+                    look,
                     source: source.clone(),
                     before: *before,
                     block: self.blocks,
                 });
-                if *decoration != 0 {
-                    let t = (font.size / 14.0).max(1.0);
-                    let base = ay + baseline;
-                    let dc = fade(*decoration_color, opacity);
-                    use oxide_css::style::{DECORATION_LINE_THROUGH, DECORATION_OVERLINE, DECORATION_UNDERLINE};
-                    for (bit, dy) in [
-                        (DECORATION_UNDERLINE, font.size * 0.12),
-                        (DECORATION_OVERLINE, -font.size * 0.9),
-                        (DECORATION_LINE_THROUGH, -font.size * 0.3),
-                    ] {
-                        if decoration & bit != 0 {
-                            let r = Rect::new(ax, (base + dy).round(), *width, t);
-                            self.out.items.push(PaintItem::Rect { rect: r, color: dc, radius: [0.0; 4] });
-                        }
-                    }
-                }
+                deco.paint(ax, ay + baseline, *width, font.size, opacity, &mut self.out.items);
                 let r = Rect::new(ax, ay, *width, font.line_height);
                 if let Some(l) = link.link {
                     self.out.links.push(Self::region(r, l, space, RegionKind::Text));
@@ -1299,7 +1615,26 @@ impl Flattener {
             Item::Rect { rect, color, radius } => {
                 self.out.items.push(PaintItem::Rect { rect: rect.translate(x, y), color: fade(*color, opacity), radius: *radius })
             }
-            Item::Border { rect, paint } => self.out.items.push(PaintItem::Border { rect: rect.translate(x, y), paint: paint.clone() }),
+            Item::Border { rect, paint } => {
+                let mut paint = paint.clone();
+                for c in &mut paint.colors {
+                    *c = fade(*c, opacity);
+                }
+                self.out.items.push(PaintItem::Border { rect: rect.translate(x, y), paint })
+            }
+            Item::Layer { rect, radius, layer, opacity: own } => {
+                self.work += 1;
+                let r = rect.translate(x, y);
+                self.out.items.push(PaintItem::BackgroundImage {
+                    rect: inset(r, layer.clip),
+                    radius: inner_radii(*radius, layer.clip),
+                    area: inset(r, layer.origin),
+                    layer: layer.clone(),
+                    opacity: opacity * own,
+                    scale: (1.0, 1.0),
+                });
+            }
+            Item::Fill { rect, layer } => self.fill = Some((rect.translate(x, y), layer.clone())),
             Item::Placeholder { rect } => self.out.items.push(PaintItem::Placeholder { rect: rect.translate(x, y) }),
             Item::Image { rect, node, fit } => {
                 self.out.items.push(PaintItem::Image { rect: rect.translate(x, y), node: *node, opacity, fit: *fit, scale: (1.0, 1.0) })
@@ -1322,7 +1657,7 @@ impl Flattener {
     ///
     /// A positioned box that is no stacking context is painted as if it were one, but the
     /// positioned boxes in it stack beside it.
-    fn paint_positioned<'f>(&mut self, list: Vec<Deferred<'f>>, content: Mark) {
+    fn paint_positioned(&mut self, list: Vec<Deferred<'f>>, content: Mark) {
         // In painting order; the count tells boxes without a place of their own apart.
         let mut queue = BTreeMap::new();
         let mut count = 0usize;
@@ -1353,9 +1688,21 @@ impl Flattener {
     }
 
     /// Paints a positioned box. Returns the positioned boxes in it that stack beside it.
-    fn paint_stacked<'f>(&mut self, (f, at, chain): Deferred<'f>) -> Vec<Deferred<'f>> {
+    fn paint_stacked(&mut self, d: Deferred<'f>) -> Vec<Deferred<'f>> {
+        let (from, away) = (self.mark(), d.0.away);
+        let beside = self.paint_beside(d);
+        if away {
+            self.put_away(from);
+        }
+        beside
+    }
+
+    fn paint_beside(&mut self, (f, mut at, chain): Deferred<'f>) -> Vec<Deferred<'f>> {
         if self.full() {
             return Vec::new();
+        }
+        if let Some(&cut) = f.cut_by.and_then(|n| self.shaped.get(&n)) {
+            at.space = Some(cut);
         }
         let start = self.mark();
         // (A turned box paints what is in it while it is open.)
@@ -1364,7 +1711,11 @@ impl Flattener {
             self.out.items.push(PaintItem::PushSpace { space, own: None });
         }
         let effect = self.begin_effect(f, at.space);
-        let (nested, content) = self.paint_whole(f, at, &chain);
+        let (mut nested, content) = self.paint_whole(f, at, &chain);
+        if let Some(strays) = f.node.and_then(|n| self.strays.remove(&n)) {
+            let opacity = if f.away { 0.0 } else { at.opacity * f.opacity };
+            nested.extend(strays.into_iter().map(|(s, p, c)| (s, Place { opacity, ..p }, c)));
+        }
         if effect.is_some() {
             // All that is in it goes with it.
             for xf in chain.iter().rev() {
@@ -1384,7 +1735,7 @@ impl Flattener {
         for xf in chain.iter().rev() {
             self.transform_since(start, xf);
         }
-        if !(f.stacks || f.opacity < 1.0 || f.transform.is_some()) {
+        if !(f.stacks || f.opacity < 1.0 || f.transform.is_some() || f.shape.is_some()) {
             return nested;
         }
         if !nested.is_empty() {
@@ -1414,11 +1765,29 @@ pub fn flatten(root: &Fragment, width: f32, height: f32, background: Option<Rgba
     // The page scrolls to whatever overflows (e.g. `html { height: 100% }`).
     let height = height.max(root.extent().bottom() + root.rect.y);
     let out = DisplayList { width, height, background, ..Default::default() };
-    let mut fl = Flattener { out, geo: Geometry::default(), work: 0, blocks: 0, turned: Vec::new(), turn: None };
+    let mut fl = Flattener {
+        out,
+        geo: Geometry::default(),
+        work: 0,
+        blocks: 0,
+        turned: Vec::new(),
+        strays: Default::default(),
+        shaped: Default::default(),
+        masked: Default::default(),
+        turn: None,
+        fill: None,
+    };
     let all = Place { parent: Rect::default(), reach: Rect::default(), opacity: 1.0, space: None, shift: 0 };
     let effect = fl.begin_effect(root, None);
     let (nested, content) = fl.paint_whole(root, all, &[]);
     fl.paint_positioned(nested, content);
+    // (Of elements without a box of their own.)
+    let mut left: Vec<Deferred<'_>> = std::mem::take(&mut fl.strays).into_values().flatten().collect();
+    if !left.is_empty() {
+        left.sort_by_key(|d| d.0.order.wrapping_add(d.0.shift));
+        let end = fl.mark();
+        fl.paint_positioned(left, end);
+    }
     fl.end_effect(effect);
     fl.out.geometry = Arc::new(fl.geo);
     fl.out

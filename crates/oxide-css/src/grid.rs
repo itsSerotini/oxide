@@ -14,6 +14,8 @@ pub enum Breadth {
     Auto,
     MinContent,
     MaxContent,
+    /// As large as the content, but no larger than this (only a maximum).
+    FitContent(LP),
 }
 
 /// A track's sizing function: `minmax(min, max)` (a plain size is both ends; `1fr` is
@@ -133,7 +135,7 @@ fn track(c: &CV, ctx: &LengthContext) -> Option<Track> {
         }
         CV::Function { name, args: a } if name.eq_ignore_ascii_case("fit-content") => {
             let lp = values::lp_from(args(a).first()?.first()?, ctx)?;
-            Some(Track { min: Breadth::Auto, max: Breadth::Fixed(lp) })
+            Some(Track { min: Breadth::Auto, max: Breadth::FitContent(lp) })
         }
         _ => match breadth(c, ctx)? {
             Breadth::Fr(f) => Some(Track { min: Breadth::Auto, max: Breadth::Fr(f) }),
@@ -224,6 +226,22 @@ pub fn auto_tracks(v: &[CV], ctx: &LengthContext) -> Option<Arc<[Track]>> {
     (!t.is_empty()).then(|| Arc::from(t))
 }
 
+/// The names in a row: dots are one of their own, with or without blanks around them.
+fn cells(row: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in row.split_whitespace() {
+        let mut dots = None;
+        for ch in word.chars() {
+            match (out.last_mut(), dots == Some(ch == '.')) {
+                (Some(last), true) => last.push(ch),
+                _ => out.push(ch.into()),
+            }
+            dots = Some(ch == '.');
+        }
+    }
+    out
+}
+
 /// `grid-template-areas`: `none` or one string per row. Every named area must be a
 /// rectangle; otherwise the value is invalid.
 pub fn template_areas(v: &[CV]) -> Option<Option<Arc<GridAreas>>> {
@@ -232,7 +250,7 @@ pub fn template_areas(v: &[CV]) -> Option<Option<Arc<GridAreas>>> {
     }
     let rows: Vec<Vec<String>> = significant(v)
         .map(|c| match c {
-            CV::Token(Token::String(s)) => Some(s.split_whitespace().map(str::to_string).collect()),
+            CV::Token(Token::String(s)) => Some(cells(s)),
             _ => None,
         })
         .collect::<Option<_>>()?;
@@ -402,6 +420,8 @@ pub struct Tracks {
     pub rows: Vec<f32>,
     /// How many `grid-template-columns` and `-rows` make.
     pub listed: [usize; 2],
+    /// How many there are before the first of the lists.
+    pub before: [usize; 2],
 }
 
 fn breadth_text(b: Breadth) -> String {
@@ -411,27 +431,28 @@ fn breadth_text(b: Breadth) -> String {
         Breadth::Auto => "auto".into(),
         Breadth::MinContent => "min-content".into(),
         Breadth::MaxContent => "max-content".into(),
+        Breadth::FitContent(l) => format!("fit-content({})", crate::serialize::lp(l)),
     }
 }
 
 pub fn track_text(t: &Track) -> String {
     match (t.min, t.max) {
-        (Breadth::Auto, Breadth::Fr(_)) => breadth_text(t.max),
+        (Breadth::Auto, Breadth::Fr(_) | Breadth::FitContent(_)) => breadth_text(t.max),
         (a, b) if a == b => breadth_text(a),
         (a, b) => format!("minmax({}, {})", breadth_text(a), breadth_text(b)),
     }
 }
 
 /// `grid-template-columns` / `-rows` as text; for a grid that was laid out (`used`: its
-/// tracks, and how many of them are the list's) with the sizes they have.
-pub fn track_list_text(list: &[TrackEntry], used: Option<(&[f32], usize)>) -> String {
+/// tracks, how many of them are the list's, and how many are before those) with the sizes they have.
+pub fn track_list_text(list: &[TrackEntry], used: Option<(&[f32], usize, usize)>) -> String {
     let bracket = |names: &[String]| format!("[{}]", names.join(" "));
     if let Some(TrackEntry::Subgrid) = list.first() {
         let names = list.iter().filter_map(|e| if let TrackEntry::Names(n) = e { Some(format!(" {}", bracket(n))) } else { None });
         return format!("subgrid{}", names.collect::<String>());
     }
     let mut out: Vec<String> = Vec::new();
-    let Some((sizes, listed)) = used else {
+    let Some((sizes, listed, before)) = used else {
         for e in list {
             out.push(match e {
                 TrackEntry::Track(t) => track_text(t),
@@ -494,7 +515,7 @@ pub fn track_list_text(list: &[TrackEntry], used: Option<(&[f32], usize)>) -> St
         }
     }
     for i in 0..=sizes.len() {
-        out.extend(lines.get(i).filter(|n| !n.is_empty()).map(|n| format!("[{}]", n.join(" "))));
+        out.extend(i.checked_sub(before).and_then(|i| lines.get(i)).filter(|n| !n.is_empty()).map(|n| format!("[{}]", n.join(" "))));
         out.extend(sizes.get(i).map(|s| format!("{}px", crate::serialize::num(*s))));
     }
     out.join(" ")
@@ -561,6 +582,9 @@ mod tests {
         assert_eq!(a.get("head"), Some((0..1, 0..2)));
         assert_eq!(a.get("main"), Some((1..2, 1..2)));
         assert_eq!(a.get("foot"), Some((2..3, 1..2)));
+        // Spotify's footer.
+        let a = template_areas(&parse_values("'.country' 'links copyright' 'lang..'")).unwrap().unwrap();
+        assert_eq!((a.cols, a.get("country"), a.get("lang")), (2, Some((0..1, 1..2)), Some((2..3, 0..1))));
         assert!(template_areas(&parse_values("'a b' 'b a'")).is_none(), "not rectangles");
         assert!(template_areas(&parse_values("'a b' 'c'")).is_none(), "ragged rows");
     }

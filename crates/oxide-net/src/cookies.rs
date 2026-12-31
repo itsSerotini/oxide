@@ -64,14 +64,17 @@ pub struct Asker {
     /// The site of the document and of all those around it. Empty if they aren't of one:
     /// a frame of another site, and what is in it, make no requests as the page's own.
     pub site: String,
-    /// The document itself, or the one it is a part of (`about:` ones). For the ad blocker.
+    /// The document itself, or the one it is a part of (`about:` ones). For the ad blocker,
+    /// and for `Referer`.
     pub document: Url,
+    /// How much of its address it tells.
+    pub referrer: crate::Referrer,
 }
 
 impl Asker {
     /// The page of a tab.
     pub fn page(url: &Url) -> Self {
-        Self { top: url.clone(), site: site_of(url), document: url.clone() }
+        Self { top: url.clone(), site: site_of(url), document: url.clone(), referrer: Default::default() }
     }
 
     /// What a request of its to `url` is.
