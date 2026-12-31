@@ -4889,7 +4889,7 @@
     sessionStorage: sessionStorageArea, StorageEvent, NetworkInformation,
     ...idb.globals, ...cacheApi.globals, StorageManager,
     navigator: {
-      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/0.1', appName: 'Netscape', appVersion: '5.0', platform: 'Win32',
+      get userAgent() { return O.userAgent(); }, appName: 'Netscape', appVersion: '5.0', platform: 'Win32',
       vendor: '', get language() { return this.languages[0]; }, get languages() { return userLanguages(); }, onLine: true, cookieEnabled: true, hardwareConcurrency: 4,
       maxTouchPoints: 0, webdriver: false, doNotTrack: '1',
       // No plugins, and PDFs don't open in the browser.

@@ -2518,6 +2518,7 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         ("isInitial", is_initial, 0),
         ("takeNode", take_node, 2),
         ("realm", realm, 0),
+        ("userAgent", user_agent, 0),
     ];
     [
         table,
@@ -2532,6 +2533,12 @@ pub(crate) fn natives() -> Vec<(&'static str, Native, usize)> {
         crate::permits::NATIVES,
     ]
     .concat()
+}
+
+/// `navigator.userAgent`: what requests say in `User-Agent` (`oxide_net::USER_AGENT`), without
+/// the address at its end.
+fn user_agent(_: &mut Call) -> Result<Value> {
+    Ok(s(concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/", env!("CARGO_PKG_VERSION"))))
 }
 
 /// `OXIDE_TRACE_DOM=1`: logs destructive DOM operations (debugging aid).

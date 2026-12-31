@@ -135,6 +135,7 @@ isClosed 0
 isInitial 0
 takeNode 2
 realm 0
+userAgent 0
 fetch 10
 fetchTook 2
 fetchAbort 1
