@@ -23,6 +23,7 @@ use crate::filter::Verdict;
 use crate::http3::{Answer, Failed, Http3};
 use crate::lanes::{Lanes, Queue};
 use crate::preflight::{Allowed, Asked, Preflights};
+use crate::second::{Patience, Seconds};
 use crate::upload::{Sending, Upload};
 use crate::{HttpsMode, NetError};
 
@@ -368,6 +369,8 @@ struct Inner {
     /// Connections nobody has used yet.
     ahead: Ahead,
     lanes: Lanes,
+    patience: Patience,
+    seconds: Seconds,
     http3: Arc<Http3>,
     /// What is on its way to the cache before anybody needs it.
     coming: Coming,
@@ -528,6 +531,8 @@ impl NetClient {
                 answered,
                 ahead,
                 lanes: Lanes::default(),
+                patience: Patience::default(),
+                seconds: Seconds::default(),
                 http3: Arc::new(Http3::new(roots)),
                 coming: Coming::default(),
                 cache: Mutex::new(match profile {
@@ -860,6 +865,59 @@ impl NetClient {
         if c.is_negotiated_h2() { ask(again).await } else { self.inner.fresh.request(again).await }
     }
 
+    /// What `first` answers, or what `spare` does on a new connection, sent once `first`
+    /// has said nothing for a while. Neither waits for a lane: the silent ones may hold all.
+    async fn or_again(
+        &self,
+        url: &Url,
+        first: impl Future<Output = Result<http::Response<Answer>, NetError>>,
+        spare: Option<http::Request<Sending>>,
+        spared: &mut bool,
+    ) -> Result<http::Response<Answer>, NetError> {
+        tokio::pin!(first);
+        let Some(spare) = spare else { return first.await };
+        if let Ok(answer) = tokio::time::timeout(self.inner.patience.headers, &mut first).await {
+            return answer;
+        }
+        let Some(_turn) = self.inner.seconds.take(url) else { return first.await };
+        tracing::debug!(%url, "no answer yet: asking again, on a new connection");
+        *spared = true;
+        let second = self.inner.fresh.request(spare);
+        tokio::pin!(second);
+        // An error page from it doesn't stand for what the first may still bring.
+        let brings = |s: StatusCode| s.is_success() || s.is_redirection();
+        tokio::select! {
+            answer = &mut first => match answer {
+                Ok(r) => Ok(r),
+                Err(e) => match tokio::time::timeout(self.inner.patience.headers, second).await {
+                    Ok(Ok(r)) => Ok(r.map(Answer::Tcp)),
+                    _ => Err(e),
+                },
+            },
+            other = &mut second => match other {
+                Ok(r) if brings(r.status()) => Ok(r.map(Answer::Tcp)),
+                Ok(r) => first.await.or_else(|_| Ok(r.map(Answer::Tcp))),
+                Err(_) => first.await,
+            },
+        }
+    }
+
+    /// The whole answer to `req` on a connection of its own, or `None`.
+    async fn whole_again(&self, req: http::Request<Sending>, _turn: crate::second::Turn<'_>) -> Option<(http::response::Parts, Bytes)> {
+        let (parts, mut body) = self.inner.fresh.request(req).await.ok()?.into_parts();
+        let mut buf = BytesMut::new();
+        while let Some(frame) = body.frame().await {
+            if let Some(data) = frame.ok()?.data_ref() {
+                buf.extend_from_slice(data);
+                if buf.len() > MAX_BODY {
+                    return None;
+                }
+            }
+        }
+        // (A file to save is another matter than what it was asked as.)
+        (!parts.headers.contains_key(header::CONTENT_DISPOSITION)).then(|| (parts, buf.freeze()))
+    }
+
     /// A request with redirects, cache (GET only), cookies, decompression and an
     /// overall timeout.
     pub async fn fetch(&self, req: Request, progress: Progress<'_>) -> Result<Response, NetError> {
@@ -962,6 +1020,8 @@ impl NetClient {
         let mut fell_back = false;
         // Whether it was asked again because a connection ended in the middle of the answer.
         let mut repeated = false;
+        // Whether its one second request has been sent (see `second.rs`).
+        let mut spared = false;
         if upgraded {
             plain = Some(req.url.clone());
         }
@@ -1092,6 +1152,12 @@ impl NetClient {
             let http_req = builder.body(body_bytes.clone().unwrap_or_default().send()).map_err(|e| NetError::InvalidUrl(e.to_string()))?;
             // (Kept until the answer is here. One that is taken bit by bit holds up nobody.)
             let _lane = self.inner.lanes.enter(&url, queue).await;
+            // Whether a second request may be sent where this one is silent.
+            let spares = method == Method::GET
+                && !is_range
+                && !parts_wanted
+                && matches!(req.destination, Destination::Document | Destination::Style | Destination::Script);
+            let again = http_req.clone();
             let asked = self.send(&url, http_req);
             // A site without HTTPS may not even say so: it has less time where there is another way.
             let first = plain.is_some()
@@ -1106,7 +1172,10 @@ impl NetClient {
                     Err(_) => Err(NetError::Timeout),
                 }
             } else {
-                asked.await
+                // A style sheet or a script the server says nothing about is asked for again.
+                let spare =
+                    (spares && !spared && matches!(req.destination, Destination::Style | Destination::Script)).then(|| again.clone());
+                self.or_again(&url, asked, spare, &mut spared).await
             };
             let resp = match answer {
                 Ok(r) => r,
@@ -1121,7 +1190,7 @@ impl NetClient {
                 }
                 Err(e) => return Err(e),
             };
-            let (parts, mut body) = resp.into_parts();
+            let (mut parts, mut body) = resp.into_parts();
 
             for v in parts.headers.get_all(header::SET_COOKIE).iter().filter(|_| cookies) {
                 if let Ok(s) = v.to_str() {
@@ -1218,16 +1287,78 @@ impl NetClient {
 
             let total = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
             let mut buf = BytesMut::with_capacity(total.unwrap_or(16 * 1024).min(MAX_BODY as u64) as usize);
-            while let Some(frame) = body.frame().await {
+            // The second request, once the first has gone silent, and what it brought.
+            let (mut silent, mut instead) = (false, None);
+            type Whole<'a> = std::pin::Pin<Box<dyn Future<Output = Option<(http::response::Parts, Bytes)>> + Send + 'a>>;
+            let mut second: Option<Whole<'_>> = None;
+            // A second answer that may be another page than the first, which is kept waiting.
+            let mut held: Option<(http::response::Parts, Bytes)> = None;
+            // (What a first answer set would be mixed up with what a second one sets.)
+            let may_spare = spares && !parts.headers.contains_key(header::SET_COOKIE);
+            loop {
+                let frame = if let Some(coming) = &mut second {
+                    tokio::select! {
+                        frame = body.frame() => frame,
+                        whole = coming => {
+                            second = None;
+                            let Some((head, bytes)) = whole.filter(|(head, _)| same_answer(&parts, head)) else { continue };
+                            // A page may be a link that works once: what doesn't begin as the
+                            // first did counts only if the first says nothing more for long.
+                            if req.destination != Destination::Document || bytes.starts_with(&buf) {
+                                instead = Some((head, bytes));
+                                break;
+                            }
+                            held = Some((head, bytes));
+                            continue;
+                        }
+                    }
+                } else if held.is_some() {
+                    match tokio::time::timeout(self.inner.patience.body * 4, body.frame()).await {
+                        Ok(frame) => frame,
+                        Err(_) => {
+                            instead = held.take();
+                            break;
+                        }
+                    }
+                } else if may_spare && !silent && !spared {
+                    match tokio::time::timeout(self.inner.patience.body, body.frame()).await {
+                        Ok(frame) => frame,
+                        Err(_) => {
+                            silent = true;
+                            if let Some(turn) = self.inner.seconds.take(&url) {
+                                tracing::debug!(%url, "silent in the middle: asking again, on a new connection");
+                                spared = true;
+                                second = Some(Box::pin(self.whole_again(again.clone(), turn)) as Whole<'_>);
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    body.frame().await
+                };
+                let Some(frame) = frame else { break };
                 let frame = match frame {
                     Ok(f) => f,
-                    // Nobody has seen any of it yet.
-                    Err(e) if parts.version >= http::Version::HTTP_2 && method.is_safe() && !repeated => {
-                        tracing::debug!(%url, error = %e, "a connection ended in the middle: asking again");
-                        repeated = true;
-                        continue 'ask;
+                    Err(e) => {
+                        // (Not for long: it may be as dead as the first.)
+                        if let Some(coming) = second.take()
+                            && let Ok(Some((head, bytes))) = tokio::time::timeout(self.inner.patience.body, coming).await
+                            && same_answer(&parts, &head)
+                        {
+                            held = Some((head, bytes));
+                        }
+                        if held.is_some() {
+                            instead = held.take();
+                            break;
+                        }
+                        // Nobody has seen any of it yet.
+                        if method.is_safe() && !repeated {
+                            tracing::debug!(%url, error = %e, "a connection ended in the middle: asking again");
+                            repeated = true;
+                            continue 'ask;
+                        }
+                        return Err(e);
                     }
-                    Err(e) => return Err(e),
                 };
                 if let Some(data) = frame.data_ref() {
                     buf.extend_from_slice(data);
@@ -1237,8 +1368,21 @@ impl NetClient {
                     progress(buf.len() as u64, total);
                 }
             }
-            let mut parts = parts;
-            let mut body = buf.freeze();
+            drop(second);
+            let mut body = match instead {
+                // Always the whole of one, never two halves put together.
+                Some((head, bytes)) => {
+                    for v in head.headers.get_all(header::SET_COOKIE).iter().filter(|_| cookies) {
+                        if let Ok(s) = v.to_str() {
+                            self.inner.cookies.lock().set_from_header(&url, &top, ask, s);
+                        }
+                    }
+                    parts = head;
+                    progress(bytes.len() as u64, Some(bytes.len() as u64));
+                    bytes
+                }
+                None => buf.freeze(),
+            };
             // Decode (possibly stacked) content codings, last applied first.
             if let Some(enc) = parts.headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).map(str::to_string) {
                 for coding in enc.split(',').rev() {
@@ -1269,6 +1413,12 @@ impl NetClient {
             }));
         }
     }
+}
+
+/// Whether a second answer can stand for the first.
+fn same_answer(first: &http::response::Parts, second: &http::response::Parts) -> bool {
+    let same = |name| first.headers.get(&name) == second.headers.get(&name);
+    first.status == second.status && same(header::CONTENT_TYPE) && same(header::CONTENT_ENCODING)
 }
 
 fn cache_key(url: &Url) -> String {
@@ -1607,6 +1757,101 @@ mod tests {
         assert_eq!(ask(post("d")).await, (false, 1), "what may change something is never sent twice");
         assert_eq!(ask(at("never")).await, (false, 2), "a new connection has that excuse once");
         assert_eq!(ask(post("never")).await, (false, 1));
+    }
+
+    /// Over HTTP/1.1 nothing asks a connection whether it lives: a second request does.
+    #[tokio::test]
+    async fn a_request_a_server_is_silent_about_is_sent_a_second_time() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let asked = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+        let log = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = server.accept().await {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0; 2048];
+                    let got = c.read(&mut buf).await.unwrap_or(0);
+                    let line = String::from_utf8_lossy(&buf[..got]).split(" HTTP").next().unwrap_or_default().to_string();
+                    let path = line.split(' ').nth(1).unwrap_or_default().to_string();
+                    let n = {
+                        let mut log = log.lock();
+                        let n = log.entry(path.clone()).or_default();
+                        *n += 1;
+                        *n
+                    };
+                    let head = b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 4\r\n\r\n";
+                    let quiet = tokio::time::sleep(Duration::from_secs(30));
+                    match (path.as_str(), n) {
+                        ("/never", _) | ("/quiet" | "/page" | "/busy", 1) => {
+                            if path == "/busy" {
+                                tokio::time::sleep(Duration::from_millis(900)).await;
+                                let _ = c.write_all(head).await;
+                                let _ = c.write_all(b"full").await;
+                            } else {
+                                quiet.await;
+                            }
+                        }
+                        // The second is told to go away.
+                        ("/busy", _) => {
+                            let _ = c.write_all(b"HTTP/1.1 503 No\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await;
+                        }
+                        // Another page than the one that was being sent.
+                        ("/other", 1) => {
+                            let _ = c.write_all(head).await;
+                            let _ = c.write_all(b"ha").await;
+                            tokio::time::sleep(Duration::from_millis(900)).await;
+                            let _ = c.write_all(b"lf").await;
+                        }
+                        ("/half", 1) => {
+                            let _ = c.write_all(head).await;
+                            let _ = c.write_all(b"ha").await;
+                            quiet.await;
+                        }
+                        ("/broken", 1) => {
+                            let _ = c.write_all(head).await;
+                            let _ = c.write_all(b"br").await;
+                        }
+                        ("/slow", _) => {
+                            let _ = c.write_all(head).await;
+                            for part in [b"s", b"l", b"o", b"w"] {
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                let _ = c.write_all(part).await;
+                            }
+                        }
+                        _ => {
+                            let _ = c.write_all(head).await;
+                            let _ = c.write_all(b"full").await;
+                        }
+                    }
+                });
+            }
+        });
+        let mut net = NetClient::new(HttpsMode::Permissive);
+        let short = Duration::from_millis(400);
+        Arc::get_mut(&mut net.inner).unwrap().patience = Patience { body: short, headers: short };
+        net.timeout = Duration::from_secs(3);
+        let url = |path: &str| Url::parse(&format!("http://127.0.0.1:{port}{path}")).unwrap();
+        let document = |path: &str| Request::document(url(path));
+        let style = |path: &str| Request::subresource(url(path), Destination::Style, &Asker::page(&url("/")));
+        let ask = async |r: Request| {
+            let path = r.url.path().to_string();
+            let body = net.fetch(r, &|_, _| {}).await.ok().map(|r| String::from_utf8_lossy(&r.body).into_owned());
+            let n = asked.lock().remove(&path).unwrap_or_default();
+            (body, n)
+        };
+        let full = Some("full".to_string());
+        assert_eq!(ask(document("/half")).await, (full.clone(), 2), "in the middle of the body");
+        assert_eq!(ask(document("/slow")).await, (Some("slow".into()), 1), "one that is slow lives");
+        assert_eq!(ask(document("/broken")).await, (full.clone(), 2), "a body that broke off");
+        assert_eq!(ask(style("/quiet")).await, (full.clone(), 2), "a style sheet nothing came of");
+        assert_eq!(ask(document("/page")).await, (None, 1), "a page may be a link that works once");
+        assert_eq!(ask(style("/busy")).await, (full.clone(), 2), "the second's refusal doesn't count");
+        assert_eq!(ask(document("/other")).await, (Some("half".into()), 2), "another page doesn't replace the first");
+        let post = document("/half").with_body(Method::POST, Some(Bytes::from_static(b"x").into()), Some("text/plain"));
+        assert_eq!(ask(post).await, (None, 1), "what may change something is never sent twice");
+        assert_eq!(ask(style("/never")).await, (None, 2), "no third");
     }
 
     /// A server whose first HTTP/2 connection goes silent: with the network cable cut, so to
