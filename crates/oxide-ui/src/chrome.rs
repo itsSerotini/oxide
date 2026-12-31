@@ -115,7 +115,7 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
     tip(ui, shell, w, h);
     // A question is over everything and takes the clicks: nothing a page can open may lie
     // over it while the time runs until its buttons work.
-    ui.set_layer(LAYER_OVERLAY + 3);
+    ui.set_layer(LAYER_OVERLAY + 4);
     crate::questions::draw(ui, shell, page_area, actions);
     ui.set_layer(LAYER_BASE);
 }

@@ -330,9 +330,11 @@ pub fn message(said: SiteSaid) -> HostMsg {
 /// The question of the active tab's page. Returns whether there is one.
 pub fn draw(ui: &mut Ui, shell: &mut Shell, area: Rect, actions: &mut Vec<Action>) -> bool {
     let at = shell.browser.active_tab().map(|t| (t.id, t.nav));
+    // Not over what the user opened themself: it comes back, and its time begins again.
+    let aside = shell.palette.open || shell.clear_data.open || shell.arrange.is_open();
     let mut found = None;
     for q in &mut shell.questions.open {
-        if Some(q.root) == at && found.is_none() {
+        if Some(q.root) == at && found.is_none() && !aside {
             found = Some(q);
         } else {
             q.shown.hide();

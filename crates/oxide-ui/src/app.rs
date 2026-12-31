@@ -152,6 +152,7 @@ struct WindowState {
     place: Option<Place>,
     place_moved: bool,
     maximize_later: bool,
+    focused_once: bool,
     place_unsaved: bool,
     place_stored: Instant,
     /// The pages that were open, and whether some of them have closed: their pictures go
@@ -474,6 +475,7 @@ impl App {
             place,
             place_moved: true,
             maximize_later,
+            focused_once: false,
             place_unsaved: false,
             place_stored: Instant::now(),
             open: Default::default(),
@@ -777,8 +779,8 @@ impl ApplicationHandler<Wake> for App {
                     w.shell.bookmarks_page.let_go();
                     w.page_keys.clear();
                 }
-                if event == WindowEvent::Focused(true) && std::mem::take(&mut w.maximize_later) {
-                    w.window.set_maximized(true);
+                if event == WindowEvent::Focused(true) {
+                    w.focused_once = true;
                 }
                 if event == WindowEvent::Focused(true) {
                     // They may come from Windows' settings.
@@ -802,6 +804,12 @@ impl ApplicationHandler<Wake> for App {
             }
         }
         if let Some(w) = self.win.as_mut() {
+            // (Not as the window gets the focus: a click that brought it there would land on
+            // something else.)
+            if w.maximize_later && w.focused_once && !w.input.down {
+                w.maximize_later = false;
+                w.window.set_maximized(true);
+            }
             w.note_place();
             // (Nothing else may wake a window that was only moved.)
             if w.place_unsaved && w.place_stored.elapsed() >= Duration::from_secs(1) {
