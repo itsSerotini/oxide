@@ -174,6 +174,7 @@ Pinned in the root `Cargo.toml` but **not used by any crate yet** (each is comme
   | Ctrl+L | palette prefilled with the URL, navigates the current tab |
   | Ctrl+T | new tab (palette) |
   | Ctrl+W | close tab |
+  | Ctrl+Shift+T | reopen what was closed |
   | Ctrl+R / F5 | reload |
   | Ctrl+B | toggle sidebar |
   | Ctrl+Alt+S / F11 | zen mode (fullscreen) |
@@ -2214,6 +2215,24 @@ It is still slower than before, more so on the bench pages, where measuring text
 
 **A comparison of speed needs the same build on both sides.** Without link-time optimization the same code is about a quarter slower. To look for the cause, call `oxide_core::sampler::start_if_requested()` before a loop of `layout_document` and set `OXIDE_SAMPLE`.
 
+
+## 6aa. Phase 30: fast and steady (first part)
+
+### Styling (30-1)
+
+- `oxide-css/src/usual.rs`: `Usual<T>` holds what few elements set, shared with its usual value until something writes another. `ComputedStyle` keeps those fields in `Rare`, reached through `Deref`, and went from 1328 to 616 bytes. Write to such a field only where the value differs (`put!` and `set!` in `style.rs`): any write makes the element's own copy. `what_few_set_is_not_copied_for_the_rest` and `a_style_stays_small` hold this.
+- Laying out the large bench page got about 10% faster, styling stayed within noise. The plan's first guess (allocations) had no measurable effect. **Not done:** the same for `Fragment`, `Item` and `Piece` in `oxide-layout`. Whether it is "as fast as Phase 28" isn't measured: that needs a second checkout of `5832490`.
+
+### Pages that come late (30-2)
+
+- A page's first picture waits for style sheets and for classic scripts in `<head>` without `defer`. The others come through `Page::coming` and `HostMsg::PageScript`, and each document runs them in order from its queue (`renderer.rs`, `run_ready`). All of them are marked as started at once, so a page that moves one doesn't run it early; one loaded on its own can't `document.write`. A `Page` can be run once: whoever needs all scripts first calls `all_scripts`.
+- A request a server is silent about is sent again on a new connection (`oxide-net/src/second.rs`): 2.5 s without body bytes, or 4 s without headers for style sheets and scripts. One per request, two per server, no lane. A page's second answer counts only if it begins as the first did or the first stays silent for 10 s more. **Not covered:** what is fetched ahead (`preload`) and module scripts.
+- `cargo run --release -p oxide-sites -- --times 5 <name>...` says how long until a page is there, Edge and Oxide in turn. Medians before and after (seconds, Edge / Oxide): UOL 2.1 / 5.5 → 2.1 / 6.9; Terra 4.6 / 7.0 → 4.6 / 7.1; Estadão 2.6 / 19.5 → 17.2 / 19.0; Globo 19.8 / 7.0 → 19.7 / 6.6. **UOL and Terra are not within 2 s of Edge.** The figures jump with what ads do (Edge's Estadão), and Estadão's scripts in `<head>` arrive within 30 ms, so what keeps it late comes after the first picture.
+
+### Small
+
+- Ctrl+Shift+T brings back what was closed (`oxide-core/src/closed.rs`), in memory only. A reopened tab, like a duplicated one, loses "may not save files" (`oxide-ui/src/clicks.rs`, `never`).
+- "Go there" in the settings search scrolls to the setting. `navigator.userAgent` names the version Oxide has.
 
 ## 7. Icon assets & icon rendering
 

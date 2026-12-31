@@ -120,7 +120,7 @@ Done on 2026-12-27, with all six small fixes: [docs/history.md](docs/history.md)
 | 24-I | Scripts of a page's own origin are run whatever type the server gives them |
 | 24-J | Outside of Windows, other windows hear of wishes and deleted data only when they next look |
 | 24-K | The web tests of `fetch` that need other hosts or redirects aren't run: the runner has no such servers |
-| 24-L | "Go there" in the search of the settings opens the part, but doesn't scroll to the setting |
+| 24-L | ✅ (30-g) "Go there" in the search of the settings opens the part, but doesn't scroll to the setting |
 | 24-M | A site that is open in several windows can go over its share by what they write at the same moment |
 
 ## Phase 25: Private windows, permissions and passwords ✅
@@ -206,7 +206,7 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 
 | # | What |
 |---|---|
-| 29-A | **To decide:** what Oxide calls itself. Google, Spotify, Instagram and Facebook give it simpler pages or other style sheets, and Bradesco's server refuses pictures because of the web address in the user agent. `navigator.userAgent` also says 0.1 whatever the version is |
+| 29-A | **To decide:** what Oxide calls itself. Google, Spotify, Instagram and Facebook give it simpler pages or other style sheets, and Bradesco's server refuses pictures because of the web address in the user agent. |
 | 29-B | `Referer` when a tab goes to another page, `document.referrer`, and `referrerPolicy` of `fetch()` |
 | 29-C | Heights of `-webkit-fill-available` and `stretch`; `<col width>` in tables of automatic width; children placed against an inline element |
 | 29-D | Fonts: optical size (Notion's letters are too wide), no ligatures with `letter-spacing`, page fonts in SVG text, `document.fonts` says that fonts aren't loaded. Netflix's letters are too thin for a reason not found |
@@ -235,16 +235,20 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 
 | # | Fix |
 |---|---|
-| 30-a | A closed tab comes back |
+| 30-a | ✅ A closed tab comes back |
 | 30-b | `mailto:`, `tel:` and other links that another program opens, with a question first |
 | 30-c | Windows come back where they were (19-D) |
 | 30-d | A tab is dragged to another window, and a group as a whole (20-C) |
 | 30-e | Sending only what changed, and the memory and early hints left from Phase 28 (28-A, 28-B, 28-C, 28-E, 28-F) |
 | 30-f | Clearing and importing without the window standing still (23-K) |
-| 30-g | "Go there" scrolls to the setting (24-L) |
+| 30-g | ✅ "Go there" scrolls to the setting (24-L) |
 | 30-h | To decide: what Oxide calls itself (29-A) |
-| 30-i | Real `navigator.userAgent` version (part of 29-A) |
+| 30-i | ✅ Real `navigator.userAgent` version (part of 29-A) |
 | 30-j | Try on a slow computer (28-G, again in 41) |
+
+**Where it stands** (HANDOFF §6aa). Done: 30-a, 30-g, 30-i. Partly: 30-1 (styles are smaller and large pages lay out about 10% faster; layout's own structures are left, and Phase 28 wasn't measured beside it) and 30-2 (late scripts no longer hold up a page and silent connections are asked again, but UOL and Terra still take 2.5 to 5 s longer than Edge). Not begun: 30-3, 30-b, 30-c, 30-d, 30-e, 30-f, 30-h, 30-j.
+
+To decide: whether to check out `5832490` once more to measure Phase 28 (30-1); what Oxide calls itself (30-h); whether window places may go into the profile's database (30-c).
 
 ## Phase 31: Writing
 

@@ -63,6 +63,7 @@ Oxide gets new versions itself, in the background, and uses them once you have c
 | `Ctrl+K` | Search, open or run anything |
 | `Ctrl+L` | Change the address of this tab |
 | `Ctrl+T` / `Ctrl+W` | Open / close a tab |
+| `Ctrl+Shift+T` | Reopen a closed tab |
 | `Ctrl+Tab` | Next tab |
 | `Ctrl+F` | Find in the page |
 | `Ctrl+H` | History |

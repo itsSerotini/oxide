@@ -58,6 +58,7 @@ cargo test -p oxide-net -- --ignored       # tests that need the live network
 cargo clippy --workspace --all-targets
 cargo run --release -p oxide-wpt           # web platform tests, compared with the recorded results
 cargo run --release -p oxide-sites         # 50 sites in Oxide and in Edge, side by side (Windows, live network)
+cargo run --release -p oxide-sites -- --times 5 uol terra   # how long until a page is there, Edge and Oxide in turn
 ```
 
 The last but one runs a pinned subset of [web-platform-tests](https://github.com/web-platform-tests/wpt), which it fetches into `target/wpt` the first time. It fails when a test that passed stops passing. `-- dom/nodes -v` runs some of them and prints why they fail; `-- --update` records new results in `crates/oxide-wpt/expectations.txt`.
