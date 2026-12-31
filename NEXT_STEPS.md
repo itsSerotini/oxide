@@ -206,7 +206,7 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 
 | # | What |
 |---|---|
-| 29-A | **To decide:** what Oxide calls itself. Google, Spotify, Instagram and Facebook give it simpler pages or other style sheets, and Bradesco's server refuses pictures because of the web address in the user agent. |
+| 29-A | **Decided:** the name stays; requests carry `https://oxide.techtini.dev`. Google, Spotify, Instagram and Facebook may give a name they don't know simpler pages. **Since the new address Bradesco's server refuses the whole page** (before: only its pictures). Whether to keep the address there is the user's to say. |
 | 29-B | `Referer` when a tab goes to another page, `document.referrer`, and `referrerPolicy` of `fetch()` |
 | 29-C | Heights of `-webkit-fill-available` and `stretch`; `<col width>` in tables of automatic width; children placed against an inline element |
 | 29-D | Fonts: optical size (Notion's letters are too wide), no ligatures with `letter-spacing`, page fonts in SVG text, `document.fonts` says that fonts aren't loaded. Netflix's letters are too thin for a reason not found |
@@ -215,7 +215,7 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 | 29-G | Sites that are slower than in Edge: parts of UOL, Terra, Estadão and Globo come after more than ten seconds. The card on web.dev loads for ever |
 | 29-H | Dark pages of real sites weren't compared |
 | 29-I | Several repairs have no test of their own yet: SVGs that fill a box, clipping at round corners, `image-set()` and `content: url()`, the look of form controls, light text |
-| 29-J | Speed: on the bench pages styling is 5 to 8 % slower than before the phase, small changes to a page up to 11 %, and layout about 10 to 20 % (HANDOFF.md, 6z). No single place is to blame. A `ComputedStyle` is 1,328 bytes and is copied for every element, a `Fragment` in layout 488: put what is rarely set behind one `Arc` or `Box` |
+| 29-J | ✅ Speed, against the end of Phase 29 (30-1): styling 4 to 9% faster, layout 3 to 14%, small changes 2 to 10%; hover on the large bench page 2% slower (HANDOFF.md, 6aa). |
 | 29-K | Web platform tests that passed before: `elementFromPoint` on list bullets, `<noscript>` in documents without scripts, `font-variant` read back from its shorthand, an SVG as a flex item with `max-height`, whole `matrix3d()` between two keyframes |
 | 29-L | Seen in the last pictures, causes not looked for: Amazon's tiles have no words under them, Samsung shows the shadow of a closed box under its header and no sign for the chat, NPR's player and buttons come after more than ten seconds |
 | 29-M | Now and then a connection dies in the middle of a page's HTML (seen with UOL and Allbirds, while Edge loaded the same page). It is noticed after 8 seconds (`SILENCE` in `client.rs`), and the page then comes at once. A second request after two or three seconds without a byte would hide it |
@@ -246,7 +246,7 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 | 30-i | ✅ Real `navigator.userAgent` version (part of 29-A) |
 | 30-j | Try on a slow computer (28-G, again in 41) |
 
-**Where it stands** (HANDOFF §6aa). **Part of the phase is done.** Done: 30-1 (against the end of Phase 29: styling 4 to 9% faster, layout 3 to 14%, small changes 2 to 10%; hover on the large page 2% slower), 30-a, 30-b, 30-c, 30-g, 30-h (decided: the name stays, the address is oxide.techtini.dev; Bradesco now refuses the whole page), 30-i. Partly: 30-2 (late scripts no longer hold up a page and silent connections are asked again, but "within 2 s of Edge" is not shown: Edge's own times swing by up to 15 s) and 30-j (only a two-core stand-in; goes on to 41-e). **Not begun, for want of time in the session, nothing blocks them:** 30-3 (the task list, and the input orders for a captured window it needs), 30-d (tabs between windows), 30-e (Phase 28 leftovers: 28-A, B, C, E, F), 30-f (clearing without a standstill).
+**Where it stands** (HANDOFF §6aa). **Part of the phase is done.** Done: 30-1 (against the end of Phase 29: styling 4 to 9% faster, layout 3 to 14%, small changes 2 to 10%; hover on the large page 2% slower), 30-a, 30-b, 30-c, 30-g, 30-h (decided: the name stays, the address is oxide.techtini.dev; Bradesco now refuses the whole page), 30-i. Partly: 30-2 (late scripts no longer hold up a page and silent connections are asked again, but **not met on UOL and Terra**, 5 to 8 s against Edge's 0.5 to 5 s; what arrives late there and on Estadão wasn't traced to its cause) and 30-j (only a two-core stand-in; goes on to 41-e). **Not begun; nothing blocks them, each is large and goes to a session of its own:** 30-3 (the task list, and the input orders for a captured window it needs), 30-d (tabs between windows), 30-e (Phase 28 leftovers: 28-A, B, C, E, F), 30-f (clearing without a standstill).
 
 To decide: whether to keep the new address, given Bradesco.
 
