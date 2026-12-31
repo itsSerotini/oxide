@@ -145,7 +145,11 @@ Not everything, but what is most often noticed.
 - **CSS:** `background-blend-mode`; masks that are sized or repeated; heights of `stretch`; colours outside sRGB are brought into it; writing goes only from left to right and top to bottom.
 - **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; no customized built-in elements or WebGL; a tab opened by `window.open` can be spoken to, but its document can't be reached; canvas has no text shaping, no conic gradients and no `OffscreenCanvas`.
 - **Pictures:** HDR is shown like any other picture; an AVIF never moves.
-- **Browser:** tabs can't be dragged to another window; no printing, extensions or sync.
+- **Browser:** tabs can't be dragged to another window, a closed tab can't be brought back, `mailto:` and `tel:` links open nothing; no PDF viewing, printing, extensions or sync, no sign-in box of a server, no passkeys, no import straight from another browser, and no support for screen readers.
+- **Writing:** only `<input>` and `<textarea>` take text, so rich text editors can't be written in.
+- **Web apps:** no service workers, `EventSource`, `SharedWorker` or locks; a `BroadcastChannel` delivers nothing; `crypto.subtle` can only hash.
+- **Security rules of sites:** Content-Security-Policy, `frame-ancestors`, `X-Frame-Options` and Subresource Integrity aren't applied.
+- **Media:** no camera, microphone, calls or screen sharing, no HLS or subtitles, no DRM.
 - **Finding text:** not in what is typed into fields; editors that rely on `document.execCommand` don't work.
-- **Network:** a saved page is its HTML alone, without its images and styles.
+- **Network:** a saved page lacks what is in frames and canvases.
 - **Platforms:** only Windows 11 is tested; see [development.md](development.md#prerequisites).

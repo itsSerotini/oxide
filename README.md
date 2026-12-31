@@ -83,22 +83,26 @@ Good to know before you try it:
 - **YouTube** plays, but its server may stop a video after about a minute.
 - **Google and other sites** may ask you to prove that you aren't a robot.
 - **Passwords** stay on this computer: there is no sync yet. Google's manager lets no other browser on Windows connect to it, so its passwords come over as a file. KeePassXC was tried only against a stand-in so far.
-- **Not there yet:** extensions, sync, printing, WebGL, and support for screen readers.
+- **Not there yet:** typing into rich text editors (many mail, chat and document sites), service workers, passkeys, the security rules sites set (such as Content-Security-Policy), PDF viewing, printing, WebGL, calls, extensions, sync and support for screen readers.
 - **Only Windows.** On macOS and Linux it has never been tried, and pages wouldn't be locked in there.
 
 The full list is in [docs/features.md](docs/features.md). Something broken? [Open an issue](https://github.com/itsSerotini/oxide/issues) with the page's address and what you expected.
 
 ## What comes next
 
-Phases 1 to 29 are done; faster starts, less memory and sites that look right came with 0.4. These are planned, in this order; plans can change.
+Phases 1 to 29 are done. These are planned, in this order; plans can change. Version 1.0 comes at the end.
 
 | Phase | What it brings |
 |---|---|
-| **30** | **Video and previews:** a video in a small window above all others, and a look at a tab by pointing at it |
-| **31** | **For everyone:** screen readers, right-to-left text, printing and PDF, reader mode, Oxide in other languages |
-| **32–37** | **AI-Ready:** see below |
+| **30–31** | **Fast, and writable:** no slow or late pages, and typing into mail, chat and document editors |
+| **32–34** | **Safe and at home:** the security rules sites set, web apps that work offline, passkeys, and bringing your things over |
+| **35–37** | **Documents and media:** PDF and printing, more sites that look right, picture-in-picture and subtitles |
+| **38–39** | **3D and calls:** WebGL, camera, microphone and screen sharing |
+| **40–41** | **For everyone:** screen readers, right-to-left, other languages, and ready for the public |
+| **42–47** | **AI-Ready:** see below |
+| **48** | **Extensions,** and 1.0 |
 
-**Also thought of, without a date:** an Oxide Account that keeps passwords the same on several computers (the groundwork is there, the service isn't), more password managers, extensions and WebGL.
+**Also thought of, without a date:** an Oxide Account that keeps passwords the same on several computers (the groundwork is there, the service isn't). DRM video, such as Netflix, isn't planned.
 
 ### AI-Ready
 
