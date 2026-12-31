@@ -19,7 +19,7 @@ const PX: i32 = 256;
 /// The most areas painted again apart from each other.
 const AREAS: usize = 4;
 /// The most parts moved at once. (Each compares what is in it once more.)
-const MOVING: usize = 4;
+const MOVING: usize = 8;
 /// Painting again more than this share of the window is no better than all of it.
 const MOST: f64 = 0.7;
 const NONE: i32 = i32::MAX;
@@ -101,14 +101,22 @@ impl Area {
 
     /// What of it isn't in `hole`.
     fn without(&self, hole: &Area) -> Vec<Area> {
+        self.without_split(hole, false)
+    }
+
+    /// Cuts `hole` out of `self` into up to four disjoint rectangles; with `vertical`, the
+    /// left and right strips span the full height (better when scrolling vertically).
+    fn without_split(&self, hole: &Area, vertical: bool) -> Vec<Area> {
+        if self.within(hole).is_none() {
+            return vec![*self];
+        }
         let (x0, x1) = (hole.x0.clamp(self.x0, self.x1), hole.x1.clamp(self.x0, self.x1));
         let (y0, y1) = (hole.y0.clamp(self.y0, self.y1), hole.y1.clamp(self.y0, self.y1));
-        let around = [
-            Area { y1: y0, ..*self },
-            Area { y0: y1, ..*self },
-            Area { x0: self.x0, y0, x1: x0, y1 },
-            Area { x0: x1, y0, x1: self.x1, y1 },
-        ];
+        let around = if vertical {
+            [Area { x1: x0, ..*self }, Area { x0: x1, ..*self }, Area { x0, y0: self.y0, x1, y1: y0 }, Area { x0, y0: y1, x1, y1: self.y1 }]
+        } else {
+            [Area { y1: y0, ..*self }, Area { y0: y1, ..*self }, Area { x0: self.x0, y0, x1: x0, y1 }, Area { x0: x1, y0, x1: self.x1, y1 }]
+        };
         around.into_iter().filter(|a| a.x0 < a.x1 && a.y0 < a.y1).collect()
     }
 
@@ -401,10 +409,62 @@ impl Damage {
     }
 }
 
-/// The parts of the window that scrolled since the last frame by whole pixels, and how far: the
-/// largest [`MOVING`] that don't overlap.
+/// The pixels of `area` that stay in it after moving `by`.
+fn moved_of(area: Area, by: (i32, i32), size: (u32, u32)) -> Option<Moved> {
+    let b = area.units();
+    let kept = cut(b, moved(b, (by.0 * PX, by.1 * PX)));
+    (!empty(kept)).then(|| Area::around(kept, size)).flatten().map(|to| Moved { to, by })
+}
+
+/// Cuts any scroller that lies wholly inside another out of it, returning the pieces that
+/// still have pixels to move (at most [`MOVING`] in all).
+fn cut_scrolled(chosen: &[(Area, (i32, i32))], size: (u32, u32)) -> Option<Vec<(Box4, Moved)>> {
+    // Cut larger holes out first so nested holes don't split pieces that are already gone.
+    let mut by_size: Vec<usize> = (0..chosen.len()).collect();
+    by_size.sort_by_key(|&i| std::cmp::Reverse(chosen[i].0.pixels()));
+    let mut out = Vec::with_capacity(MOVING);
+    for (i, &(area, by)) in chosen.iter().enumerate() {
+        let start = out.len();
+        let mut parts = vec![area];
+        let vertical = by.1.abs() > by.0.abs();
+        for &j in &by_size {
+            let other = chosen[j].0;
+            if i != j && other.within(&area) == Some(other) {
+                parts = parts.into_iter().flat_map(|p| p.without_split(&other, vertical)).collect();
+            }
+        }
+        for p in parts {
+            if let Some(m) = moved_of(p, by, size) {
+                if out.len() == MOVING {
+                    return None;
+                }
+                out.push((p.units(), m));
+            }
+        }
+        if i + 1 == chosen.len() && out.len() == start {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Whether every point of `b` lies in some area of `areas`.
+fn covered(b: Box4, areas: &[(Box4, Moved)]) -> bool {
+    if empty(b) {
+        return true;
+    }
+    let Some((a, _)) = areas.iter().find(|(a, _)| a[0] <= b[0] && b[0] < a[2] && a[1] <= b[1] && b[1] < a[3]) else {
+        return false;
+    };
+    let (x, y) = (b[2].min(a[2]), b[3].min(a[3]));
+    covered([x, b[1], b[2], y], areas) && covered([b[0], y, b[2], b[3]], areas)
+}
+
+/// The parts of the window that scrolled since the last frame by whole pixels, and how far:
+/// up to [`MOVING`] disjoint pieces, cutting inner scrollers out of outer ones that contain
+/// them wholly.
 fn scrolled(before: &[Scroller], now: &[Scroller], size: (u32, u32), scale: f32) -> Vec<(Box4, Moved)> {
-    let mut all: Vec<(Box4, Moved)> = Vec::new();
+    let mut all: Vec<(Area, Moved)> = Vec::new();
     // Mostly they are the same ones in the same order; else they are looked up. (A page has
     // as many as it likes.)
     let mut places: Option<HashMap<u64, &Scroller>> = None;
@@ -433,20 +493,28 @@ fn scrolled(before: &[Scroller], now: &[Scroller], size: (u32, u32), scale: f32)
         let up = |v: i32| -(-v).div_euclid(PX) * PX;
         let down = |v: i32| v.div_euclid(PX) * PX;
         let area = [up(area[0]).max(0), up(area[1]).max(0), down(area[2]).min(size.0 as i32 * PX), down(area[3]).min(size.1 as i32 * PX)];
-        if empty(area) {
-            continue;
-        }
-        let kept = cut(area, moved(area, (by.0 * PX, by.1 * PX)));
-        let Some(to) = (!empty(kept)).then(|| Area::around(kept, size)).flatten() else { continue };
-        all.push((area, Moved { to, by }));
+        let Some(area) = (!empty(area)).then(|| Area::around(area, size)).flatten() else { continue };
+        let Some(m) = moved_of(area, by, size) else { continue };
+        all.push((area, m));
     }
     all.sort_by_key(|(_, m)| std::cmp::Reverse(m.to.pixels()));
+    let mut chosen: Vec<(Area, (i32, i32))> = Vec::new();
     let mut best: Vec<(Box4, Moved)> = Vec::new();
     for (area, m) in all {
-        if best.iter().all(|(b, _)| empty(cut(*b, area))) {
-            best.push((area, m));
-            if best.len() == MOVING {
-                break;
+        let ok = chosen.iter().all(|(other, _)| other.within(&area).is_none_or(|part| *other != area && (part == *other || part == area)));
+        if !ok {
+            continue;
+        }
+        chosen.push((area, m.by));
+        match cut_scrolled(&chosen, size) {
+            Some(pieces) => {
+                best = pieces;
+                if best.len() == MOVING {
+                    break;
+                }
+            }
+            None => {
+                chosen.pop();
             }
         }
     }
@@ -502,13 +570,12 @@ pub(crate) fn compare(
     let whole = Area::all(size).units();
     let scrolled = scrolled(scrolled_before, scrolled_now, size, scale);
     let list = |items: &[Item], by: (i32, i32), kept: Option<Box4>, areas: &[(Box4, Moved)]| -> Vec<(u64, Box4)> {
-        let within = |ink: Box4, b: Box4| ink[0] >= b[0] && ink[1] >= b[1] && ink[2] <= b[2] && ink[3] <= b[3];
         items
             .iter()
             .filter_map(|i| {
                 let ink = cut(moved(i.ink, by), kept.unwrap_or(whole));
                 // Around what scrolls, only what reaches out of it counts.
-                (!empty(ink) && !areas.iter().any(|(a, _)| within(ink, *a))).then(|| (i.key(by, kept), ink))
+                (!empty(ink) && !covered(ink, areas)).then(|| (i.key(by, kept), ink))
             })
             .collect()
     };
@@ -604,12 +671,67 @@ mod tests {
             (a.y0..a.y1).for_each(|y| (a.x0..a.x1).for_each(|x| times[(y * SIZE.0 + x) as usize] += 1));
         }
         assert!(times.iter().all(|t| *t == 1));
-        // Of two that overlap the larger one moves.
+        // Of two that partially overlap the larger one moves.
         let over = |y: f32| {
             [Scroller { id: 1, area: left, at: (0.0, y) }, Scroller { id: 2, area: Rect::new(50.0, 0.0, 60.0, 50.0), at: (0.0, y) }]
         };
         let found = scrolled(&over(0.0), &over(5.0), SIZE, 1.0);
         assert_eq!(found.iter().map(|(_, m)| m.to).collect::<Vec<_>>(), [area(0, 0, 90, 95)]);
+        // One wholly inside the other is cut out of it, so both move their own way.
+        let (outer, inner) = (Rect::new(0.0, 0.0, 200.0, 100.0), Rect::new(40.0, 20.0, 120.0, 60.0));
+        let nested_scene = |a: f32, b: f32| {
+            let outer_back = std::iter::once(Quad::rect(outer, Color::WHITE).clip(outer));
+            let outer_left = (0..20).map(|i| quad(5.0, i as f32 * 30.0 - a, 25.0, 20.0).clip(outer));
+            let outer_right = (0..20).map(|i| quad(170.0, i as f32 * 30.0 - a, 25.0, 20.0).clip(outer));
+            let inner_back = std::iter::once(Quad::rect(inner, Color::WHITE).clip(inner));
+            let inner_rows = (0..20).map(|i| quad(50.0, 20.0 + i as f32 * 25.0 - b, 80.0, 15.0).clip(inner));
+            outer_back
+                .chain(outer_left)
+                .chain(outer_right)
+                .chain(inner_back)
+                .chain(inner_rows)
+                .filter(|q| q.covers().is_some_and(|r| r.h > 0.0))
+                .collect::<Vec<_>>()
+        };
+        let nested_at = |a: f32, b: f32| [(1, outer, a), (2, inner, b)].map(|(id, area, y)| Scroller { id, area, at: (0.0, y) });
+        let nd = compare(
+            (&list(&nested_scene(100.0, 90.0)), &nested_at(100.0, 90.0)),
+            (&list(&nested_scene(110.0, 80.0)), &nested_at(110.0, 80.0)),
+            SIZE,
+            1.0,
+        );
+        assert_eq!(
+            nd.moved,
+            [
+                Moved { to: area(0, 0, 40, 90), by: (0, -10) },
+                Moved { to: area(160, 0, 200, 90), by: (0, -10) },
+                Moved { to: area(40, 0, 160, 10), by: (0, -10) },
+                Moved { to: area(40, 80, 160, 90), by: (0, -10) },
+                Moved { to: area(40, 30, 160, 80), by: (0, 10) },
+            ]
+        );
+        // Every pixel of the window is moved or stays, once.
+        let mut times = vec![0; (SIZE.0 * SIZE.1) as usize];
+        for a in nd.stays(SIZE).iter().chain(nd.moved.iter().map(|m| &m.to)) {
+            (a.y0..a.y1).for_each(|y| (a.x0..a.x1).for_each(|x| times[(y * SIZE.0 + x) as usize] += 1));
+        }
+        assert!(times.iter().all(|t| *t == 1));
+        // Only the newly scrolled-in strips and the edge between outer and inner are painted again.
+        assert!((4400..5000).contains(&nd.pixels()), "{:?} ({})", nd.areas, nd.pixels());
+        assert!(nd.areas.iter().any(|a| a.within(&area(40, 10, 160, 20)) == Some(area(40, 10, 160, 20))), "{:?}", nd.areas);
+        // Works even when the inner keeps more pixels than the outer.
+        let big_inner = scrolled(&nested_at(100.0, 90.0), &nested_at(170.0, 95.0), SIZE, 1.0);
+        assert_eq!(
+            big_inner.iter().map(|(_, m)| *m).collect::<Vec<_>>(),
+            [
+                Moved { to: area(40, 20, 160, 75), by: (0, -5) },
+                Moved { to: area(0, 0, 40, 30), by: (0, -70) },
+                Moved { to: area(160, 0, 200, 30), by: (0, -70) },
+            ]
+        );
+        // Identical areas still pick only the better one.
+        let same = |a: f32, b: f32| [(1, outer, a), (2, outer, b)].map(|(id, area, y)| Scroller { id, area, at: (0.0, y) });
+        assert_eq!(scrolled(&same(0.0, 0.0), &same(20.0, 5.0), SIZE, 1.0).len(), 1);
         // And no more than so many.
         let many = |y: f32| {
             (0..20).map(|i| Scroller { id: i, area: Rect::new(i as f32 * 10.0, 0.0, 10.0, 50.0), at: (0.0, y) }).collect::<Vec<_>>()

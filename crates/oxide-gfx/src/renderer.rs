@@ -722,15 +722,28 @@ mod tests {
         Thing { at, fixed: r.below(12) == 0, clip, what }
     }
 
-    fn build(scene: &mut Scene, text: &mut TextSystem, things: &[Thing], scroll: f32, frame: Rect) {
-        scene.clear();
-        scene.layer(0).under.push(Quad::rect(frame, Color::WHITE));
-        scene.scrollers.push(Scroller { id: 9, area: frame, at: (0.0, scroll) });
+    fn add_scrolled(
+        scene: &mut Scene,
+        text: &mut TextSystem,
+        things: &[Thing],
+        scroller: Scroller,
+        back: Option<Color>,
+        base_layer: usize,
+    ) {
+        let (frame, scroll) = (scroller.area, scroller.at);
+        if let Some(c) = back {
+            scene.layer(base_layer).under.push(Quad::rect(frame, c));
+        }
+        scene.scrollers.push(scroller);
         for (i, t) in things.iter().enumerate() {
-            let dy = if t.fixed { frame.y - (t.at.1 - t.at.1 % 100.0) } else { frame.y - scroll };
-            let (x, y) = (frame.x + t.at.0, t.at.1 + dy);
-            let clip = t.clip.map_or(frame, |c| c.translate(frame.x, dy).intersect(&frame));
-            let layer = scene.layer(i * 4 / things.len());
+            let (dx, dy) = if t.fixed {
+                (frame.x - (t.at.0 - t.at.0 % 100.0), frame.y - (t.at.1 - t.at.1 % 100.0))
+            } else {
+                (frame.x - scroll.0, frame.y - scroll.1)
+            };
+            let (x, y) = (t.at.0 + dx, t.at.1 + dy);
+            let clip = t.clip.map_or(frame, |c| c.translate(dx, dy).intersect(&frame));
+            let layer = scene.layer(base_layer + i * 4 / things.len());
             match &t.what {
                 What::Quad(q) => layer.under.push(q.at(x, y).clip(clip)),
                 What::Image(d) => layer.images.push((
@@ -749,6 +762,11 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn build(scene: &mut Scene, text: &mut TextSystem, things: &[Thing], scroll: f32, frame: Rect) {
+        scene.clear();
+        add_scrolled(scene, text, things, Scroller { id: 9, area: frame, at: (0.0, scroll) }, Some(Color::WHITE), 0);
     }
 
     /// The colours of a 64 x 64 window with `scene` in it.
@@ -1020,7 +1038,9 @@ mod tests {
         let seeds = std::env::var("OXIDE_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(12);
         // On one thread: Windows' software renderer (`d3d10warp.dll`) crashes when several
         // devices of one process paint at the same time.
-        compare_pictures(&(0..seeds).collect::<Vec<u64>>());
+        let list: Vec<u64> = (0..seeds).collect();
+        compare_pictures(&list);
+        compare_nested_pictures(&list);
     }
 
     /// (See [`kept_pictures_are_like_new_ones`]: only one test paints at a time.)
@@ -1070,5 +1090,94 @@ mod tests {
             }
         }
         assert!(stayed >= frames / 4, "only {stayed} frames kept any of the last");
+    }
+
+    /// An inner scrolling part inside an outer one, both moving at once with various offsets
+    /// (vertical, horizontal, diagonal, opposite, and fractional).
+    fn compare_nested_pictures(seeds: &[u64]) {
+        let _one = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let (w, h, frames) = (330, 260, seeds.len() as u32 * 14);
+        let make = || pollster::block_on(Offscreen::new(w, h, 1.0, true));
+        let Some((mut kept, mut new)) = make().zip(make()) else { return };
+        let (mut scene, mut stayed) = (Scene::default(), 0);
+        for &seed in seeds {
+            let r = &mut Random(seed ^ 0x51a7_cafe);
+            let scale = [1.0, 1.0, 1.25, 1.5][r.below(4) as usize];
+            (kept.scale, new.scale) = (scale, scale);
+            let outer = Rect::new(8.0, 12.0, 240.0, 180.0);
+            let inner = match r.below(4) {
+                0 => Rect::new(56.0, 44.0, 120.0, 96.0),
+                1 => Rect::new(8.0, 44.0, 110.0, 100.0),
+                2 => Rect::new(48.5, 36.5, 131.0, 101.0),
+                _ => Rect::new(28.0, 24.0, 196.0, 148.0),
+            };
+            let inner_back = [Some(Color::WHITE), Some(Color::rgba(0.95, 0.95, 1.0, 0.6)), None][r.below(3) as usize];
+            let inner_layer = if seed.is_multiple_of(2) { 4 } else { 0 };
+            let mut outer_things: Vec<Thing> = (0..5 + r.below(80)).map(|_| thing(r)).collect();
+            let mut inner_things: Vec<Thing> = (0..5 + r.below(60)).map(|_| thing(r)).collect();
+            let (mut s_out, mut s_in) = ((0.0f32, 0.0f32), (0.0f32, 0.0f32));
+            let delta = |r: &mut Random| {
+                let d = r.below(61) as f32 - 30.0;
+                if r.below(5) == 0 { d * 0.8 } else { d }
+            };
+            for step in 0..14 {
+                // Move both at once with varied vertical, horizontal, and diagonal steps.
+                match r.below(5) {
+                    0 => {
+                        s_out.1 = (s_out.1 + delta(r)).clamp(0.0, 1800.0);
+                        s_in.1 = (s_in.1 + delta(r)).clamp(0.0, 1800.0);
+                    }
+                    1 => {
+                        s_out.0 = (s_out.0 + delta(r)).clamp(0.0, 200.0);
+                        s_in.0 = (s_in.0 + delta(r)).clamp(0.0, 200.0);
+                    }
+                    2 => {
+                        s_out = ((s_out.0 + delta(r)).clamp(0.0, 200.0), (s_out.1 + delta(r)).clamp(0.0, 1800.0));
+                        s_in = ((s_in.0 + delta(r)).clamp(0.0, 200.0), (s_in.1 + delta(r)).clamp(0.0, 1800.0));
+                    }
+                    3 => {
+                        // Outer moves far (small kept strip), inner moves a little (larger kept area).
+                        s_out.1 = (s_out.1 + 100.0).rem_euclid(1800.0);
+                        s_in.1 = (s_in.1 + 8.0).clamp(0.0, 1800.0);
+                    }
+                    _ => {
+                        s_out.1 = (s_out.1 - 12.0).clamp(0.0, 1800.0);
+                        s_in.1 = (s_in.1 + 16.0).clamp(0.0, 1800.0);
+                    }
+                }
+                if r.below(3) == 0 {
+                    let list = if r.below(2) == 0 { &mut outer_things } else { &mut inner_things };
+                    let (i, j) = (r.below(list.len() as u32) as usize, r.below(list.len() as u32) as usize);
+                    match r.below(4) {
+                        0 => list[i] = thing(r),
+                        1 => list.swap(i, j),
+                        2 => list.insert(i, thing(r)),
+                        _ if list.len() > 2 => drop(list.remove(i)),
+                        _ => {}
+                    }
+                }
+                let build_both = |scene: &mut Scene, text: &mut TextSystem| {
+                    scene.clear();
+                    add_scrolled(scene, text, &outer_things, Scroller { id: 1, area: outer, at: s_out }, Some(Color::WHITE), 0);
+                    add_scrolled(scene, text, &inner_things, Scroller { id: 2, area: inner, at: s_in }, inner_back, inner_layer);
+                };
+                let clear = Color::rgba(0.2, 0.3, 0.4, 1.0);
+                build_both(&mut scene, &mut kept.text);
+                stayed += (kept.render(&scene, clear).painted < 1.0) as u32;
+                build_both(&mut scene, &mut new.text);
+                new.forget();
+                new.render(&scene, clear);
+                let (a, b) = (kept.pixels().unwrap(), new.pixels().unwrap());
+                let wrong = a.iter().zip(&b).position(|(a, b)| a.abs_diff(*b) > 2);
+                if let Some(i) = wrong {
+                    let (x, y, count) = (i as u32 / 4 % w, i as u32 / 4 / w, a.iter().zip(&b).filter(|(a, b)| a.abs_diff(**b) > 2).count());
+                    panic!(
+                        "nested seed {seed}, step {step}, scale {scale}, s_out {s_out:?}, s_in {s_in:?}: {count} values differ, the first at {x}, {y}: {} for {}",
+                        a[i], b[i]
+                    );
+                }
+            }
+        }
+        assert!(stayed >= frames / 4, "nested: only {stayed} frames kept any of the last");
     }
 }

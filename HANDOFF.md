@@ -2266,6 +2266,11 @@ It is still slower than before, more so on the bench pages, where measuring text
 - A page's own `Link` header (`preload`, `modulepreload`, `preconnect`, `dns-prefetch`) is followed as soon as the headers are there, before the body (`ahead.rs`, `of_header`), with the document's `<link>`s to the same limits together. Not for frames.
 - **Not done:** `103 Early Hints`. Over HTTP/2 hyper gives them to nobody, and most servers send them that way; over HTTP/1.1 and HTTP/3 they could be read.
 
+### Phase 28's leftovers (28-B, 28-E)
+
+- **28-E:** a part that scrolls wholly inside another one is cut out of it, and both move their own pixels (eight pieces at most, `damage.rs`). Parts that overlap otherwise are still painted again.
+- **28-B:** kept code is opened without a second copy. **Not done:** the two smaller copies (`Blob::visit_bytes`, the start of `ipc::frame`), and letting go of the second window picture while nothing scrolls (about 8 MB at 1920x1080). The browser's memory was not measured again.
+
 ### A slow computer (30-j, a stand-in only)
 
 Two cores (`start /affinity 3`) beside all, this computer, medians in ms: a page's runtime 2.9 / 3.9, a page in its own process 18.5 / 22.0, a worker 22.0 / 24.5; a scrolled frame 0.25 / 0.28 to 0.32. Neither a slow processor nor a simple graphics card: the row goes on to 41-e.
