@@ -4,8 +4,8 @@ use std::cell::OnceCell;
 use std::sync::Arc;
 
 use oxide_css::counters::{CounterStyles, Part};
-use oxide_css::style::{BgSize, Display, Float, ListStylePosition, ListStyleType, Overflow, Position};
-use oxide_css::values::{LengthPercentage as LP, Rgba, clamp_length};
+use oxide_css::style::{BgSize, BorderStyle, BoxSizing, Display, Float, ListStylePosition, ListStyleType, Overflow, Position};
+use oxide_css::values::{LengthPercentage as LP, LengthPercentageAuto as LPA, Rgba, clamp_length};
 use oxide_css::{ComputedStyle, Styles};
 use oxide_html::checked::flag;
 use oxide_html::{Document, FormState, NodeData, NodeId, form};
@@ -491,6 +491,7 @@ impl<'a> Builder<'a> {
         let px = |l: oxide_css::values::LengthPercentageAuto| l.lp().filter(|l| l.percent == 0.0).map(|l| l.px);
         let sane = |v: &f32| v.is_finite();
         let attr_px = |a: &str| e.attr(a).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(sane);
+        let limits = |w: f32, h: f32| within(style, w, h);
         // `own`: the size it has by itself, if that has a shape to keep.
         let size = |own: Option<(f32, f32)>, (dw, dh): (f32, f32)| {
             let shape = own.map(|(w, h)| w / h).filter(|r| r.is_finite() && *r > 0.0);
@@ -505,6 +506,8 @@ impl<'a> Builder<'a> {
                 (Some(w), Some(h), _) => (w, h),
                 (Some(w), None, Some(r)) => (w, w / r),
                 (None, Some(h), Some(r)) => (h * r, h),
+                // Limits in px keep its shape too (CSS 2.2 §10.4).
+                (None, None, Some(_)) if dw > 0.0 && dh > 0.0 => limits(dw, dh),
                 (w, h, _) => (w.unwrap_or(dw), h.unwrap_or(dh)),
             };
             (clamp_length(w), clamp_length(h), ratio)
@@ -967,6 +970,55 @@ impl<'a> Builder<'a> {
         flush(&mut run, &mut out);
         out.append(&mut absolute);
         out
+    }
+}
+
+/// The size of a picture that is `w` by `h` px within its limits in px, of the same shape as
+/// far as they let it.
+fn within(s: &ComputedStyle, w: f32, h: f32) -> (f32, f32) {
+    let px = |l: LP| (l.percent == 0.0).then_some(l.px);
+    let border = |w: f32, st: BorderStyle| if st == BorderStyle::None { 0.0 } else { w };
+    let (p, bw, bs) = (&s.padding, &s.border_width, &s.border_style);
+    let (edges_w, edges_h) = match s.box_sizing {
+        BoxSizing::ContentBox => (0.0, 0.0),
+        BoxSizing::BorderBox => (
+            p.left.px + p.right.px + border(bw.left, bs.left) + border(bw.right, bs.right),
+            p.top.px + p.bottom.px + border(bw.top, bs.top) + border(bw.bottom, bs.bottom),
+        ),
+    };
+    let least = |l: LPA, edges: f32| l.lp().and_then(px).map_or(0.0, |l| (l - edges).max(0.0));
+    let (min_w, min_h) = (least(s.min_width, edges_w), least(s.min_height, edges_h));
+    let max_w = s.max_width.lp().and_then(px).map_or(f32::INFINITY, |l| (l - edges_w).max(0.0)).max(min_w);
+    let max_h = s.max_height.and_then(px).map_or(f32::INFINITY, |l| (l - edges_h).max(0.0)).max(min_h);
+    // How much larger or smaller each side wants it.
+    let (by_w, by_h) = (w.clamp(min_w, max_w) / w, h.clamp(min_h, max_h) / h);
+    let by = match (by_w < 1.0, by_h < 1.0) {
+        (true, _) | (_, true) if by_w <= 1.0 && by_h <= 1.0 => by_w.min(by_h),
+        (false, false) => by_w.max(by_h),
+        // One is too large while the other is too small: it can't keep its shape.
+        _ => return (w.clamp(min_w, max_w), h.clamp(min_h, max_h)),
+    };
+    ((w * by).clamp(min_w, max_w), (h * by).clamp(min_h, max_h))
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    #[test]
+    fn limits_in_px_keep_the_shape_of_a_picture() {
+        let of = |f: &dyn Fn(&mut ComputedStyle)| {
+            let mut s = ComputedStyle::inherit(&ComputedStyle::initial());
+            f(&mut s);
+            within(&s, 200.0, 80.0)
+        };
+        assert_eq!(of(&|_| {}), (200.0, 80.0));
+        // The logo of gov.br.
+        assert_eq!(of(&|s| s.max_height = Some(LP::px(40.0))), (100.0, 40.0));
+        assert_eq!(of(&|s| s.max_width = LPA::Lp(LP::px(50.0))), (50.0, 20.0));
+        assert_eq!(of(&|s| s.min_height = LPA::Lp(LP::px(160.0))), (400.0, 160.0));
+        let both = |s: &mut ComputedStyle| (s.max_width, s.min_height) = (LPA::Lp(LP::px(100.0)), LPA::Lp(LP::px(90.0)));
+        assert_eq!(of(&both), (100.0, 90.0), "it can't");
     }
 }
 
