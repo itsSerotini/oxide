@@ -1478,11 +1478,16 @@ impl<'t> Ctx<'t, '_> {
 
         frag.border_widths = [bd.t, bd.r, bd.b, bd.l];
         frag.padding = [pd.t, pd.r, pd.b, pd.l];
+        frag.zoom = if s.zoom == 1.0 { 0.0 } else { s.zoom };
         frag.container = (container != ContainerType::Normal).then_some((content_w, h));
         let (ox, oy) = (s.overflow_x, s.overflow_y);
         let overflow = (ox, oy) != (Overflow::Visible, Overflow::Visible) && (b.node.is_none() || b.node != self.viewport_overflow);
         if clip_content || overflow {
             frag.clip = Some(Rect::new(bd.l, bd.t, bb_w - bd.h(), frag.rect.h - bd.v()));
+            // (An item that sticks out can't have the line stand on what isn't seen.)
+            if matches!(b.kind, BoxKind::Flex) {
+                frag.baseline = frag.baseline.map(|bl| bl.clamp(0.0, frag.rect.h));
+            }
             if overflow && (scrolls(ox) || scrolls(oy)) {
                 // Beside an axis that scrolls, `visible` is `auto` (CSS Overflow §3.1).
                 let user = |o| matches!(o, Overflow::Visible | Overflow::Auto | Overflow::Scroll);

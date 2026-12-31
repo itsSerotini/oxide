@@ -204,6 +204,9 @@ keyword_enum!(Overflow { Visible = "visible", Hidden = "hidden", Clip = "clip", 
 keyword_enum!(Cursor {
     Auto = "auto", Default = "default", None = "none", Pointer = "pointer", Text = "text", VerticalText = "vertical-text",
     Help = "help", Wait = "wait", Progress = "progress", Crosshair = "crosshair", Move = "move", Grab = "grab",
+    AllScroll = "all-scroll", Cell = "cell", Copy = "copy", Alias = "alias", NoDrop = "no-drop", ContextMenu = "context-menu",
+    NResize = "n-resize", SResize = "s-resize", EResize = "e-resize", WResize = "w-resize", NeResize = "ne-resize",
+    NwResize = "nw-resize", SeResize = "se-resize", SwResize = "sw-resize", NeswResize = "nesw-resize", NwseResize = "nwse-resize",
     Grabbing = "grabbing", NotAllowed = "not-allowed", ColResize = "col-resize", RowResize = "row-resize",
     EwResize = "ew-resize", NsResize = "ns-resize", ZoomIn = "zoom-in", ZoomOut = "zoom-out",
 } default Auto);
@@ -3776,10 +3779,12 @@ fn declare<'a>(
     let initial = &*INITIAL;
     // Whether the last font size has a name, and whether anything was said of the font.
     let (mut named, mut font_said) = (false, false);
+    // Or the size is that of a style where this was seen to.
+    let mut seen_to = false;
     // Two passes: font properties first, so em units elsewhere see the final font-size, and
     // `color`, so that others see that.
     for pass in 0..2 {
-        if pass == 1 && font_said && !s.font_absolute {
+        if pass == 1 && font_said && !s.font_absolute && !seen_to {
             // Text of one width has another size, unless one is said for it.
             let mono = |f: &[String]| matches!(f, [one] if one.eq_ignore_ascii_case("monospace"));
             match (mono(&s.font_family), mono(&parent.font_family)) {
@@ -3827,6 +3832,7 @@ fn declare<'a>(
                     return;
                 }
                 if name == "font-size" {
+                    seen_to = reverted.is_some();
                     named = keyword(v).is_some_and(|k| k == "initial" || FONT_SIZE_KEYWORDS.iter().any(|(n, _)| *n == k));
                 }
                 font_said |= name.starts_with("font-");

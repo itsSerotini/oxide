@@ -248,8 +248,25 @@ impl<'t> Ctx<'t, '_> {
             }
             y += line.cross + row_gap + between;
         }
+        Self::within_reach(s, &all, &mut places);
         self.put_items(all, places, off, frag);
         height
+    }
+
+    /// What runs against the usual way and doesn't fit begins before its container, where
+    /// scrolling doesn't get. (Browsers scroll there backwards; here it begins at the edge.)
+    fn within_reach(s: &ComputedStyle, all: &[Item<'t>], places: &mut [(f32, f32)]) {
+        let wrapped = s.flex_wrap == FlexWrap::WrapReverse;
+        let (across, down) = match s.flex_direction {
+            FlexDirection::Row => (false, wrapped),
+            FlexDirection::RowReverse => (true, wrapped),
+            FlexDirection::Column => (wrapped, false),
+            FlexDirection::ColumnReverse => (wrapped, true),
+        };
+        let first = |from: &dyn Fn(&Item<'t>, (f32, f32)) -> f32| all.iter().zip(&*places).map(|(it, p)| from(it, *p)).fold(0.0, f32::min);
+        let dx = if across && scrolls(s.overflow_x) { first(&|it, p| p.0 - it.mg.l) } else { 0.0 };
+        let dy = if down && scrolls(s.overflow_y) { first(&|it, p| p.1 - it.mg.t) } else { 0.0 };
+        places.iter_mut().for_each(|p| *p = (p.0 - dx, p.1 - dy));
     }
 
     fn flex_column(
@@ -375,6 +392,7 @@ impl<'t> Ctx<'t, '_> {
             }
             x += line.cross + col_gap + between;
         }
+        Self::within_reach(s, &all, &mut places);
         self.put_items(all, places, off, frag);
         height
     }
@@ -424,6 +442,17 @@ mod tests {
         // Text goes from 5 px below the top to 5 above the bottom, and 2 of that are below the line.
         let b = boxes("<div id=d>x<span id=s><a><i></i></a></span></div>", css, 200.0);
         assert_eq!((b["s"].y, b["s"].h, b["d"].h), (0.0, 34.0, 34.0));
+    }
+
+    #[test]
+    fn what_scrolls_can_be_reached_also_in_reverse() {
+        let at = |css: &str| {
+            let html = format!("<div style='display:flex;flex-direction:column-reverse;height:15px;{css}'><i id=a></i><i id=b></i></div>");
+            let b = boxes(&html, "i{flex:none;height:10px}", 200.0);
+            (b["a"].y - b["b"].y, b["b"].y - 8.0)
+        };
+        assert_eq!(at(""), (10.0, -5.0));
+        assert_eq!(at("overflow:auto"), (10.0, 0.0));
     }
 
     #[test]

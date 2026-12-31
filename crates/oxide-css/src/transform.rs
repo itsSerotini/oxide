@@ -340,7 +340,22 @@ impl Function {
             (Rotate(a), Rotate(b)) => Rotate(mix(a, b)),
             (Skew(a, b), Skew(c, d)) => Skew(mix(a, c), mix(b, d)),
             (Matrix(a), Matrix(b)) => Matrix(a.mix(b, t)),
-            (Turn(x, a), Turn(y, b)) if x == y => Turn(x, mix(a, b)),
+            (Turn(..) | Rotate(_), Turn(..) | Rotate(_)) => {
+                let turn = |f| match f {
+                    Turn(axis, a) => (axis, a),
+                    Rotate(a) => ([0.0, 0.0, 1.0], a),
+                    _ => ([0.0; 3], 0.0),
+                };
+                let ((x, a), (y, b)) = (turn(self), turn(to));
+                // (One that doesn't turn does so about any axis.)
+                if x == y || b == 0.0 {
+                    Turn(x, mix(a, b))
+                } else if a == 0.0 {
+                    Turn(y, mix(a, b))
+                } else {
+                    turn_between((x, a), (y, b), t)
+                }
+            }
             (Flat, Flat) => Flat,
             _ => return None,
         })
@@ -420,6 +435,28 @@ impl Functions {
 }
 
 const UNTURNED: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+
+/// The shortest way between turns about two axes (CSS Transforms 2 §12, with quaternions).
+fn turn_between((x, a): ([f32; 3], f32), (y, b): ([f32; 3], f32), t: f64) -> Function {
+    let of = |axis: [f32; 3], angle: f32| {
+        let (sin, cos) = (f64::from(angle).to_radians() / 2.0).sin_cos();
+        [f64::from(axis[0]) * sin, f64::from(axis[1]) * sin, f64::from(axis[2]) * sin, cos]
+    };
+    let (p, mut q) = (of(x, a), of(y, b));
+    let mut dot: f64 = p.iter().zip(&q).map(|(a, b)| a * b).sum();
+    if dot < 0.0 {
+        q = q.map(|v| -v);
+        dot = -dot;
+    }
+    let angle = dot.min(1.0).acos();
+    let (m, n) = if angle < 1e-6 { (1.0 - t, t) } else { (((1.0 - t) * angle).sin() / angle.sin(), (t * angle).sin() / angle.sin()) };
+    let r: [f64; 4] = std::array::from_fn(|i| p[i] * m + q[i] * n);
+    let sin = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+    if sin < 1e-9 {
+        return Function::Turn(x, 0.0);
+    }
+    Function::Turn([r[0] / sin, r[1] / sin, r[2] / sin].map(|v| v as f32), (2.0 * sin.atan2(r[3])).to_degrees() as f32)
+}
 
 /// Turns with `b` first, then with `a`.
 pub fn turn_after(a: &[f32; 9], b: &[f32; 9]) -> [f32; 9] {
@@ -660,6 +697,19 @@ mod tests {
         assert!(!back("scaleX(-1)") && !back("rotate(180deg)") && !back("rotateY(60deg)") && !back("rotateY(180deg) rotateY(180deg)"));
         let half = Functions::mix(None, list("rotateY(180deg)").unwrap().as_ref(), 1.0 / 3.0);
         assert!((half.whole().m[0] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn what_turns_in_space_does_so_on_the_way_too() {
+        let between = |a: &str, b: &str, t: f64| {
+            let (a, b) = (list(a).unwrap(), list(b).unwrap());
+            Functions::mix(a.as_ref(), b.as_ref(), t).whole().m.map(|v| (v * 100.0).round() / 100.0)
+        };
+        assert_eq!(between("rotateX(90deg)", "rotate(0deg)", 0.5), [1.0, 0.0, 0.0, 0.71]);
+        assert_eq!(between("rotateX(0deg)", "rotateY(180deg)", 0.25), [0.71, 0.0, 0.0, 1.0]);
+        assert_eq!(between("none", "rotateY(180deg)", 0.25), [0.71, 0.0, 0.0, 1.0]);
+        assert_eq!(between("rotateX(90deg)", "rotateY(90deg)", 0.5), [0.67, 0.33, 0.33, 0.67]);
+        assert_eq!(between("rotate3d(1, 1, 0, 90deg)", "rotate3d(0, 1, 1, 180deg)", 0.5), [-0.45, 0.82, 0.08, 0.45]);
     }
 
     #[test]

@@ -1170,8 +1170,9 @@ fn compound_matches(c: &Compound, doc: &Document, state: &ElementState, el: Node
         // The page itself, where a scope that nothing starts begins.
         return el == Document::ROOT && state.scope == Some(el) && c.is_scope();
     };
-    // From inside its shadow tree a host has nothing to go by.
-    if state.tree.is_some() && doc.shadow_root(el) == state.tree && !c.pseudos.iter().any(Pseudo::is_about_host) {
+    // From inside its shadow tree a host has nothing to go by, but that a scope begins there.
+    let scope = || state.scope == Some(el) && c.is_scope();
+    if state.tree.is_some() && doc.shadow_root(el) == state.tree && !c.pseudos.iter().any(Pseudo::is_about_host) && !scope() {
         return false;
     }
     if c.pseudos.iter().any(|p| matches!(p, Pseudo::Host(_)))

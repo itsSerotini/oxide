@@ -632,6 +632,8 @@ pub struct Fragment {
     /// bottom, left).
     pub sticky: Option<[Option<f32>; 4]>,
     pub positioned: bool,
+    /// CSS `zoom` (0: none).
+    pub zoom: f32,
     /// `position: absolute | fixed`: out of its parent's flow.
     pub absolute: bool,
     pub z: i32,
@@ -1404,7 +1406,13 @@ impl<'f> Flattener<'f> {
             } else {
                 self.geo.boxes.push(Self::region(r, n, space, RegionKind::Box));
             }
-            if f.border_widths != [0.0; 4] || f.positioned || content_size.0 > r.w || content_size.1 > r.h || f.contains_absolute || f.fixed
+            if f.border_widths != [0.0; 4]
+                || f.positioned
+                || content_size.0 > r.w
+                || content_size.1 > r.h
+                || f.contains_absolute
+                || f.fixed
+                || f.zoom != 0.0
             {
                 self.geo.metrics.push((
                     n,
@@ -1413,6 +1421,7 @@ impl<'f> Flattener<'f> {
                         content: content_size,
                         positioned: f.positioned || f.contains_absolute,
                         fixed: f.fixed,
+                        zoom: f.zoom,
                     },
                 ));
             }

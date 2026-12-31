@@ -863,27 +863,37 @@
   const mkRect = (x, y, w, h) => new DOMRect(x, y, w, h);
   const rect = () => new DOMRect();
   // Sizes and scrolling of elements. The root element stands for the viewport and the page.
+  // Sizes are said as if there were no CSS `zoom`.
+  const zoomOf = (id) => { const m = O.metrics(id); return m ? m[8] : 1; };
   const clientSize = (el, axis) => {
     if (el === document.documentElement) return axis ? innerHeight : innerWidth;
     const m = O.metrics(el.__oxideId), r = m && O.pageRect(el.__oxideId);
-    return r ? Math.max(0, Math.round(r[2 + axis] - (axis ? m[0] + m[2] : m[1] + m[3]))) : 0;
+    return r ? Math.max(0, Math.round((r[2 + axis] - (axis ? m[0] + m[2] : m[1] + m[3])) / m[8])) : 0;
   };
   const scrollSize = (el, axis) => {
     if (el === document.documentElement) return Math.max(axis ? innerHeight : innerWidth, Math.round(O.scrollState(true)[2 + axis]));
     const m = O.metrics(el.__oxideId, true);
-    return m ? Math.max(Math.round(m[4 + axis]), clientSize(el, axis)) : 0;
+    return m ? Math.max(Math.round(m[4 + axis] / m[8]), clientSize(el, axis)) : 0;
   };
   const offsetIn = (el, axis) => {
     const r = O.pageRect(el.__oxideId), parent = r && el.offsetParent;
-    if (!parent) return r ? Math.round(r[axis]) : 0;
-    if (parent === document.body) return Math.round(r[axis]);
+    if (!r) return 0;
+    const z = zoomOf(el.__oxideId);
+    if (!parent || parent === document.body) return Math.round(r[axis] / z);
     const p = O.pageRect(parent.__oxideId), m = O.metrics(parent.__oxideId);
-    return Math.round(r[axis] - (p ? p[axis] : 0) - (m ? m[axis ? 0 : 3] : 0));
+    return Math.round((r[axis] - (p ? p[axis] : 0) - (m ? m[axis ? 0 : 3] : 0)) / z);
   };
-  const scrollPosition = (el) => (el === document.documentElement ? O.scrollState() : O.elScroll(el.__oxideId));
+  const scrollPosition = (el) => {
+    if (el === document.documentElement) return O.scrollState();
+    const at = O.elScroll(el.__oxideId);
+    if (!at[0] && !at[1]) return at;
+    const z = zoomOf(el.__oxideId);
+    return z === 1 ? at : [at[0] / z, at[1] / z];
+  };
   // `behavior`: "smooth", "instant", or as the element's style says.
   const scrollElement = (el, x, y, behavior) => {
     const page = el === document.documentElement;
+    if (!page) { const z = zoomOf(el.__oxideId); if (z !== 1) { x *= z; y *= z; } }
     const how = behavior === 'smooth' ? 1 : behavior === 'instant' ? 2 : 0;
     if (page ? O.scrollTo(Number(x) || 0, Number(y) || 0, how, el.__oxideId) : O.setElScroll(el.__oxideId, Number(x) || 0, Number(y) || 0, how)) queueScroll(page ? document : el);
   };
@@ -1284,15 +1294,16 @@
     scrollBy(x, y) { const at = scrollPosition(this), by = scrollArguments(x, y, [0, 0]); scrollElement(this, at[0] + by[0], at[1] + by[1], scrollBehavior(x)); }
     getBoundingClientRect() { const r = O.rect(this.__oxideId); return r ? mkRect(...r) : rect(); }
     getClientRects() { const r = O.rect(this.__oxideId); return r ? [mkRect(...r)] : []; }
-    get offsetWidth() { const r = O.pageRect(this.__oxideId); return r ? Math.round(r[2]) : 0; }
-    get offsetHeight() { const r = O.pageRect(this.__oxideId); return r ? Math.round(r[3]) : 0; }
+    get offsetWidth() { const r = O.pageRect(this.__oxideId); return r ? Math.round(r[2] / zoomOf(this.__oxideId)) : 0; }
+    get offsetHeight() { const r = O.pageRect(this.__oxideId); return r ? Math.round(r[3] / zoomOf(this.__oxideId)) : 0; }
     get offsetParent() {
       const m = O.metrics(this.__oxideId);
       if (this === document.documentElement || this === document.body || (m ? m[7] : !O.rect(this.__oxideId))) return null;
       for (let e = this.parentElement; e; e = e.parentElement) {
         if (e === document.body) return e;
         const p = O.metrics(e.__oxideId);
-        if (p && p[6]) return e;
+        // (An inline element has no box of its own to say it.)
+        if (p ? p[6] : O.rect(e.__oxideId) && O.computed(e.__oxideId, '', 'position') !== 'static') return e;
         if (!(m && m[6]) && ['TD', 'TH', 'TABLE'].includes(e.tagName)) return e;
       }
       return null;
@@ -1839,7 +1850,7 @@
   let lazily = null;
   const lazyImages = () => lazily || (lazily = new IntersectionObserver((entries) => {
     for (const e of entries) if (e.isIntersecting) eagerly(e.target);
-  }, { rootMargin: '1250px' }));
+  }, { rootMargin: '1250px', scrollMargin: '1250px' }));
   // Nothing is near before the first layout. (In case nobody lays the page out, they
   // don't wait for ever.)
   let early = null;
@@ -4624,6 +4635,10 @@
       this._cb = cb; this._targets = new Map(); this.root = o.root || null;
       this._margin = parseRootMargin(o.rootMargin === undefined ? '0px' : o.rootMargin);
       this.rootMargin = this._margin.map((m) => m.v + (m.pct ? '%' : 'px')).join(' ');
+      // (As far on all sides as the first says.)
+      const near = parseRootMargin(o.scrollMargin === undefined ? '0px' : o.scrollMargin);
+      this.scrollMargin = near.map((m) => m.v + (m.pct ? '%' : 'px')).join(' ');
+      this._near = near[0].pct ? 0 : near[0].v;
       this.thresholds = Object.freeze([].concat(o.threshold === undefined ? 0 : o.threshold).map(Number).sort((a, b) => a - b));
       if (this.thresholds.some((t) => !(t >= 0 && t <= 1))) throw new RangeError('Threshold values must be numbers between 0 and 1');
       intersectionObservers.add(this);
@@ -4640,7 +4655,7 @@
       const root = mkRect(base.left - ml, base.top - mt, base.width + ml + mr, base.height + mt + mb);
       const entries = [];
       for (const [el, was] of this._targets) {
-        const r = laidOut && !(inRoot && !inRoot.contains(el)) ? O.finishedRect(el.__oxideId, inRoot ? inRoot.__oxideId : -1) : null;
+        const r = laidOut && !(inRoot && !inRoot.contains(el)) ? O.finishedRect(el.__oxideId, inRoot ? inRoot.__oxideId : -1, this._near) : null;
         let hit = !laidOut, ratio = hit ? 1 : 0, br = rect(), ir = rect();
         if (r) {
           br = mkRect(r[0], r[1], r[2], r[3]);

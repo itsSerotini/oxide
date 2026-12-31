@@ -130,6 +130,8 @@ pub struct Metrics {
     /// Positioned: an `offsetParent`.
     pub positioned: bool,
     pub fixed: bool,
+    /// CSS `zoom`, which scripts aren't told of in sizes (0: none).
+    pub zoom: f32,
 }
 
 /// An element's border box, and the space it is in.

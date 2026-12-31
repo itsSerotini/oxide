@@ -1245,7 +1245,9 @@ pub fn paint(
         match node.and_then(|n| page.styles.get(n)).map(|s| s.cursor) {
             Some(Cursor::Pointer) => ui.cursor = CursorKind::Pointer,
             Some(Cursor::Text) => ui.cursor = CursorKind::Text,
-            Some(Cursor::EwResize | Cursor::ColResize) => ui.cursor = CursorKind::ResizeEw,
+            Some(Cursor::EwResize | Cursor::ColResize | Cursor::EResize | Cursor::WResize) => ui.cursor = CursorKind::ResizeEw,
+            Some(Cursor::NsResize | Cursor::RowResize | Cursor::NResize | Cursor::SResize) => ui.cursor = CursorKind::ResizeNs,
+            Some(Cursor::Grabbing) => ui.cursor = CursorKind::Grabbing,
             Some(Cursor::Default) if hovered_link.is_none() => ui.cursor = CursorKind::Default,
             _ => {}
         }
