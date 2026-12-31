@@ -43,7 +43,7 @@ pub fn is_property(name: &str) -> bool {
 }
 
 pub fn is_inherited(name: &str) -> bool {
-    PROPERTIES.iter().any(|p| *p == (name, true))
+    PROPERTIES.contains(&(name, true))
 }
 
 /// Takes a declaration. False: it isn't valid.

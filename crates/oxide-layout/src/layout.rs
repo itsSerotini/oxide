@@ -133,6 +133,7 @@ fn lay_out(
         forced_h: None,
         tall: Tall::default(),
         tall_counts: false,
+        tops: HashMap::new(),
         subgrids: HashMap::new(),
         grid_areas: HashMap::new(),
         redoing: 0,
@@ -1069,6 +1070,8 @@ struct Ctx<'t, 'm> {
     /// whether that has counted.
     tall: Tall,
     tall_counts: bool,
+    /// By box and the width around it: [`Ctx::collapsed_top`]. Asked at every level.
+    tops: HashMap<(u32, u32), (f32, bool)>,
     /// The tracks that subgrids get, by the number of their box.
     subgrids: HashMap<u32, std::rc::Rc<grid::Around>>,
     /// Where the lines are that absolutely positioned children of a grid name (top, right,
@@ -1595,38 +1598,49 @@ impl<'t> Ctx<'t, '_> {
     }
 
     /// The top margin of `b` after collapsing with its first in-flow child's. Of one with
-    /// nothing in it, all its margins.
-    fn collapsed_top(&self, b: &LayoutBox, cb_w: f32) -> f32 {
+    /// nothing in it, all its margins. And whether nothing is between the top and the bottom
+    /// margin of `b`, so that they are one (CSS 2 §8.3.1).
+    fn collapsed_top(&mut self, b: &LayoutBox, cb_w: f32) -> (f32, bool) {
         let s = &b.style;
         let own = margins(s, cb_w);
-        let mut m = own.t;
-        if Self::can_absorb_top(b, cb_w) {
-            for c in b.children.iter().filter(|c| !c.is_out_of_flow() && !c.is_float()) {
-                if matches!(c.kind, BoxKind::Inline(_)) && c.node.is_none() {
-                    break;
-                }
-                m = collapse(m, self.collapsed_top(c, cb_w));
-                if !Self::is_nothing(c, cb_w) {
-                    break;
-                }
+        if !Self::can_absorb_top(b, cb_w) {
+            return (own.t, false);
+        }
+        let key = (b.order, cb_w.to_bits());
+        if let Some(known) = self.tops.get(&key) {
+            return *known;
+        }
+        let (mut m, mut nothing) = (own.t, true);
+        for c in b.children.iter().filter(|c| !c.is_out_of_flow() && !c.is_float()) {
+            if matches!(c.kind, BoxKind::Inline(_)) && c.node.is_none() {
+                nothing = false;
+                break;
+            }
+            let (top, none) = self.collapsed_top(c, cb_w);
+            m = collapse(m, top);
+            if !none {
+                nothing = false;
+                break;
             }
         }
-        if own.b != 0.0 && Self::is_nothing(b, cb_w) { collapse(m, own.b) } else { m }
+        nothing = nothing && Self::ends_where_it_starts(b, cb_w);
+        let all = (if nothing { collapse(m, own.b) } else { m }, nothing);
+        if !b.children.is_empty() {
+            self.tops.insert(key, all);
+        }
+        all
     }
 
-    /// Whether nothing is between the top and the bottom margin of `b`, so that they are one
-    /// (CSS 2 §8.3.1).
-    fn is_nothing(b: &LayoutBox, cb_w: f32) -> bool {
+    /// Whether `b` itself has no height, whatever is in it.
+    fn ends_where_it_starts(b: &LayoutBox, cb_w: f32) -> bool {
         let s = &b.style;
         let none = |l: LPA| l.is_auto() || l.lp().is_some_and(|l| l.px == 0.0 && l.percent == 0.0);
-        Self::can_absorb_top(b, cb_w)
-            && border(s).b + padding(s, cb_w).b == 0.0
+        border(s).b + padding(s, cb_w).b == 0.0
             && none(s.height)
             && none(s.min_height)
             && s.clear == Clear::None
             && s.display == Display::Block
             && s.aspect_ratio.ratio.is_none()
-            && b.children.iter().filter(|c| !c.is_out_of_flow() && !c.is_float()).all(|c| Self::is_nothing(c, cb_w))
     }
 
     fn can_absorb_top(b: &LayoutBox, cb_w: f32) -> bool {
@@ -1665,7 +1679,7 @@ impl<'t> Ctx<'t, '_> {
                 continue;
             }
             let mg = margins(&child.style, content_w);
-            let top = self.collapsed_top(child, content_w);
+            let (top, nothing) = self.collapsed_top(child, content_w);
             let absorbed = first && absorb_top;
             let mut gap = if absorbed { 0.0 } else { collapse(pending, top) };
             if child.style.clear != Clear::None {
@@ -1714,7 +1728,7 @@ impl<'t> Ctx<'t, '_> {
             };
             f.rect.x = off.0 + band_x + x;
             f.rect.y = off.1 + y;
-            if f.rect.h == 0.0 && (top != 0.0 || absorbed) && Self::is_nothing(child, content_w) {
+            if f.rect.h == 0.0 && (top != 0.0 || absorbed) && nothing {
                 // Its margins are one with those around them.
                 (y, pending, first) = (y - gap, gap, absorbed);
             } else {
@@ -4111,7 +4125,7 @@ mod tests {
         assert_eq!(at("<p class=o style='margin:0;width:20px'></p>"), (80.0, false));
         // Text too.
         assert_eq!(at("<b style='background:red'>aaaaaaaa</b>"), (0.0, true));
-        assert_eq!(at("<b style='background:red'>a aaaaaaaa</b>").1, false);
+        assert!(!at("<b style='background:red'>a aaaaaaaa</b>").1);
     }
 
     #[test]

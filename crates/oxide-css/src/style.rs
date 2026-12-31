@@ -2299,10 +2299,7 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
                 next(&mut text, &mut parts);
                 s.content = Some(parts.into());
             }
-            if !any {
-                return false;
-            }
-            true
+            any
         }
         n => {
             if let Some(rest) = n.strip_prefix("margin-")

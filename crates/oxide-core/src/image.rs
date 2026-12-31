@@ -818,7 +818,10 @@ pub async fn fetch_image(net: &NetClient, key: &str, page: &Page) -> Option<(f32
     };
     let known = fetched.and_then(|(bytes, mime, clean)| {
         let url = source.as_ref().map_or("", |(u, _)| u.as_str());
-        Some((kind_of(&bytes, mime.as_deref(), url)?, bytes, clean))
+        let kind = kind_of(&bytes, mime.as_deref(), url)?;
+        let part = source.as_ref().filter(|_| kind == PictureKind::Svg).and_then(|(u, _)| u.fragment());
+        let bytes = part.and_then(|p| crate::svg::with_target(&bytes, p)).unwrap_or(bytes);
+        Some((kind, bytes, clean))
     });
     let Some((kind, bytes, clean)) = known else {
         tracing::debug!(url = key, "image not loaded");

@@ -454,10 +454,8 @@ impl Painter {
                         let index = images.len() as u32;
                         match (d.behind, d.area(scale, size)) {
                             (None, _) => steps.push(Step::Image(d.id, index)),
-                            (Some(_), Some(_)) if readable == 0 => match d.behind {
-                                Some(Behind::Mixed(_)) => steps.push(Step::Image(d.id, index)),
-                                _ => {}
-                            },
+                            (Some(Behind::Mixed(_)), Some(_)) if readable == 0 => steps.push(Step::Image(d.id, index)),
+                            (Some(_), Some(_)) if readable == 0 => {}
                             (Some(how), Some(area)) => {
                                 readable -= 1;
                                 steps.push(match how {

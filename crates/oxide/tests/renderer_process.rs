@@ -364,7 +364,7 @@ fn web_fonts_are_unpacked_in_the_sandboxed_renderer() {
     woff.extend(table);
     let url = |b: &[u8]| b.iter().map(|b| format!("%{b:02x}")).collect::<String>();
     let html = format!(
-        "<style>@font-face {{ font-family: Bad; src: url('data:font/woff2,{}') }} @font-face {{ font-family: Good; src: url('data:font/woff,{}') }}</style><title>t</title>x",
+        "<style>@font-face {{ font-family: Bad; src: url('data:font/woff2,{}') }} @font-face {{ font-family: Good; src: url('data:font/woff,{}') }}</style><title>t</title><p style='font-family: Bad, Good'>x",
         url(b"wOF2 and then nothing"),
         url(&woff)
     );

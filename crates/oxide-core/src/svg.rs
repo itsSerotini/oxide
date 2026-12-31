@@ -389,6 +389,14 @@ fn is_name(name: &str) -> bool {
         && local.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+/// The SVG for an address that ends in `#name`: many signs share a file whose styles show
+/// only the `:target`, a pseudo-class the library doesn't know. `None`: it is as it was.
+pub(crate) fn with_target(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
+    let plain = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c));
+    let text = std::str::from_utf8(bytes).ok().filter(|t| plain && t.contains(":target"))?;
+    Some(text.replace(":target", &format!("[id='{name}']")).into_bytes())
+}
+
 /// Whether an SVG file says how large it is, not only what shape it has.
 pub(crate) fn has_size(bytes: &[u8]) -> bool {
     let text = std::str::from_utf8(&bytes[..bytes.len().min(64 << 10)]).unwrap_or_default();
@@ -812,6 +820,21 @@ mod tests {
 
     fn red(img: &crate::picture::Picture) -> bool {
         img.pixels.0.chunks(4).any(|p| p[0] > 200 && p[1] < 50)
+    }
+
+    #[test]
+    fn an_address_can_name_the_part_to_show() {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='50' height='50'><style><![CDATA[svg>[id]{display:none}svg>[id]:target{display:inline}]]></style>\
+                   <path id='a-1' fill='blue' d='M0 0h50v50z'/><g id='b'><path fill='red' d='M0 0h50v50z'/></g></svg>";
+        let shown = |name: &str| {
+            let bytes = with_target(svg.as_bytes(), name).unwrap_or(svg.into());
+            crate::picture::decode(&Arc::new(crate::ipc::Blob(bytes)), crate::picture::PictureKind::SvgAt(50)).unwrap()
+        };
+        assert!(red(&shown("b")));
+        assert!(!red(&shown("a-1")) && shown("a-1").pixels.0.iter().any(|p| *p > 200));
+        for none in ["", "c", "b']{} [id"] {
+            assert!(shown(none).pixels.0.iter().all(|p| *p == 0), "{none}");
+        }
     }
 
     /// Patterns that each paint with the one before, twice.

@@ -128,7 +128,7 @@ impl Fade {
         }
         let (s, c) = angle.to_radians().sin_cos();
         let length = (w * s).abs() + (h * c).abs();
-        if !(length > 0.01) {
+        if length.is_nan() || length <= 0.01 {
             return None;
         }
         let line = [s / length, -c / length, 0.5 - ((x + w / 2.0) * s - (y + h / 2.0) * c) / length];
