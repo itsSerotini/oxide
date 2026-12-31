@@ -14,6 +14,7 @@ The details, part by part. The short version is in the [README](../README.md), a
 - Ad and tracker blocking for every kind of request, with EasyList, EasyPrivacy, 13 more lists to pick from and your own rules. The lists update themselves. The shield next to the star counts what was blocked; its panel says what and by which list, and turns it off for a site or everywhere.
 - Private windows: nothing of them is kept but bookmarks and the files you save.
 - Sites ask before they show notifications or read what you copied; the answer is kept for each site.
+- A link another program opens (`mailto:`, `tel:`, …) asks first, every time, and names the program.
 - Passwords: kept locked in a file of their own, offered where you sign in, made for new accounts. A main password if you want one, Windows Hello before one is shown. In from Chrome, Google, Edge, Firefox, Bitwarden, 1Password and Apple, and out as Google takes them. KeePassXC can take over (tried only with a stand-in for it so far).
 - Charset detection: BOM, `Content-Type`, `<meta>` prescan, then UTF-8.
 
@@ -146,7 +147,7 @@ Not everything, but what is most often noticed.
 - **CSS:** `background-blend-mode`; masks that are sized or repeated; heights of `stretch`; colours outside sRGB are brought into it; writing goes only from left to right and top to bottom.
 - **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; no customized built-in elements or WebGL; a tab opened by `window.open` can be spoken to, but its document can't be reached; canvas has no text shaping, no conic gradients and no `OffscreenCanvas`.
 - **Pictures:** HDR is shown like any other picture; an AVIF never moves.
-- **Browser:** tabs can't be dragged to another window, `mailto:` and `tel:` links open nothing; no PDF viewing, printing, extensions or sync, no sign-in box of a server, no passkeys, no import straight from another browser, and no support for screen readers.
+- **Browser:** tabs can't be dragged to another window; no PDF viewing, printing, extensions or sync, no sign-in box of a server, no passkeys, no import straight from another browser, and no support for screen readers.
 - **Writing:** only `<input>` and `<textarea>` take text, so rich text editors can't be written in.
 - **Web apps:** no service workers, `EventSource`, `SharedWorker` or locks; a `BroadcastChannel` delivers nothing; `crypto.subtle` can only hash.
 - **Security rules of sites:** Content-Security-Policy, `frame-ancestors`, `X-Frame-Options` and Subresource Integrity aren't applied.

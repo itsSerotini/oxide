@@ -2229,6 +2229,17 @@ It is still slower than before, more so on the bench pages, where measuring text
 - A request a server is silent about is sent again on a new connection (`oxide-net/src/second.rs`): 2.5 s without body bytes, or 4 s without headers for style sheets and scripts. One per request, two per server, no lane. A page's second answer counts only if it begins as the first did or the first stays silent for 10 s more. **Not covered:** what is fetched ahead (`preload`) and module scripts.
 - `cargo run --release -p oxide-sites -- --times 5 <name>...` says how long until a page is there, Edge and Oxide in turn. Three runs each on 2026-12-31, old build and new on a quiet machine, medians in seconds, Edge / Oxide: UOL 4.6 / 5.6 and then 2.0 / 5.2; Terra 4.6 / 7.6 and 0.6 / 8.1; Estadão 16.6 / 19.4 and 2.6 / 17.1; Globo 6.8 / 7.1 and 19.6 / 6.6. Edge's own figure swings by up to 15 s from run to run (ads, video), so **no difference between the old and the new build can be told from this, and "within 2 s of Edge" is not shown.** On UOL, Edge's pictures never load there, and what changes last in Oxide is a weather box Edge doesn't show; Oxide lacks the lead video box and the top ad, a fault of its own. Estadão's scripts in `<head>` arrive within 30 ms: what keeps it late comes after the first picture.
 
+### Links of other programs (30-b)
+
+- `oxide-core/src/external.rs` says which addresses another program may open (never what Oxide opens or fetches itself, nor `file`, `ms-*`, `search-ms` and the like; 2,048 characters at most, escaped), who opens them and how (`ShellExecuteW`, never a command line). Under `OXIDE_CAPTURE` nothing is started: the address is written beside the picture.
+- The broker sends a page's `Navigate`, `window.open` and `window.location` of such an address as `LoadEvent::External`; the page hears nothing back. The window asks every time (`questions.rs`, `What::Link`): a page only right after a click in it or in a frame of its origin; what the user types or chooses needs none. Typed text counts only as `mailto:`, `tel:`, or a `://` address that a program is registered for.
+
+### Facts for the name (30-h, for the user to decide)
+
+- Requests say `Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/0.4.0 (+https://github.com/oxide-browser)`; scripts see the same without the address. **That address isn't the project's** (it is `itsSerotini/oxide`): a mistake whatever is decided.
+- An address with `+` is what crawlers write, and Bradesco's server refuses pictures because of it (Phase 29). Google, Spotify, Instagram and Facebook send simpler pages to a name they don't know.
+- Choices: **A** leave it; **B** take the address out or put it right (likely repairs Bradesco); **C** the usual form with `Chrome/<n> ... Oxide/<version>`, as Edge does, which claims what Chrome does and needs the rule "never spoof the user agent" looked at again. The plan recommends B now, C only as an explicit choice tried on the fifty sites. Nothing was changed.
+
 ### Small
 
 - Ctrl+Shift+T brings back what was closed (`oxide-core/src/closed.rs`), in memory only. A reopened tab, like a duplicated one, loses "may not save files" (`oxide-ui/src/clicks.rs`, `never`).
