@@ -91,7 +91,8 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
 
     ui.set_layer(LAYER_OVERLAY);
     shell.over.clear();
-    if !crate::questions::draw(ui, shell, page_area, actions) && !crate::passwords::draw::save(ui, shell, page_area, actions) {
+    let asking = shell.browser.active_tab().is_some_and(|t| shell.questions.of(t.id, t.nav).is_some());
+    if !asking && !crate::passwords::draw::save(ui, shell, page_area, actions) {
         crate::popups::draw(ui, shell, page_area, actions);
     }
     crate::find::draw(ui, shell);
@@ -112,6 +113,10 @@ pub fn build(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<A
     arrange::draw(ui, shell, w, h, actions);
     crate::clear_data::draw(ui, shell, w, h, actions);
     tip(ui, shell, w, h);
+    // A question is over everything and takes the clicks: nothing a page can open may lie
+    // over it while the time runs until its buttons work.
+    ui.set_layer(LAYER_OVERLAY + 3);
+    crate::questions::draw(ui, shell, page_area, actions);
     ui.set_layer(LAYER_BASE);
 }
 

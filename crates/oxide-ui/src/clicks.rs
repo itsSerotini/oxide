@@ -851,6 +851,24 @@ pub(crate) mod tests {
         b.shell.questions.retain(|_, _| false);
         b.shell.apply(crate::shell::Action::Navigate { tab: f, url: "mailto:x@y.com".into(), new_tab: true }, std::time::Instant::now());
         assert_eq!(link(&b), None);
+        // A second one while the question is open changes nothing.
+        b.click(tab, "mail");
+        b.until(|b| link(b).is_some());
+        let first = link(&b);
+        b.click(tab, "mail");
+        b.settle();
+        assert_eq!(link(&b), first);
+        b.shell.questions.retain(|_, _| false);
+        // Given where Oxide was started from, to a window with no tab.
+        let all: Vec<_> = b.shell.browser.workspace().tabs.iter().map(|t| t.id).collect();
+        let mut none = crate::shell::Shell::with_browser(
+            b.shell.system_theme,
+            oxide_core::Browser::from_session(Default::default(), Vec::new(), Default::default()),
+        );
+        assert!(!all.is_empty());
+        none.open_typed("mailto:a@b.com");
+        let t = none.browser.active_tab().map(|t| (t.id, t.nav)).unwrap();
+        assert!(none.questions.of(t.0, t.1).is_some());
         // What the user types needs no click in a page.
         b.shell.apply(crate::shell::Action::Go { url: "tel:123".into(), new_tab: false }, std::time::Instant::now());
         assert_eq!(link(&b).map(|l| l.1).as_deref(), Some("tel:123"));

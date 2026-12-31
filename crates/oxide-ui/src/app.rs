@@ -1615,6 +1615,8 @@ impl WindowState {
     }
 
     fn store_place(&mut self) {
+        // (Without a profile there is nothing to wake up for.)
+        self.place_unsaved &= self.profile.is_some();
         if let (true, Some(p), Some(profile)) = (self.place_unsaved, self.place, &self.profile) {
             profile.set_place(p);
             self.place_unsaved = false;

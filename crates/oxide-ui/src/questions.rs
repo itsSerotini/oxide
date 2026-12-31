@@ -330,18 +330,6 @@ pub fn message(said: SiteSaid) -> HostMsg {
 /// The question of the active tab's page. Returns whether there is one.
 pub fn draw(ui: &mut Ui, shell: &mut Shell, area: Rect, actions: &mut Vec<Action>) -> bool {
     let at = shell.browser.active_tab().map(|t| (t.id, t.nav));
-    // Everything that is drawn above a question.
-    let covered = shell.select.is_some()
-        || shell.picker.is_some()
-        || shell.page_menu.is_some()
-        || shell.bar_menu.is_some()
-        || shell.complaint.is_some()
-        || shell.shield.open
-        || shell.passwords.list.is_some()
-        || shell.palette.open
-        || shell.clear_data.open
-        || shell.arrange.is_open()
-        || shell.browser.active_tab().is_some_and(|t| shell.find.is_open(t.id));
     let mut found = None;
     for q in &mut shell.questions.open {
         if Some(q.root) == at && found.is_none() {
@@ -391,14 +379,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, area: Rect, actions: &mut Vec<Action
         q.shown.hide();
         q.place = r;
     }
-    // What lies over it (a page can open a list of choices) hasn't let the user see it: the
-    // time until its buttons work begins when nothing does.
-    let ready = if covered {
-        q.shown.hide();
-        false
-    } else {
-        q.shown.draw(ui.now)
-    };
+    let ready = q.shown.draw(ui.now);
     ui.quad(Quad::shadow(r.translate(0.0, 4.0), tk.radius.md, 16.0, p.shadow));
     ui.panel(r, p.bg_elevated, tk.radius.md, p.border_strong);
     ui.block(id("question.bar"), r);
