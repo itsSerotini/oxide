@@ -378,3 +378,20 @@ fn computed_styles_say_what_layout_made_of_them() {
         "100px 300px200px",
     );
 }
+
+/// On a page that has used up its time for layouts of its own.
+#[test]
+fn new_elements_are_as_large_as_they_say_until_they_are_laid_out() {
+    let mut r = page("", "<p id=p>x</p><div id=none style='display:none'></div>");
+    crate::natives::with(|st| st.measuring.spend(Duration::from_secs(100_000)));
+    r.eval("window.add = (to, css) => { const e = document.createElement('div'); e.style.cssText = css; to.append(e); return e; }")
+        .unwrap();
+    expect(
+        &mut r,
+        "var e = add(document.body, 'position: absolute; left: -100px; width: 1px; height: 2px; padding: 3px'); [e.offsetWidth, e.offsetHeight].join()",
+        "7,8",
+    );
+    expect(&mut r, "e.getBoundingClientRect().x", "-100");
+    expect(&mut r, "add(document.body, 'height: 2px; width: 2px; display: none').offsetHeight", "0");
+    expect(&mut r, "add($('none'), 'height: 2px; width: 2px').offsetHeight", "0");
+}

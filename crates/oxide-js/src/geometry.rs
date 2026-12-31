@@ -233,6 +233,31 @@ impl State {
         let up: Vec<NodeId> = std::iter::successors(Some(id), |&n| self.doc.node(n).parent.or_else(|| self.doc.shadow_host(n))).collect();
         up.into_iter().any(|n| self.measuring.is_restyled(n) && is(self, n, "display", "none"))
     }
+
+    /// The box of an element that is newer than the last layout, on a page that has used up
+    /// its time for others: as large as its styles say, if they do. (Pages take one of 0 by 0
+    /// for hidden by an ad blocker.)
+    fn box_said(&mut self, id: NodeId) -> Option<Rect> {
+        if id.index() < self.laid_now().nodes || !self.doc.is_connected(id) {
+            return None;
+        }
+        let around = self.box_now(self.doc.node(id).parent?)?;
+        let mut say = |name: &str| self.computed(id, "", name).unwrap_or_default();
+        if matches!(&*say("display"), "" | "none" | "contents" | "inline") {
+            return None;
+        }
+        let mut px = |name: &str| say(name).strip_suffix("px").and_then(|n| n.parse::<f32>().ok());
+        let (mut w, mut h) = (px("width")?, px("height")?);
+        let (left, top) = (px("left").unwrap_or(0.0), px("top").unwrap_or(0.0));
+        let mut edges = |sides: [&str; 2]| -> f32 {
+            sides.iter().map(|s| px(&format!("padding-{s}")).unwrap_or(0.0) + px(&format!("border-{s}-width")).unwrap_or(0.0)).sum()
+        };
+        let (across, down) = (edges(["left", "right"]), edges(["top", "bottom"]));
+        if say("box-sizing") != "border-box" {
+            (w, h) = (w + across, h + down);
+        }
+        Some(Rect::new(around.x + left, around.y + top, w, h))
+    }
 }
 
 fn node(c: &Call, i: usize) -> Option<NodeId> {
@@ -254,7 +279,8 @@ fn rect(c: &mut Call) -> Result<Value> {
     Ok(rect_value(with(|st| {
         st.bring_up_to_date(id, false);
         let laid = st.laid_now();
-        laid.element(id).filter(|_| st.doc.is_connected(id)).map(|b| st.in_viewport(laid, &b))
+        let known = laid.element(id).filter(|_| st.doc.is_connected(id)).map(|b| st.in_viewport(laid, &b));
+        known.or_else(|| st.box_said(id).map(|r| r.translate(-st.scroll.0, -st.scroll.1)))
     })))
 }
 
@@ -263,7 +289,7 @@ fn page_rect(c: &mut Call) -> Result<Value> {
     let Some(id) = node(c, 0) else { return Ok(Value::Null) };
     Ok(rect_value(with(|st| {
         st.bring_up_to_date(id, false);
-        st.box_now(id).filter(|_| st.doc.is_connected(id))
+        st.box_now(id).filter(|_| st.doc.is_connected(id)).or_else(|| st.box_said(id))
     })))
 }
 
