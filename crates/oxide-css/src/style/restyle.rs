@@ -1250,7 +1250,10 @@ mod tests {
             .map(|_| match r.below(16) {
                 0..8 => ("class", format!("{} {}", r.pick(CLASSES), r.pick(CLASSES))),
                 8 => ("id", r.pick(&["i", "j"]).to_string()),
-                9 => ("style", r.pick(&["color: red", "--v: 9px", "display: flex", "font-size: 30px", "zoom: 2", "display: inherit", ""]).to_string()),
+                9 => (
+                    "style",
+                    r.pick(&["color: red", "--v: 9px", "display: flex", "font-size: 30px", "zoom: 2", "display: inherit", ""]).to_string(),
+                ),
                 10 => (
                     r.pick(&[
                         "disabled", "checked", "selected", "required", "readonly", "open", "href", "popover", "inert", "multiple", "min",

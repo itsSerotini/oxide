@@ -208,7 +208,7 @@ pub struct ScriptHandle {
 impl ScriptHandle {
     pub fn send(&self, msg: HostMsg) -> bool {
         if let HostMsg::Layout { geometry, .. } = &msg
-            && !geometry.containers.is_empty()
+            && (!geometry.containers.is_empty() || self.images.by_layout.load(Ordering::Relaxed))
         {
             let _ = self.broker.send(BrokerMsg::Containers(geometry.clone()));
         }
@@ -311,7 +311,7 @@ enum BrokerMsg {
     SheetLoaded(String),
     /// The page's viewport changed size (or another media feature changed).
     Viewport(oxide_css::media::MediaContext),
-    /// A layout says how large the containers in the page are.
+    /// A layout says how large the containers in the page are, and its SVGs.
     Containers(Arc<oxide_layout::Geometry>),
     /// The user gave the page files (`None`: they chose none after all).
     Files(To, Option<Vec<PathBuf>>),
@@ -1040,6 +1040,9 @@ impl Broker {
             self.sheets_changed();
         }
         if let Some(g) = containers {
+            if self.svgs.are_as_large_as(&g) {
+                self.draw_svgs(&self.page.clone());
+            }
             self.containers_are(&g);
         }
         if let Some(m) = viewport {

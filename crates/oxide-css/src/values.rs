@@ -138,6 +138,8 @@ pub struct LengthContext {
     pub container_height: f32,
     /// `zoom`: how much longer all but `em` is. (The font size has it already.)
     pub zoom: f32,
+    /// How wide a "0" is, of an `em`. Layout, which knows the fonts, does widths over.
+    pub ch: f32,
 }
 
 impl LengthContext {
@@ -151,6 +153,7 @@ impl LengthContext {
             container_width: viewport.0,
             container_height: viewport.1,
             zoom: 1.0,
+            ch: 0.5,
         }
     }
 }
@@ -197,7 +200,7 @@ fn unit_to_px(n: f32, unit: &str, ctx: Option<&LengthContext>) -> Option<f32> {
                 "em" => n * c.font_size,
                 "rem" => n * c.root_font_size,
                 "ex" => n * c.font_size * 0.5,
-                "ch" => n * c.font_size * 0.5,
+                "ch" => n * c.font_size * c.ch,
                 "cap" => n * c.font_size * 0.7,
                 "lh" => n * c.font_size * 1.2,
                 "cqw" | "cqi" => n * c.container_width / 100.0,
@@ -854,6 +857,7 @@ mod tests {
         container_width: 1000.0,
         container_height: 500.0,
         zoom: 1.0,
+        ch: 0.5,
     };
 
     fn c(s: &str) -> Option<Rgba> {

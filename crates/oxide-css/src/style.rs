@@ -486,6 +486,9 @@ pub struct ComputedStyle {
     pub(crate) font_absolute: bool,
     /// The least and the most `width` allows by itself (`min()`, `max()`, `clamp()`).
     width_limits: (Option<LP>, Option<LP>),
+    /// How many `ch` are in its `width`, `min-width`, `max-width` and `flex-basis`, which have
+    /// half an `em` for each.
+    pub(crate) in_ch: [f32; 4],
     /// The painter moves or fades it (set by [`crate::animate`], not by the cascade).
     pub composited: Option<crate::animate::Composited>,
     pub display: Display,
@@ -700,7 +703,11 @@ impl ComputedStyle {
             _ => true,
         };
         match self.mask_image.as_ref()? {
-            crate::paint::ImageSource::Gradient(g) if whole && matches!(g.shape, crate::paint::GradientShape::Linear { .. }) && !g.repeating => Some(g),
+            crate::paint::ImageSource::Gradient(g)
+                if whole && matches!(g.shape, crate::paint::GradientShape::Linear { .. }) && !g.repeating =>
+            {
+                Some(g)
+            }
             _ => None,
         }
     }
@@ -729,6 +736,7 @@ impl ComputedStyle {
             native: false,
             font_absolute: false,
             width_limits: (None, None),
+            in_ch: [0.0; 4],
             display: Display::Inline,
             position: Position::Static,
             from_line: false,
@@ -903,6 +911,24 @@ impl ComputedStyle {
             custom: parent.custom.clone(),
             containers: parent.containers.clone(),
             ..Self::initial()
+        }
+    }
+
+    /// Whether widths of it go by how wide a "0" is.
+    pub fn goes_by_letters(&self) -> bool {
+        self.in_ch != [0.0; 4]
+    }
+
+    /// Gives it the widths it has if a "0" is `zero` px wide.
+    pub fn with_zero(&mut self, zero: f32) {
+        let more = zero - 0.5 * self.font_size;
+        let of = std::mem::take(&mut self.in_ch);
+        for (l, n) in [&mut self.width, &mut self.min_width, &mut self.max_width, &mut self.flex_basis].into_iter().zip(of) {
+            if let LPA::Lp(l) = l
+                && l.px != 0.0
+            {
+                l.px = (l.px + n * more).max(0.0);
+            }
         }
     }
 
@@ -1670,6 +1696,26 @@ fn kw_enum<T>(v: &[CV], f: impl Fn(&str) -> Option<T>) -> Option<T> {
 }
 
 /// Applies one longhand. Returns false if the value was invalid (declaration ignored).
+/// How many `ch` are in a width.
+fn in_ch(v: &[CV], ctx: &LengthContext) -> f32 {
+    fn has(v: &[CV]) -> bool {
+        v.iter().any(|c| match c {
+            CV::Token(Token::Dimension(_, u)) => u.eq_ignore_ascii_case("ch"),
+            CV::Function { args, .. } => has(args),
+            CV::Block { contents, .. } => has(contents),
+            _ => false,
+        })
+    }
+    if !has(v) || ctx.font_size <= 0.0 {
+        return 0.0;
+    }
+    let px = |ch: f32| {
+        let ctx = LengthContext { ch, ..*ctx };
+        limited(v, &ctx).0.and_then(LPA::lp).map_or(0.0, |l| l.px)
+    };
+    (px(1.0) - px(0.5)) / (0.5 * ctx.font_size)
+}
+
 fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ctx: &LengthContext) -> bool {
     if name.starts_with("transition") || name.starts_with("animation") {
         let mut m = (*s.motion).clone();
@@ -1763,13 +1809,18 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             let (value, limits) = limited(v, ctx);
             if value.is_some() {
                 s.width_limits = limits;
+                s.in_ch[0] = in_ch(v, ctx);
             }
             set!(s.width, value)
         }
         "height" | "block-size" => set!(s.height, sizing(v, ctx)),
-        "min-width" | "min-inline-size" => set!(s.min_width, sizing(v, ctx)),
+        "min-width" | "min-inline-size" => {
+            s.in_ch[1] = in_ch(v, ctx);
+            set!(s.min_width, sizing(v, ctx))
+        }
         "min-height" | "min-block-size" => set!(s.min_height, min_sizing(v, ctx)),
         "max-width" | "max-inline-size" => {
+            s.in_ch[2] = in_ch(v, ctx);
             set!(
                 s.max_width,
                 match limited(v, ctx) {
@@ -2125,13 +2176,16 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "flex-wrap" => set!(s.flex_wrap, kw_enum(v, FlexWrap::parse)),
         "flex-grow" => set!(s.flex_grow, values::number(v).filter(|n| *n >= 0.0)),
         "flex-shrink" => set!(s.flex_shrink, values::number(v).filter(|n| *n >= 0.0)),
-        "flex-basis" => set!(
-            s.flex_basis,
-            match keyword(v).as_deref() {
-                Some("content") => Some(LPA::Auto),
-                _ => sizing(v, ctx),
-            }
-        ),
+        "flex-basis" => {
+            s.in_ch[3] = in_ch(v, ctx);
+            set!(
+                s.flex_basis,
+                match keyword(v).as_deref() {
+                    Some("content") => Some(LPA::Auto),
+                    _ => sizing(v, ctx),
+                }
+            )
+        }
         "order" => set!(s.order, values::number(v).map(|n| n as i32)),
         "justify-content" => set!(s.justify_content, alignment(v)),
         "align-items" => set!(s.align_items, alignment(v)),

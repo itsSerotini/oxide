@@ -388,6 +388,8 @@ impl Reel {
 /// [`oxide_css::srcset::Chosen::key`], for those an element fetched otherwise).
 #[derive(Debug, Default)]
 pub struct ImageStore {
+    /// Some of the page's SVGs are as large as only a layout says.
+    pub(crate) by_layout: std::sync::atomic::AtomicBool,
     map: Mutex<HashMap<String, Arc<DecodedImage>>>,
     /// Bytes of all their pixels.
     bytes: AtomicUsize,

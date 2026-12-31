@@ -111,6 +111,7 @@ fn lay_out(
         return (DisplayList { revision: doc.revision, width: viewport_w, height: viewport_h, ..Default::default() }, stats);
     };
     root.number(&mut 0);
+    root.fit_letters(m);
     stats.boxes = root.count();
     // The root's `overflow`, or else the body's, is the viewport's (CSS Overflow §3.3).
     let is_body = |c: &&LayoutBox| c.node.and_then(|n| doc.element(n)).is_some_and(|e| &*e.name == "body");
@@ -1522,19 +1523,39 @@ impl<'t> Ctx<'t, '_> {
         }
     }
 
-    /// The top margin of `b` after collapsing with its first in-flow child's.
+    /// The top margin of `b` after collapsing with its first in-flow child's. Of one with
+    /// nothing in it, all its margins.
     fn collapsed_top(&self, b: &LayoutBox, cb_w: f32) -> f32 {
         let s = &b.style;
-        let mut m = margins(s, cb_w).t;
-        if !establishes_bfc(b)
-            && border(s).t + padding(s, cb_w).t == 0.0
-            && matches!(b.kind, BoxKind::Block)
-            && let Some(first) = b.children.iter().find(|c| !c.is_out_of_flow() && !c.is_float())
-            && (!matches!(first.kind, BoxKind::Inline(_)) || first.node.is_some())
-        {
-            m = collapse(m, self.collapsed_top(first, cb_w));
+        let own = margins(s, cb_w);
+        let mut m = own.t;
+        if Self::can_absorb_top(b, cb_w) {
+            for c in b.children.iter().filter(|c| !c.is_out_of_flow() && !c.is_float()) {
+                if matches!(c.kind, BoxKind::Inline(_)) && c.node.is_none() {
+                    break;
+                }
+                m = collapse(m, self.collapsed_top(c, cb_w));
+                if !Self::is_nothing(c, cb_w) {
+                    break;
+                }
+            }
         }
-        m
+        if own.b != 0.0 && Self::is_nothing(b, cb_w) { collapse(m, own.b) } else { m }
+    }
+
+    /// Whether nothing is between the top and the bottom margin of `b`, so that they are one
+    /// (CSS 2 §8.3.1).
+    fn is_nothing(b: &LayoutBox, cb_w: f32) -> bool {
+        let s = &b.style;
+        let none = |l: LPA| l.is_auto() || l.lp().is_some_and(|l| l.px == 0.0 && l.percent == 0.0);
+        Self::can_absorb_top(b, cb_w)
+            && border(s).b + padding(s, cb_w).b == 0.0
+            && none(s.height)
+            && none(s.min_height)
+            && s.clear == Clear::None
+            && s.display == Display::Block
+            && s.aspect_ratio.ratio.is_none()
+            && b.children.iter().filter(|c| !c.is_out_of_flow() && !c.is_float()).all(|c| Self::is_nothing(c, cb_w))
     }
 
     fn can_absorb_top(b: &LayoutBox, cb_w: f32) -> bool {
@@ -1574,7 +1595,8 @@ impl<'t> Ctx<'t, '_> {
             }
             let mg = margins(&child.style, content_w);
             let top = self.collapsed_top(child, content_w);
-            let mut gap = if first && absorb_top { 0.0 } else { collapse(pending, top) };
+            let absorbed = first && absorb_top;
+            let mut gap = if absorbed { 0.0 } else { collapse(pending, top) };
             if child.style.clear != Clear::None {
                 let cy = bfc.clear_y(origin.1 + y + gap, child.style.clear) - origin.1;
                 if y + gap < cy {
@@ -1621,8 +1643,13 @@ impl<'t> Ctx<'t, '_> {
             };
             f.rect.x = off.0 + band_x + x;
             f.rect.y = off.1 + y;
-            y += f.rect.h;
-            pending = collapse(mg.b, f.collapsed_bottom.unwrap_or(0.0));
+            if f.rect.h == 0.0 && (top != 0.0 || absorbed) && Self::is_nothing(child, content_w) {
+                // Its margins are one with those around them.
+                (y, pending, first) = (y - gap, gap, absorbed);
+            } else {
+                y += f.rect.h;
+                pending = collapse(mg.b, f.collapsed_bottom.unwrap_or(0.0));
+            }
             if frag.baseline.is_none()
                 && let Some(bl) = f.baseline
             {
@@ -3782,6 +3809,42 @@ mod tests {
         assert_eq!(t[0].0, "aaaa bbbb");
         assert_eq!(t[1].0, "cccc");
         assert_eq!(t[1].2 - t[0].2, 20.0);
+    }
+
+    #[test]
+    fn columns_are_as_wide_as_so_many_letters() {
+        struct Wide;
+        impl TextMeasurer for Wide {
+            fn width(&mut self, text: &str, font: &FontSpec) -> f32 {
+                text.chars().count() as f32 * font.size * 0.7
+            }
+            fn baseline(&mut self, font: &FontSpec) -> f32 {
+                font.size
+            }
+        }
+        let html = "<body><p id=a style='max-width:20ch'>x</p><p id=b style='width:calc(100px + 2ch)'>x</p><p id=c style='max-width:9ch;max-width:none'>x</p>";
+        let doc = oxide_html::parse(html);
+        let sheet = parse_stylesheet("body{margin:0}p{margin:0;font-size:10px}");
+        let styles = compute_styles(&doc, &[&sheet], &StyleContext::default());
+        let d = layout_document(&doc, &styles, 800.0, 600.0, &mut Wide, &|_| None).0;
+        let boxes = boxes_by_id(&doc, &d);
+        let w = ["a", "b", "c"].map(|id| boxes[id].w.round());
+        assert_eq!(w, [140.0, 114.0, 800.0]);
+    }
+
+    #[test]
+    fn margins_of_what_has_nothing_in_it_are_one() {
+        let css = "body,p,div{margin:0}.own{display:flow-root}.e{margin:24px 0}b{display:block;height:10px}";
+        let of = |html: &str| {
+            let p = places(html, css, 100.0);
+            let y = |id: &str| p.get(id).map_or(-1.0, |p| p.1);
+            (y("x"), p["o"].3)
+        };
+        assert_eq!(of("<div class=own id=o><div class=e><div></div></div></div>"), (-1.0, 24.0));
+        assert_eq!(of("<div class=own id=o><b></b><div class=e></div><p style='margin:30px 0 5px'></p><b id=x></b></div>"), (40.0, 50.0));
+        assert_eq!(of("<div class=own id=o><div><p class=e></p><b id=x style='margin-top:9px'></b></div></div>"), (24.0, 34.0));
+        assert_eq!(of("<div class=own id=o><b></b><p class=e style='padding-top:1px'></p><b id=x></b></div>"), (59.0, 69.0));
+        assert_eq!(of("<div class=own id=o><b></b><p style='margin-bottom:-4px'></p><b id=x></b></div>"), (6.0, 16.0));
     }
 
     #[test]

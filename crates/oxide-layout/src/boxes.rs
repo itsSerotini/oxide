@@ -291,6 +291,26 @@ impl LayoutBox {
         kind && self.node == o.node && self.link == o.link && self.attrs == o.attrs && same_style(&self.style, &o.style)
     }
 
+    /// Gives those with widths in `ch` the ones their fonts say.
+    pub fn fit_letters(&mut self, m: &mut dyn crate::text::TextMeasurer) {
+        if self.style.goes_by_letters() {
+            let mut font = crate::text::FontSpec::from_style(&self.style);
+            font.letter_spacing = 0.0;
+            let zero = m.width("0", &font);
+            Arc::make_mut(&mut self.style).with_zero(zero);
+        }
+        if let BoxKind::Inline(items) = &mut self.kind {
+            for i in items {
+                if let InlineItem::Atomic { lbox, .. } = i {
+                    lbox.fit_letters(m);
+                }
+            }
+        }
+        for c in &mut self.children {
+            c.fit_letters(m);
+        }
+    }
+
     /// Numbers this subtree's boxes in tree order, from `next`.
     pub fn number(&mut self, next: &mut u32) {
         self.order = *next;

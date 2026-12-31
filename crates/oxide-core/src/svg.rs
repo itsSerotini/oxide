@@ -29,7 +29,30 @@ pub fn key(node: NodeId) -> String {
 
 /// What was last rasterised for each `<svg>` (a hash of its markup), so unchanged
 /// SVGs aren't drawn again.
-pub type SvgCache = HashMap<NodeId, u64>;
+#[derive(Default)]
+pub struct SvgCache {
+    drawn: HashMap<NodeId, u64>,
+    /// Those whose styles don't say how large they are in px, and have no viewBox to be scaled
+    /// by: as large as the last layout made them.
+    by_layout: HashMap<NodeId, Option<(f32, f32)>>,
+}
+
+impl SvgCache {
+    /// Takes the sizes of a layout. Returns whether some are other ones.
+    pub fn are_as_large_as(&mut self, geometry: &oxide_layout::Geometry) -> bool {
+        let mut changed = false;
+        if !self.by_layout.is_empty() {
+            for r in geometry.hits.iter().chain(&geometry.boxes).filter(|r| r.kind == oxide_layout::geometry::RegionKind::Box) {
+                if let Some(size) = self.by_layout.get_mut(&r.node) {
+                    let new = Some((r.rect.w.round(), r.rect.h.round())).filter(|(w, h)| *w > 0.0 && *h > 0.0);
+                    changed |= new.is_some() && new != *size;
+                    *size = new.or(*size);
+                }
+            }
+        }
+        changed
+    }
+}
 
 /// Most inline SVGs rasterised per page update (a page could hold thousands).
 const MAX_SVGS: usize = 2000;
@@ -50,6 +73,7 @@ pub fn rasterize_inline(
     drawn: &Arc<dyn Fn() + Send + Sync>,
 ) {
     let mut seen = 0;
+    let mut by_layout = HashMap::new();
     let mut ids = Ids::default();
     let mut stack = vec![Document::ROOT];
     while let Some(n) = stack.pop() {
@@ -59,14 +83,20 @@ pub fn rasterize_inline(
             if seen > MAX_SVGS {
                 break;
             }
-            let markup = markup(doc, n, styles, &mut ids);
+            let mut laid = None;
+            if doc.element(n).is_some_and(|e| e.attr("viewbox").and_then(view_box).is_none()) && styles.get(n).and_then(own_size).is_none()
+            {
+                laid = cache.by_layout.get(&n).copied().flatten();
+                by_layout.insert(n, laid);
+            }
+            let markup = markup(doc, n, styles, laid, &mut ids);
             let mut h = std::collections::hash_map::DefaultHasher::new();
             markup.hash(&mut h);
             let hash = h.finish();
-            if cache.get(&n) != Some(&hash) {
-                cache.insert(n, hash);
+            if cache.drawn.get(&n) != Some(&hash) {
+                cache.drawn.insert(n, hash);
                 // At twice the size it has, for sharp screens, and at least 48 px.
-                let shown = styles.get(n).and_then(own_size).map(|(w, h)| w.max(h));
+                let shown = styles.get(n).and_then(own_size).or(laid).map(|(w, h)| w.max(h));
                 let px = shown.or(intrinsic_px(doc, n)).map_or(48, |s| (s * 2.0).clamp(48.0, 2048.0) as u32);
                 images.draw(key(n), markup, px, drawn.clone());
             }
@@ -77,6 +107,8 @@ pub fn rasterize_inline(
         let kids: Vec<NodeId> = doc.children(n).chain(doc.shadow_root(n)).collect();
         stack.extend(kids.into_iter().rev());
     }
+    images.by_layout.store(!by_layout.is_empty(), Ordering::Relaxed);
+    cache.by_layout = by_layout;
 }
 
 /// The longer side of an `<svg>`'s own size (`width`/`height` in px, else its viewBox).
@@ -157,9 +189,9 @@ impl Ids {
 /// The `<svg>` at `n` as a standalone SVG document. The root gets the SVG namespace and
 /// what it inherits from the page: the computed `color`, for `currentColor`, and `fill` and
 /// the like from the elements around it (often `currentColor` on a wrapper). A root with a
-/// viewBox is drawn at the viewBox's size.
-pub fn markup(doc: &Document, n: NodeId, styles: &Styles, ids: &mut Ids) -> String {
-    let mut w = Writer { doc, styles, out: String::with_capacity(512), here: HashSet::new(), refers: Vec::new(), target: n };
+/// viewBox is drawn at the viewBox's size. `laid`: how large it is, if its style doesn't say.
+pub fn markup(doc: &Document, n: NodeId, styles: &Styles, laid: Option<(f32, f32)>, ids: &mut Ids) -> String {
+    let mut w = Writer { laid, doc, styles, out: String::with_capacity(512), here: HashSet::new(), refers: Vec::new(), target: n };
     w.node(n, 0);
     // What it refers to that is elsewhere, and what that refers to.
     let mut elsewhere = String::new();
@@ -213,6 +245,7 @@ fn lettering(s: &ComputedStyle, around: Option<&ComputedStyle>) -> Vec<(&'static
 }
 
 struct Writer<'a> {
+    laid: Option<(f32, f32)>,
     doc: &'a Document,
     styles: &'a Styles,
     out: String,
@@ -290,7 +323,7 @@ impl Writer<'_> {
         }
         let vb = root.then(|| e.attr("viewbox").and_then(view_box)).flatten();
         // Without a viewBox it is as large as its box is.
-        let size = style.filter(|_| root && vb.is_none()).and_then(own_size);
+        let size = style.filter(|_| root && vb.is_none()).and_then(own_size).or(self.laid.filter(|_| root));
         for a in &e.attrs {
             let an = svg_names::attribute(&a.name);
             if root && (an == "xmlns" || an == "color") || declared.iter().any(|d| d.0 == an) {
@@ -587,7 +620,7 @@ mod tests {
         );
         let sheet = oxide_css::parse_stylesheet("svg { color: red }");
         let styles = oxide_css::compute_styles(&doc, &[&sheet], &oxide_css::StyleContext::default());
-        let m = markup(&doc, n, &styles, &mut Ids::default());
+        let m = markup(&doc, n, &styles, None, &mut Ids::default());
         assert_eq!(
             m,
             "<svg viewBox=\"0 0 24 24\" style=\"display:block\" xmlns=\"http://www.w3.org/2000/svg\" \
@@ -614,7 +647,7 @@ mod tests {
         // The bitmap is the viewBox even when the root's own size has another shape.
         let (doc, n) = svg_doc("<svg viewBox='0 0 10 20' width=40 height=10></svg>");
         let styles = oxide_css::compute_styles(&doc, &[], &oxide_css::StyleContext::default());
-        assert!(!markup(&doc, n, &styles, &mut Ids::default()).contains("width"));
+        assert!(!markup(&doc, n, &styles, None, &mut Ids::default()).contains("width"));
     }
 
     #[test]
@@ -623,7 +656,7 @@ mod tests {
         let doc = oxide_html::parse(html);
         let styles = oxide_css::compute_styles(&doc, &[], &oxide_css::StyleContext::default());
         let images = crate::image::tests::with_process();
-        let mut cache = SvgCache::new();
+        let mut cache = SvgCache::default();
         let (tx, rx) = std::sync::mpsc::channel();
         let drawn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = tx.send(());
@@ -653,7 +686,7 @@ mod tests {
         let drawn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             let _ = tx.send(());
         });
-        rasterize_inline(&doc, &styles, &images, &mut SvgCache::new(), &drawn);
+        rasterize_inline(&doc, &styles, &images, &mut SvgCache::default(), &drawn);
         rx.recv().and_then(|()| rx.recv()).unwrap();
         let n = doc.find_element("svg").unwrap();
         let img = images.get(&key(n)).expect("rasterised");
@@ -671,7 +704,7 @@ mod tests {
         let styles = oxide_css::compute_styles(&doc, &[], &oxide_css::StyleContext::default());
         let mut cache = SvgCache::default();
         rasterize_inline(&doc, &styles, &Arc::new(ImageStore::default()), &mut cache, &(Arc::new(|| {}) as Arc<_>));
-        assert!(cache.contains_key(&svg));
+        assert!(cache.drawn.contains_key(&svg));
         let b = doc.find_element("b").unwrap();
         let all: Vec<_> = doc.descendants_and_shadows(Document::ROOT).filter(|n| [host, svg, b].contains(n)).collect();
         assert_eq!(all, [host, svg, b]);
@@ -683,7 +716,23 @@ mod tests {
         let styles = oxide_css::compute_styles(&doc, &[&sheet], &oxide_css::StyleContext::default());
         let all = doc.descendants(Document::ROOT);
         let n = all.filter(|&n| doc.element(n).is_some_and(|e| &*e.name == "svg")).last().unwrap();
-        markup(&doc, n, &styles, &mut Ids::default())
+        markup(&doc, n, &styles, None, &mut Ids::default())
+    }
+
+    #[test]
+    fn one_without_a_size_is_as_large_as_it_was_laid_out() {
+        let (doc, n) = svg_doc("<svg style='width:100%;height:50%'><rect width='100%' height='9'/></svg>");
+        let styles = oxide_css::compute_styles(&doc, &[], &oxide_css::StyleContext::default());
+        let images = Arc::new(ImageStore::default());
+        let mut cache = SvgCache::default();
+        rasterize_inline(&doc, &styles, &images, &mut cache, &(Arc::new(|| {}) as Arc<_>));
+        assert!(images.by_layout.load(Ordering::Relaxed));
+        let rect = oxide_layout::Rect::new(3.0, 4.0, 82.2, 38.0);
+        let region = oxide_layout::geometry::Region { rect, node: n, space: None, kind: oxide_layout::geometry::RegionKind::Box };
+        let geometry = oxide_layout::Geometry { hits: vec![region], ..Default::default() };
+        assert!(cache.are_as_large_as(&geometry) && !cache.are_as_large_as(&geometry), "it is news once");
+        let m = markup(&doc, n, &styles, cache.by_layout[&n], &mut Ids::default());
+        assert!(m.starts_with("<svg width=\"82\" height=\"38\"") || m.contains(" width=\"82\" height=\"38\""), "{m}");
     }
 
     #[test]
