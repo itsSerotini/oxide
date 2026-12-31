@@ -2221,12 +2221,13 @@ It is still slower than before, more so on the bench pages, where measuring text
 ### Styling (30-1)
 
 - `oxide-css/src/usual.rs`: `Usual<T>` holds what few elements set, shared with its usual value until something writes another. `ComputedStyle` keeps those fields in `Rare`, reached through `Deref`, and went from 1328 to 616 bytes. Write to such a field only where the value differs (`put!` and `set!` in `style.rs`): any write makes the element's own copy. `what_few_set_is_not_copied_for_the_rest` and `a_style_stays_small` hold this.
-- Laying out the large bench page got about 10% faster, styling stayed within noise. The plan's first guess (allocations) had no measurable effect. **Not done:** the same for `Fragment`, `Item` and `Piece` in `oxide-layout`. Whether it is "as fast as Phase 28" isn't measured: that needs a second checkout of `5832490`.
+- `Fragment` got the same (`FragmentRare`): under 320 bytes instead of 488. A write to one of those fields makes the box its own copy, so write only what isn't there (`put!` in `layout.rs`). `Item` and `Piece` were left.
+- Against the end of Phase 29 (criterion, `--save-baseline`, 2026-12-31): styling 4% (large) to 9% faster, layout 3% to 14%, relayout 3% to 10%, hover 2% faster on the small page and 2% slower on the large one.
 
 ### Pages that come late (30-2)
 
 - A page's first picture waits for style sheets and for classic scripts in `<head>` without `defer`. The others come through `Page::coming` and `HostMsg::PageScript`, and each document runs them in order from its queue (`renderer.rs`, `run_ready`). All of them are marked as started at once, so a page that moves one doesn't run it early; one loaded on its own can't `document.write`. A `Page` can be run once: whoever needs all scripts first calls `all_scripts`.
-- A request a server is silent about is sent again on a new connection (`oxide-net/src/second.rs`): 2.5 s without body bytes, or 4 s without headers for style sheets and scripts. One per request, two per server, no lane. A page's second answer counts only if it begins as the first did or the first stays silent for 10 s more. **Not covered:** what is fetched ahead (`preload`) and module scripts.
+- A request a server is silent about is sent again on a new connection (`oxide-net/src/second.rs`): 2.5 s without body bytes, or 4 s without headers for style sheets and scripts. One per request, two per server, no lane. A page's second answer counts at once only if it is surely the same page (same strong ETag, or same length and beginning); otherwise it is kept for when the first stays silent for 10 s more. **Not covered:** what is fetched ahead (`preload`) and module scripts.
 - `cargo run --release -p oxide-sites -- --times 5 <name>...` says how long until a page is there, Edge and Oxide in turn. Three runs each on 2026-12-31, old build and new on a quiet machine, medians in seconds, Edge / Oxide: UOL 4.6 / 5.6 and then 2.0 / 5.2; Terra 4.6 / 7.6 and 0.6 / 8.1; Estadão 16.6 / 19.4 and 2.6 / 17.1; Globo 6.8 / 7.1 and 19.6 / 6.6. Edge's own figure swings by up to 15 s from run to run (ads, video), so **no difference between the old and the new build can be told from this, and "within 2 s of Edge" is not shown.** On UOL, Edge's pictures never load there, and what changes last in Oxide is a weather box Edge doesn't show; Oxide lacks the lead video box and the top ad, a fault of its own. Estadão's scripts in `<head>` arrive within 30 ms: what keeps it late comes after the first picture.
 
 ### Links of other programs (30-b)
@@ -2234,11 +2235,21 @@ It is still slower than before, more so on the bench pages, where measuring text
 - `oxide-core/src/external.rs` says which addresses another program may open (never what Oxide opens or fetches itself, nor `file`, `ms-*`, `search-ms` and the like; 2,048 characters at most, escaped), who opens them and how (`ShellExecuteW`, never a command line). Under `OXIDE_CAPTURE` nothing is started: the address is written beside the picture.
 - The broker sends a page's `Navigate`, `window.open` and `window.location` of such an address as `LoadEvent::External`; the page hears nothing back. The window asks every time (`questions.rs`, `What::Link`): a page only right after a click in it or in a frame of its origin; what the user types or chooses needs none. Typed text counts only as `mailto:`, `tel:`, or a `://` address that a program is registered for.
 
+### Where windows were (30-c)
+
+- Profile **v10**: `windows.place` (`x y w h maximized`, physical pixels, of the window when it isn't maximized; anything odd reads as none). `begin` gives a window that comes back its own, a further one a step beside the one used last. `onto_screen` runs after it, so no screen that is gone keeps a window. Private and captured windows neither read nor write it. A window that another one brings back is maximized when the user gets to it, so that it doesn't come to the front.
+- **An older Oxide can't open a v10 profile** (the user accepted that). Not tried by hand: two screens with different scales, and maximize/close/open/restore in a real window.
+
+### A slow computer (30-j, a stand-in only)
+
+Two cores (`start /affinity 3`) beside all, this computer, medians in ms: a page's runtime 2.9 / 3.9, a page in its own process 18.5 / 22.0, a worker 22.0 / 24.5; a scrolled frame 0.25 / 0.28 to 0.32. Neither a slow processor nor a simple graphics card: the row goes on to 41-e.
+
 ### Facts for the name (30-h, for the user to decide)
 
-- Requests say `Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/0.4.0 (+https://github.com/oxide-browser)`; scripts see the same without the address. **That address isn't the project's** (it is `itsSerotini/oxide`): a mistake whatever is decided.
-- An address with `+` is what crawlers write, and Bradesco's server refuses pictures because of it (Phase 29). Google, Spotify, Instagram and Facebook send simpler pages to a name they don't know.
-- Choices: **A** leave it; **B** take the address out or put it right (likely repairs Bradesco); **C** the usual form with `Chrome/<n> ... Oxide/<version>`, as Edge does, which claims what Chrome does and needs the rule "never spoof the user agent" looked at again. The plan recommends B now, C only as an explicit choice tried on the fifty sites. Nothing was changed.
+- The user keeps the name Oxide and chose `https://oxide.techtini.dev` as the address requests carry (scripts see no address). The site doesn't answer yet.
+- **Bradesco, checked with the new address (2026-12-31): the server now refuses the whole page** ("Access Denied", two loads out of two); with the old address the same day it gave the page without its pictures. What the server dislikes isn't known.
+- An address with `+` is what crawlers write, which Bradesco's server refused already (Phase 29). Google, Spotify, Instagram and Facebook send simpler pages to a name they don't know.
+- Choices: keep it; leave the address out of the user agent (likely repairs Bradesco, not tried); or the usual `Chrome/<n> ... Oxide/<version>` form, as Edge does, which needs the rule "never spoof the user agent" looked at again.
 
 ### Small
 

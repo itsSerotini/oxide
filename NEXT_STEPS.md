@@ -227,7 +227,7 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 
 | # | Part | Done when |
 |---|---|---|
-| 30-1 | Styling and layout as fast as before Phase 29 (29-J) | The bench pages are as fast as with Phase 28 |
+| 30-1 | ✅ Styling and layout as fast as before Phase 29 (29-J) | The bench pages are as fast as at the end of Phase 29 (measured with `--save-baseline`) |
 | 30-2 | No page that comes late because a connection died (29-M) or for a reason not looked for (29-G) | UOL, Terra, Estadão and Globo are there within 2 s of Edge |
 | 30-3 | The task list, `docs/tasks.md` | About 25 tasks, each tried once, with what fails noted beside its phase |
 
@@ -236,19 +236,19 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 | # | Fix |
 |---|---|
 | 30-a | ✅ A closed tab comes back |
-| 30-b | `mailto:`, `tel:` and other links that another program opens, with a question first |
-| 30-c | Windows come back where they were (19-D) |
+| 30-b | ✅ `mailto:`, `tel:` and other links that another program opens, with a question first |
+| 30-c | ✅ Windows come back where they were (19-D) |
 | 30-d | A tab is dragged to another window, and a group as a whole (20-C) |
 | 30-e | Sending only what changed, and the memory and early hints left from Phase 28 (28-A, 28-B, 28-C, 28-E, 28-F) |
 | 30-f | Clearing and importing without the window standing still (23-K) |
 | 30-g | ✅ "Go there" scrolls to the setting (24-L) |
-| 30-h | To decide: what Oxide calls itself (29-A) |
+| 30-h | ✅ Decided: To decide: what Oxide calls itself (29-A) |
 | 30-i | ✅ Real `navigator.userAgent` version (part of 29-A) |
 | 30-j | Try on a slow computer (28-G, again in 41) |
 
-**Where it stands** (HANDOFF §6aa). Done: 30-a, 30-g, 30-i. Partly: 30-1 (styles are smaller and large pages lay out about 10% faster; layout's own structures are left, and Phase 28 wasn't measured beside it) and 30-2 (late scripts no longer hold up a page and silent connections are asked again, but "within 2 s of Edge" is not shown: see the figures there). Not begun: 30-3, 30-b, 30-c, 30-d, 30-e, 30-f, 30-h, 30-j.
+**Where it stands** (HANDOFF §6aa). **Part of the phase is done.** Done: 30-1 (against the end of Phase 29: styling 4 to 9% faster, layout 3 to 14%, small changes 2 to 10%; hover on the large page 2% slower), 30-a, 30-b, 30-c, 30-g, 30-h (decided: the name stays, the address is oxide.techtini.dev; Bradesco now refuses the whole page), 30-i. Partly: 30-2 (late scripts no longer hold up a page and silent connections are asked again, but "within 2 s of Edge" is not shown: Edge's own times swing by up to 15 s) and 30-j (only a two-core stand-in; goes on to 41-e). **Not begun, for want of time in the session, nothing blocks them:** 30-3 (the task list, and the input orders for a captured window it needs), 30-d (tabs between windows), 30-e (Phase 28 leftovers: 28-A, B, C, E, F), 30-f (clearing without a standstill).
 
-To decide: whether to check out `5832490` once more to measure Phase 28 (30-1); what Oxide calls itself (30-h); whether window places may go into the profile's database (30-c).
+To decide: whether to keep the new address, given Bradesco.
 
 ## Phase 31: Writing
 

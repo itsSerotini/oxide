@@ -79,7 +79,7 @@ The details, part by part. The short version is in the [README](../README.md), a
 - Bookmarks (`Ctrl+Shift+O`) in folders, which you can put in order by dragging, rename and search; a bookmarks bar (`Ctrl+Shift+B`); import from another browser's bookmarks file, and export.
 - Split view, zen (fullscreen) mode, dark and light themes, and tabs that go to sleep after 10 minutes in the background, or when you say so.
 - Downloads (`Ctrl+J`), one list for all windows: progress, cancel, open and show in folder. One that broke off goes on where it stopped, also after a restart, if the server can tell that it still has the same file; otherwise it starts over. Links, images and pages can be saved under a name you choose. No existing file is overwritten unless you say so, and a page that saves several files at once has to ask.
-- Several windows (`Ctrl+N`), each with its own tabs. All that were open come back on the next start, also after a crash. "Close All Windows" closes them together.
+- Several windows (`Ctrl+N`), each with its own tabs. All that were open come back on the next start, also after a crash, each where it was and as large. "Close All Windows" closes them together.
 - **Settings** (`oxide://settings`, the gear next to the star, or `Ctrl+,`), with a search. They apply at once, in every window, and one file takes them all to another profile:
   - Look: themes, every colour, fonts, sizes, corners and motion; save, export and import a theme.
   - Layout: tabs left, right or along the top, where the address is, and which buttons are where.
