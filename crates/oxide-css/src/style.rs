@@ -550,6 +550,8 @@ pub struct ComputedStyle {
     pub object_position: (LP, LP),
     pub aspect_ratio: AspectRatio,
     pub color_scheme: ColorScheme,
+    /// How much larger it is by its `zoom` and those around it. Its lengths have that already.
+    pub zoom: f32,
     /// It is shown dark: its scheme, and what the user wants.
     pub dark: bool,
     /// `mask-image`: the image's alpha masks the element's background colour.
@@ -691,6 +693,18 @@ impl ComputedStyle {
         self.text_look.fill.map_or(self.color, |c| self.resolve_color(c))
     }
 
+    /// The gradient that masks all of it, if that is its mask.
+    pub fn faded(&self) -> Option<&Arc<crate::paint::Gradient>> {
+        let whole = match self.mask_size {
+            BgSize::Explicit(w, h) => [w, h].iter().all(|l| l.lp().is_none_or(|l| l.px == 0.0 && l.percent == 100.0)),
+            _ => true,
+        };
+        match self.mask_image.as_ref()? {
+            crate::paint::ImageSource::Gradient(g) if whole && matches!(g.shape, crate::paint::GradientShape::Linear { .. }) && !g.repeating => Some(g),
+            _ => None,
+        }
+    }
+
     /// What its `filter` does, if that is anything.
     pub fn filtered(&self) -> Option<look::Filtered> {
         let all = look::Filtered::of(self.look.filter.as_ref()?, self.color);
@@ -764,6 +778,7 @@ impl ComputedStyle {
             object_position: (LP { px: 0.0, percent: 50.0 }, LP { px: 0.0, percent: 50.0 }),
             aspect_ratio: AspectRatio::AUTO,
             color_scheme: ColorScheme::default(),
+            zoom: 1.0,
             dark: false,
             mask_image: None,
             mask_size: BgSize::Auto,
@@ -883,10 +898,34 @@ impl ComputedStyle {
             border_collapse: parent.border_collapse,
             caption_bottom: parent.caption_bottom,
             color_scheme: parent.color_scheme,
+            zoom: parent.zoom,
             dark: parent.dark,
             custom: parent.custom.clone(),
             containers: parent.containers.clone(),
             ..Self::initial()
+        }
+    }
+
+    /// What a `rem` is if this is the root: its `zoom` comes with what is measured in it.
+    pub(crate) fn rem(&self) -> f32 {
+        self.font_size / self.zoom
+    }
+
+    /// What it inherited gets as large as its `zoom` says.
+    fn zoom_by(&mut self, by: f32) {
+        let zoom = (self.zoom * by).clamp(0.01, 100.0);
+        let by = zoom / self.zoom;
+        if by == 1.0 {
+            return;
+        }
+        self.zoom = zoom;
+        self.font_size *= by;
+        self.letter_spacing *= by;
+        self.word_spacing *= by;
+        self.border_spacing *= by;
+        self.text_indent.px *= by;
+        if let LineHeight::Px(p) = &mut self.line_height {
+            *p *= by;
         }
     }
 
@@ -1820,6 +1859,8 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "aspect-ratio" => set!(s.aspect_ratio, AspectRatio::parse(v)),
         // (What it does is in `cascade_one`: other values depend on it.)
         "color-scheme" => set!(s.color_scheme, ColorScheme::parse(v)),
+        // (Seen to before all others.)
+        "zoom" => zoom(v).is_some(),
         "mask-image" => set!(s.mask_image, crate::paint::image_source(v, ctx)),
         "box-shadow" => set!(s.box_shadow, crate::paint::box_shadow(v, ctx)),
         "transform" => set!(s.transform, crate::transform::transform(v, ctx)),
@@ -1868,14 +1909,15 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "mask-repeat" => set!(s.mask_repeat, bg_repeat(v)),
         "font-family" => set!(s.font_family, font_family(v).map(Arc::new)),
         "font-size" => {
+            let around = parent.font_size * (s.zoom / parent.zoom);
             let size = match keyword(v).as_deref() {
-                Some("smaller") => Some(parent.font_size / 1.2),
-                Some("larger") => Some(parent.font_size * 1.2),
-                Some(k) => FONT_SIZE_KEYWORDS.iter().find(|(n, _)| *n == k).map(|(_, px)| *px),
+                Some("smaller") => Some(around / 1.2),
+                Some("larger") => Some(around * 1.2),
+                Some(k) => FONT_SIZE_KEYWORDS.iter().find(|(n, _)| *n == k).map(|(_, px)| *px * s.zoom),
                 None => {
                     // em and % refer to the parent's font size here.
-                    let pctx = LengthContext { font_size: parent.font_size, ..*ctx };
-                    values::length_percentage(v, &pctx).map(|l| l.resolve(parent.font_size))
+                    let pctx = LengthContext { font_size: around, ..*ctx };
+                    values::length_percentage(v, &pctx).map(|l| l.resolve(around))
                 }
             };
             // (Sizes with a name are others for `monospace`, and so is what goes by them.)
@@ -2938,8 +2980,9 @@ impl Styles {
         use crate::animate::{Part, Prop};
         let parent = if t.part == Part::Element { style_parent(doc, t.node).and_then(|p| self.get(p)) } else { self.get(t.node) };
         let initial = ComputedStyle::initial();
-        let root_font_size = doc.document_element().and_then(|r| self.get(r)).map_or(16.0, |s| s.font_size);
+        let root_font_size = doc.document_element().and_then(|r| self.get(r)).map_or(16.0, |s| s.rem());
         let units = units_in(&parent.and_then(|p| p.containers.clone()), root_font_size, &self.media);
+        let units = LengthContext { zoom: base.zoom, ..units };
         let mut s = base.clone();
         let mut props: Vec<Prop> = Vec::new();
         let set = |name: &str| {
@@ -3214,7 +3257,7 @@ fn cascade_element(
     let rules = m.own.rules.len() + m.before.len() + m.after.len() + m.part.len();
     let mut own = cascade_one(&m.own, parent, is_root, root_font_size, ctx, room);
     make_container(&mut own, id, sizes);
-    let root_font_size = if is_root { own.font_size } else { root_font_size };
+    let root_font_size = if is_root { own.rem() } else { root_font_size };
     // Generated content: the element is the pseudo-element's parent.
     let pseudo = |rules: Vec<IndexedRule<'_>>| {
         if rules.is_empty() {
@@ -3299,7 +3342,7 @@ fn style_top_layer(
 ) {
     styles.backdrop.clear();
     let room = AtomicUsize::new(MAX_CUSTOM);
-    let root_font_size = doc.document_element().and_then(|r| styles.get(r)).map_or(16.0, |s| s.font_size);
+    let root_font_size = doc.document_element().and_then(|r| styles.get(r)).map_or(16.0, |s| s.rem());
     for (i, id) in ctx.state.modals.iter().enumerate().filter_map(|(i, m)| Some((i, (*m)?))) {
         let Some(Some(style)) = styles.styles.get_mut(id.index()) else { continue };
         let s = Arc::make_mut(style);
@@ -3435,7 +3478,13 @@ fn cascade_one(
         s.custom = Arc::new(map);
     }
 
+    // How large it all is, which lengths need to know.
+    if let Some((_, d)) = decls.iter().rev().find(|(_, d)| d.name == "zoom") {
+        let value = if has_var(&d.value) { substitute(&d.value, &s.custom, &mut MAX_SUBSTITUTED.clone()) } else { None };
+        s.zoom_by(value.as_deref().or(Some(&d.value)).and_then(zoom).unwrap_or(1.0));
+    }
     let units = units_in(&parent.containers, if is_root { ctx.media.font_size } else { root_font_size }, &ctx.media);
+    let units = LengthContext { zoom: s.zoom, ..units };
     // Which side its colours are on, before there are any.
     for d in decls.iter().map(|d| d.1).filter(|d| d.name == "color-scheme") {
         let value = match has_var(&d.value) {
@@ -3464,6 +3513,22 @@ fn cascade_one(
     }
 
     // Computed-value fixups.
+    if s.zoom != 1.0 {
+        // Pictures are as large as they are, times that.
+        let natural = |size: &mut BgSize| {
+            if *size == BgSize::Auto {
+                *size = BgSize::Natural(s.zoom);
+            }
+        };
+        natural(&mut s.mask_size);
+        if s.background_image.iter().any(Option::is_some) {
+            let sizes = s.background_size.iter().copied().map(|mut b| {
+                natural(&mut b);
+                b
+            });
+            s.background_size = Layers::of(sizes.collect()).unwrap_or(Layers::one(BgSize::Auto));
+        }
+    }
     let own_look = |(rank, d): &Ranked| !matches!(rank.0, 0 | 7) && (d.name.starts_with("background") || d.name.starts_with("border"));
     s.native = s.appearance && !decls.iter().any(own_look);
     if s.width_limits != (None, None) {
@@ -3680,7 +3745,7 @@ fn declare<'a>(
                         && let Some((_, px)) =
                             FONT_SIZE_KEYWORDS.iter().find(|(n, _)| *n == if k == "initial" { "medium" } else { k.as_str() })
                     {
-                        (s.font_size, s.font_absolute) = (px * media.font_size / 16.0, false);
+                        (s.font_size, s.font_absolute) = (px * media.font_size / 16.0 * s.zoom, false);
                         return;
                     }
                 }
@@ -3730,6 +3795,17 @@ fn declare<'a>(
     }
 }
 
+/// `zoom`: a number, a percentage, or `normal`.
+fn zoom(v: &[CV]) -> Option<f32> {
+    let by = match values::single(v)? {
+        CV::Token(Token::Percentage(p)) => p / 100.0,
+        c if c.ident().is_some() => 1.0,
+        _ => values::number(v)?,
+    };
+    // (0 is as good as none.)
+    (by >= 0.0).then_some(if by == 0.0 { 1.0 } else { by })
+}
+
 /// What `background` sets.
 const BACKGROUND: [&str; 8] = [
     "background-color",
@@ -3769,7 +3845,12 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Declaration> {
         if digits.is_empty() {
             return None;
         }
-        Some(if v[digits.len()..].trim_start().starts_with('%') { format!("{digits}%") } else { format!("{digits}px") })
+        Some(match v[digits.len()..].trim() {
+            rest if rest.starts_with('%') => format!("{digits}%"),
+            // The attributes of an SVG are lengths like those of CSS: icons are `1em` large.
+            unit @ ("em" | "ex" | "rem" | "pt" | "cm" | "mm" | "in") if name == "svg" => format!("{digits}{unit}"),
+            _ => format!("{digits}px"),
+        })
     };
     let color = |v: &str| -> String {
         let v = v.trim();
@@ -3924,6 +4005,8 @@ fn presentational_hints(doc: &Document, id: NodeId) -> Vec<Declaration> {
 pub enum BgSize {
     #[default]
     Auto,
+    /// The same in what is zoomed: its own size, times this.
+    Natural(f32),
     Cover,
     Contain,
     /// Width and height; `Auto` keeps the aspect ratio.
@@ -4625,6 +4708,36 @@ mod tests {
         let (d, s) = styles("<table id=t cellspacing=0 cellpadding=0><tr><td id=c>x</td></tr></table>", "");
         assert_eq!(by_id(&d, &s, "t").border_spacing, 0.0);
         assert_eq!(by_id(&d, &s, "c").padding.left, LP::ZERO);
+    }
+
+    #[test]
+    fn zoom_makes_all_of_an_element_larger() {
+        let css = "html { font-size: 10px } #a { zoom: 2; font-size: 1.5em; width: 10px; height: 2rem; line-height: 7px } \
+                   #b { width: 10px; padding: 1em; zoom: 50% } #c { width: 4px } #d { zoom: var(--z); --z: 3; width: 1px }";
+        let doc = oxide_html::parse("<div id=a><p id=b></p><p id=c></p></div><p id=d></p>");
+        let styles = compute_styles(&doc, &[&parse_stylesheet(css)], &StyleContext::default());
+        let of = |id: &str| {
+            styles
+                .get(doc.descendants(Document::ROOT).find(|n| doc.element(*n).is_some_and(|e| e.id.as_deref() == Some(id))).unwrap())
+                .unwrap()
+        };
+        let px = |v: f32| LPA::Lp(LP::px(v));
+        let a = of("a");
+        assert_eq!((a.font_size, a.width, a.height, a.line_height), (30.0, px(20.0), px(40.0), LineHeight::Px(14.0)));
+        let b = of("b");
+        assert_eq!((b.font_size, b.width, b.padding.left, b.line_height), (15.0, px(10.0), LP::px(15.0), LineHeight::Px(7.0)));
+        assert_eq!((of("c").width, of("d").width), (px(8.0), px(3.0)));
+    }
+
+    #[test]
+    fn icons_as_large_as_a_letter() {
+        let doc = oxide_html::parse("<body style='font-size:20px'><svg width=1em height=2></svg><img width=1em>");
+        let styles = compute_styles(&doc, &[], &StyleContext::default());
+        let of = |name: &str| {
+            styles.get(doc.descendants(Document::ROOT).find(|n| doc.element(*n).is_some_and(|e| &*e.name == name)).unwrap()).unwrap()
+        };
+        assert_eq!((of("svg").width, of("svg").height), (LPA::Lp(LP::px(20.0)), LPA::Lp(LP::px(2.0))));
+        assert_eq!(of("img").width, LPA::Lp(LP::px(1.0)));
     }
 
     #[test]

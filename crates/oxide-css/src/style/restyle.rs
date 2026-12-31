@@ -624,7 +624,7 @@ impl Restyler {
             self.queries = Some((old.sheets.clone(), old.shadow.clone(), Asked::by(&old.sheets, &old.shadow)));
         }
         let asked = &self.queries.as_ref().expect("just made").2;
-        let root_font_size = doc.document_element().and_then(|r| old.get(r)).map_or(16.0, |s| s.font_size);
+        let root_font_size = doc.document_element().and_then(|r| old.get(r)).map_or(16.0, |s| s.rem());
         // (A `style` attribute can have the units too.)
         let inline = |n: NodeId| {
             doc.descendants(n).any(|n| doc.element(n).and_then(|e| e.attr("style")).is_some_and(crate::dependence::mentions_container_unit))
@@ -980,6 +980,7 @@ fn inherited_differs(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         || a.cursor != b.cursor
         || a.color != b.color
         || a.color_scheme != b.color_scheme
+        || a.zoom != b.zoom
         || a.dark != b.dark
         || a.font_family != b.font_family
         || a.font_size != b.font_size
@@ -1062,7 +1063,7 @@ fn cascade_levels(
     let initial = index.initial(ctx);
     let old = from.map(|(_, old)| old);
     let mark_of = |n: NodeId| from.map_or(ALL, |(marks, _)| marks[n.index()]);
-    let mut root_font_size = doc.document_element().and_then(|r| old?.get(r)).map_or(16.0, |s| s.font_size);
+    let mut root_font_size = doc.document_element().and_then(|r| old?.get(r)).map_or(16.0, |s| s.rem());
     let mut level: Vec<Todo> = Vec::new();
     let mut next: Vec<Todo> = Vec::new();
     let mut count = 0;
@@ -1108,7 +1109,7 @@ fn cascade_levels(
                 match new {
                     Some(mut new) => {
                         if doc.node(t.id).parent == Some(Document::ROOT) && new.own.font_size != root_font_size {
-                            root_font_size = new.own.font_size;
+                            root_font_size = new.own.rem();
                             if from.is_some() {
                                 return None;
                             }
@@ -1249,7 +1250,7 @@ mod tests {
             .map(|_| match r.below(16) {
                 0..8 => ("class", format!("{} {}", r.pick(CLASSES), r.pick(CLASSES))),
                 8 => ("id", r.pick(&["i", "j"]).to_string()),
-                9 => ("style", r.pick(&["color: red", "--v: 9px", "display: flex", "font-size: 30px", "display: inherit", ""]).to_string()),
+                9 => ("style", r.pick(&["color: red", "--v: 9px", "display: flex", "font-size: 30px", "zoom: 2", "display: inherit", ""]).to_string()),
                 10 => (
                     r.pick(&[
                         "disabled", "checked", "selected", "required", "readonly", "open", "href", "popover", "inert", "multiple", "min",
@@ -1342,6 +1343,7 @@ mod tests {
             let body = match r.below(14) {
                 0 => format!("color: rgb({value}, 0, 0)"),
                 1 => format!("width: {value}px"),
+                2 if r.below(4) == 0 => "zoom: 150%".into(),
                 2 => format!("font-size: {value}px"),
                 3 => "width: 2em; font-size: 110%".into(),
                 4 => format!("--v: {value}px"),

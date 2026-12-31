@@ -661,6 +661,7 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
     f.away = s.look.is_hidden();
     f.no_bars = s.look.scrollbar == oxide_css::look::Scrollbar::None;
     f.filter = s.filtered().map(Arc::new);
+    f.fade = s.faded().map(|g| (g.clone(), s.color));
     f.shape = match (&s.look.clip_path, s.look.clip) {
         (Some(shape), _) => Some(display::Cutting::Shape(shape.clone())),
         (None, Some(sides)) => Some(display::Cutting::Sides(sides)),
@@ -1250,7 +1251,7 @@ impl<'t> Ctx<'t, '_> {
         let spec_h = spec_h.or(by_ratio);
 
         // What is transformed, or moved by the painter, is a containing block too.
-        let transformed = s.is_transformed() || s.composited.is_some_and(|c| c.moves) || s.filtered().is_some();
+        let transformed = s.is_transformed() || s.composited.is_some_and(|c| c.moves) || s.filtered().is_some() || s.faded().is_some();
         let positioned = s.position != Position::Static || transformed;
         if positioned {
             self.abs.push(AbsFrame { pending: Vec::new(), fixed: transformed });
@@ -3467,6 +3468,18 @@ mod tests {
         // Sparse placement never goes back: the hole left in row 1 stays empty.
         assert_eq!(at("c"), (233.0, 40.0, 117.0));
         assert_eq!(at("d"), (0.0, 80.0, 117.0), "an implicit third row");
+    }
+
+    #[test]
+    fn items_of_a_grid_are_no_wider_than_they_may_be() {
+        let css = "body{margin:0}.g{display:grid;grid-template-columns:400px 200px;width:600px}h1{margin:0;max-width:300px}p{margin:0;max-width:25%;min-width:80px}";
+        let p = places(
+            "<div class=g><h1 id=a>x</h1><p id=b>x</p><p id=c style='justify-self:start;padding-left:300px'>x</p></div>",
+            css,
+            800.0,
+        );
+        let w = |id: &str| p[id].2;
+        assert_eq!((w("a"), w("b"), w("c")), (300.0, 80.0, 380.0));
     }
 
     #[test]

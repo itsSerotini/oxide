@@ -460,6 +460,12 @@ impl<'a> Ui<'a> {
         let size = ((x1 - x0) / px, (y1 - y0) / px);
         let (x, y) = t.to.point((x0 / px / z, y0 / px / z));
         let turn = Some(oxide_gfx::Turn { m: [t.to.a, t.to.b, t.to.c, t.to.d], by });
+        // A mask goes by shares of the picture.
+        let fade = t.shown.and_then(|s| s.filter.fade).map(|m| {
+            let [x, y, more] = m.line;
+            let (w, h) = ((x1 - x0) / px / z, (y1 - y0) / px / z);
+            oxide_gfx::Fade { line: [x * w, y * h, more + x * x0 / px / z + y * y0 / px / z], stops: m.stops }
+        });
         let id = key | 1 << 63;
         let rect = Rect::new(x * z, y * z, size.0, size.1);
         let d = oxide_gfx::ImageDraw {
@@ -476,7 +482,7 @@ impl<'a> Ui<'a> {
             cut: self.cut.zoomed(z),
             opacity: t.shown.map_or(1.0, |s| s.opacity),
             mask: None,
-            filter: t.shown.map(|s| oxide_gfx::Filter { blur: own_blur, ..s.filter }),
+            filter: t.shown.map(|s| oxide_gfx::Filter { blur: own_blur, fade, ..s.filter }),
             turn,
         };
         let seen = d.bounds().intersect(&d.clip);
@@ -490,7 +496,7 @@ impl<'a> Ui<'a> {
         if let Some((dx, dy, blur, c)) = shadow {
             let [a, b, c2, e] = [t.to.a, t.to.b, t.to.c, t.to.d];
             let rect = d.rect.translate(a * dx + c2 * dy, b * dx + e * dy);
-            let filter = Some(oxide_gfx::Filter { matrix: oxide_gfx::Filter::PLAIN, blur });
+            let filter = Some(oxide_gfx::Filter { matrix: oxide_gfx::Filter::PLAIN, blur, fade });
             layer.images.push((mark, oxide_gfx::ImageDraw { rect, round: rect, mask: Some(c), filter, ..d.clone() }));
         }
         if !t.shown.is_some_and(|s| s.only) {

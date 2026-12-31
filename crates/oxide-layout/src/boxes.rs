@@ -485,9 +485,10 @@ impl<'a> Builder<'a> {
             };
             (clamp_length(w), clamp_length(h), ratio)
         };
+        let natural = |n| (self.sizes)(Pictured::Node(n)).map(|(w, h)| (w * style.zoom, h * style.zoom));
         Some(match &*e.name {
             "img" => {
-                let intrinsic = (self.sizes)(Pictured::Node(n));
+                let intrinsic = natural(n);
                 let (width, height, ratio) = size(intrinsic, intrinsic.unwrap_or((0.0, 0.0)));
                 Replaced::Image { width, height, intrinsic, node: n, by_node: true, ratio, fills: false }
             }
@@ -504,10 +505,10 @@ impl<'a> Builder<'a> {
                     let v = e.attr(a)?.trim();
                     let end = v.find(|c: char| c.is_ascii_alphabetic() || c == '%').unwrap_or(v.len());
                     let unit = match &*v[end..].to_ascii_lowercase() {
-                        "" | "px" => 1.0,
+                        "" | "px" => style.zoom,
                         "em" => style.font_size,
                         "ex" => style.font_size / 2.0,
-                        "pt" => 4.0 / 3.0,
+                        "pt" => 4.0 / 3.0 * style.zoom,
                         _ => return None,
                     };
                     v[..end].trim().parse::<f32>().ok().map(|n| n * unit).filter(|n| n.is_finite() && *n >= 0.0)
@@ -526,7 +527,7 @@ impl<'a> Builder<'a> {
             "video" => {
                 // Painted by node (the browser shows the current picture); sized by its
                 // pictures once known, else the 300×150 default.
-                let intrinsic = (self.sizes)(Pictured::Node(n));
+                let intrinsic = natural(n);
                 let (width, height, ratio) = size(intrinsic, intrinsic.unwrap_or((300.0, 150.0)));
                 Replaced::Image { width, height, intrinsic, node: n, by_node: true, ratio, fills: false }
             }
@@ -561,7 +562,14 @@ impl<'a> Builder<'a> {
                     }
                     "file" => Replaced::Files { name: self.form.value(self.doc, n), many: e.attr("multiple").is_some() },
                     "submit" | "button" | "reset" => Replaced::Control {
-                        text: e.attr("value").unwrap_or(if ty == "reset" { "Reset" } else { "Submit" }).to_string(),
+                        text: e
+                            .attr("value")
+                            .unwrap_or(match &*ty {
+                                "reset" => "Reset",
+                                "submit" => "Submit",
+                                _ => "",
+                            })
+                            .to_string(),
                         placeholder: false,
                         width: 0.0,
                         rows: 0,

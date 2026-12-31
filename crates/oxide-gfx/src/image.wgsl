@@ -29,6 +29,11 @@ struct Inst {
     @location(10) red: vec4<f32>,
     @location(11) green: vec4<f32>,
     @location(12) blue: vec4<f32>,
+    // A mask over it: how far along something is (across, down, more, whether there is one),
+    // four places on that line, and how much is seen there.
+    @location(13) along: vec4<f32>,
+    @location(14) places: vec4<f32>,
+    @location(15) seen: vec4<f32>,
 };
 
 struct VOut {
@@ -44,6 +49,9 @@ struct VOut {
     @location(9) @interpolate(flat) red: vec4<f32>,
     @location(10) @interpolate(flat) green: vec4<f32>,
     @location(11) @interpolate(flat) blue: vec4<f32>,
+    @location(12) @interpolate(flat) along: vec4<f32>,
+    @location(13) @interpolate(flat) places: vec4<f32>,
+    @location(14) @interpolate(flat) seen: vec4<f32>,
 };
 
 @vertex
@@ -67,6 +75,9 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Inst) -> VOut {
     out.red = inst.red;
     out.green = inst.green;
     out.blue = inst.blue;
+    out.along = inst.along;
+    out.places = inst.places;
+    out.seen = inst.seen;
     return out;
 }
 
@@ -86,6 +97,22 @@ fn cut_off(p: vec2<f32>, rect: vec4<f32>, radii: vec4<f32>) -> f32 {
     let right = p.x >= c.x;
     let r = select(select(radii.x, radii.y, right), select(radii.w, radii.z, right), p.y >= c.y);
     return clamp(0.5 - sd_rrect(p, c, half, min(r, min(half.x, half.y))), 0.0, 1.0);
+}
+
+// How much of what is at `t` on its line a mask lets through.
+fn faded(t: f32, at: vec4<f32>, seen: vec4<f32>) -> f32 {
+    var a = seen.x;
+    for (var i = 1; i < 4; i++) {
+        if (t >= at[i]) {
+            a = seen[i];
+        } else {
+            if (t > at[i - 1]) {
+                a = mix(seen[i - 1], seen[i], (t - at[i - 1]) / (at[i] - at[i - 1]));
+            }
+            break;
+        }
+    }
+    return a;
 }
 
 // The texture blurred by `sigma` of its pixels. (What is much blurred is painted small.)
@@ -116,7 +143,10 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     if (in.pos.x < in.clip.x || in.pos.y < in.clip.y || in.pos.x >= in.clip.z || in.pos.y >= in.clip.w) {
         discard;
     }
-    let cov = cut_off(in.pos.xy, in.round, in.radii) * cut_off(in.pos.xy, in.cut, in.cut_radii);
+    var cov = cut_off(in.pos.xy, in.round, in.radii) * cut_off(in.pos.xy, in.cut, in.cut_radii);
+    if (in.along.w > 0.5) {
+        cov *= faded(dot(in.uv, in.along.xy) + in.along.z, in.places, in.seen);
+    }
     var uv = in.uv;
     let lod = in.params.z;
     // Where it isn't tiled, the other side doesn't show at the edges.

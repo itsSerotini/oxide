@@ -313,7 +313,7 @@ fn list<T>(list: &[T], one: impl Fn(&T) -> String) -> String {
 
 fn bg_size(b: BgSize) -> String {
     match b {
-        BgSize::Auto => "auto".into(),
+        BgSize::Auto | BgSize::Natural(_) => "auto".into(),
         BgSize::Cover => "cover".into(),
         BgSize::Contain => "contain".into(),
         BgSize::Explicit(w, LPA::Auto) => lpa(w),

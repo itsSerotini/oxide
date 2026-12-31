@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use oxide_css::ComputedStyle;
 use oxide_css::animate::Composited;
-use oxide_css::look::{Filtered, LineStyle, Shape};
+use oxide_css::look::{Fade, Filtered, LineStyle, Shape};
 use oxide_css::paint::{ImageSource, Shadow};
 use oxide_css::style::{BgRepeat, BgSize, ObjectFit};
 use oxide_css::transform::{Affine, Transform};
@@ -585,6 +585,8 @@ pub struct Fragment {
     pub shape: Option<Cutting>,
     /// It is painted apart, and shown through this.
     pub filter: Option<Arc<Filtered>>,
+    /// The gradient that masks it, and its colour.
+    pub fade: Option<(Arc<oxide_css::paint::Gradient>, Rgba)>,
     /// It is turned away from the user, and isn't seen then.
     pub away: bool,
     /// It scrolls without scrollbars.
@@ -1051,6 +1053,8 @@ struct Flattener<'f> {
     strays: std::collections::HashMap<NodeId, Vec<Deferred<'f>>>,
     /// The spaces of elements with a `clip-path`.
     shaped: std::collections::HashMap<NodeId, usize>,
+    /// The boxes under a mask, by their spaces.
+    masked: std::collections::HashMap<usize, Rect>,
     /// The turned box being painted.
     turn: Option<usize>,
     /// What text is painted in: a box, and what is in that.
@@ -1174,6 +1178,10 @@ impl<'f> Flattener<'f> {
             let d = f.reach();
             reach = Rect::new(reach.x - d, reach.y - d, reach.w + 2.0 * d, reach.h + 2.0 * d);
         }
+        // (Nothing is seen outside of a mask.)
+        if let Some(r) = self.masked.get(&turn) {
+            reach = if reach.w < 1e6 { reach.intersect(r) } else { *r };
+        }
         self.geo.spaces[turn].clip = reach;
         self.out.items.push(PaintItem::PopSpace);
         if moving {
@@ -1262,7 +1270,8 @@ impl<'f> Flattener<'f> {
         // gets narrower but not lower, with the letters in it.)
         let turned = f.transform.is_some_and(|(t, _)| !t.is_upright() || (t.m[0] - t.m[3]).abs() > 1e-3)
             || f.effect.is_some_and(|e| e.turns)
-            || f.filter.is_some();
+            || f.filter.is_some()
+            || f.fade.is_some();
         let mut xf = f.transform.filter(|_| !turned).map(|(t, origin)| Xf::of(&t, origin, r));
         if f.effect.is_some()
             && let Some(e) = self.out.effects.last_mut()
@@ -1302,7 +1311,12 @@ impl<'f> Flattener<'f> {
             {
                 e.turn = Some(i);
             }
-            if let Some(filter) = &f.filter {
+            let fade = f.fade.as_ref().and_then(|(g, c)| Fade::of(g, *c, (r.x, r.y), (r.w, r.h)));
+            if fade.is_some() {
+                let own = f.filter.as_ref().map_or(Filtered::NOTHING, |f| (**f).clone());
+                self.out.filters.insert(i, Arc::new(Filtered { fade, ..own }));
+                self.masked.insert(i, r);
+            } else if let Some(filter) = &f.filter {
                 self.out.filters.insert(i, filter.clone());
             }
         }
@@ -1717,6 +1731,7 @@ pub fn flatten(root: &Fragment, width: f32, height: f32, background: Option<Rgba
         turned: Vec::new(),
         strays: Default::default(),
         shaped: Default::default(),
+        masked: Default::default(),
         turn: None,
         fill: None,
     };

@@ -11,7 +11,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use oxide_css::values::LengthPercentageAuto as LPA;
 use oxide_css::{ComputedStyle, Styles};
@@ -189,6 +190,28 @@ pub fn markup(doc: &Document, n: NodeId, styles: &Styles, ids: &mut Ids) -> Stri
 /// Most elements elsewhere in the page that one SVG takes along.
 const MAX_ELSEWHERE: usize = 200;
 
+/// What `s` says about letters, where that isn't what those around it say.
+fn lettering(s: &ComputedStyle, around: Option<&ComputedStyle>) -> Vec<(&'static str, String)> {
+    let mut all = Vec::new();
+    if around.is_none_or(|a| a.font_family != s.font_family) {
+        let named = |f: &String| if f.contains([' ', ',']) { format!("'{}'", f.replace('\'', "")) } else { f.clone() };
+        all.push(("font-family", s.font_family.iter().map(named).collect::<Vec<_>>().join(",")));
+    }
+    if around.is_none_or(|a| a.font_size != s.font_size) {
+        all.push(("font-size", s.font_size.to_string()));
+    }
+    if around.is_none_or(|a| a.font_weight != s.font_weight) {
+        all.push(("font-weight", s.font_weight.to_string()));
+    }
+    if around.is_none_or(|a| a.font_style != s.font_style) {
+        all.push(("font-style", if s.font_style == oxide_css::style::FontStyle::Normal { "normal" } else { "italic" }.into()));
+    }
+    if around.map_or(s.letter_spacing != 0.0, |a| a.letter_spacing != s.letter_spacing) {
+        all.push(("letter-spacing", s.letter_spacing.to_string()));
+    }
+    all
+}
+
 struct Writer<'a> {
     doc: &'a Document,
     styles: &'a Styles,
@@ -256,6 +279,14 @@ impl Writer<'_> {
             if !root && around.is_some_and(|a| a.visibility != s.visibility) {
                 declared.push(("visibility", s.visibility.as_str().into()));
             }
+        }
+        // How its text looks, for what isn't said in attributes.
+        if let Some(s) = style
+            && (root && doc.descendants(n).any(|t| doc.element(t).is_some_and(|e| &*e.name == "text"))
+                || matches!(&*e.name, "text" | "tspan" | "textpath"))
+        {
+            let said = |k: &str| root && e.attr(k).is_some();
+            declared.extend(lettering(s, around.filter(|_| !root)).into_iter().filter(|(k, _)| !said(k)));
         }
         let vb = root.then(|| e.attr("viewbox").and_then(view_box)).flatten();
         // Without a viewBox it is as large as its box is.
@@ -360,7 +391,33 @@ fn tree_within(bytes: &[u8], room: usize, pictures: bool) -> Option<usvg::Tree> 
         }),
         resolve_string: Box::new(|_, _, _| None),
     };
-    usvg::Tree::from_xmltree(&doc, &usvg::Options::default(), &usvg::Resolvers { image_href }).ok()
+    let font = &Lettering { asked: AtomicUsize::new(0) };
+    usvg::Tree::from_xmltree(&doc, &usvg::Options::default(), &usvg::Resolvers { image_href, font }).ok()
+}
+
+/// The fonts of the system, read when an SVG has text for the first time.
+static SYSTEM: LazyLock<usvg::FontdbResolver> = LazyLock::new(usvg::FontdbResolver::system);
+
+/// How often an SVG may ask which other font has a letter: all are looked through each time.
+const MAX_ASKED: usize = 200;
+
+/// The fonts of the text in one SVG.
+struct Lettering {
+    asked: AtomicUsize,
+}
+
+impl usvg::FontResolver for Lettering {
+    fn select_font(&self, font: &usvg::Font) -> Option<usvg::FontKey> {
+        SYSTEM.select_font(font)
+    }
+
+    fn select_fallback(&self, c: char, font: &usvg::Font, used: &[usvg::FontKey]) -> Option<usvg::FontKey> {
+        (self.asked.fetch_add(1, Ordering::Relaxed) < MAX_ASKED).then(|| SYSTEM.select_fallback(c, font, used)).flatten()
+    }
+
+    fn load(&self, key: usvg::FontKey) -> Option<usvg::FontData> {
+        SYSTEM.load(key)
+    }
 }
 
 /// How deep the elements of an XML document nest, without parsing it for real (parsers
@@ -627,6 +684,17 @@ mod tests {
         let all = doc.descendants(Document::ROOT);
         let n = all.filter(|&n| doc.element(n).is_some_and(|e| &*e.name == "svg")).last().unwrap();
         markup(&doc, n, &styles, &mut Ids::default())
+    }
+
+    #[test]
+    fn text_has_the_letters_of_its_style() {
+        let css = "svg { font: bold 20px Arial, 'Two Words' } .i { font-style: italic; font-size: 9px }";
+        let m = drawn_as(css, "<svg font-size=8><text>a<tspan class=i>b</tspan></text><text font-weight=400>c</text></svg>");
+        let root = m.split('>').next().unwrap();
+        assert!(root.contains("font-family=\"Arial,'Two Words'\" font-weight=\"700\""), "{m}");
+        assert_eq!(root.matches("font-size").count(), 1, "{m}");
+        assert!(m.contains("<tspan class=\"i\" font-size=\"9\" font-style=\"italic\">") && m.contains("<text font-weight=\"400\">"), "{m}");
+        assert!(!drawn_as(css, "<svg><path /></svg>").contains("font"), "only where there is text");
     }
 
     #[test]

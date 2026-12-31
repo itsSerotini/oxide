@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-use crate::paint::{self, Shadow};
+use crate::paint::{self, Gradient, GradientShape, Shadow};
 use crate::parser::ComponentValue as CV;
 use crate::style::keyword_enum;
 use crate::tokenizer::Token;
@@ -90,10 +90,70 @@ pub struct Filtered {
     pub blur: f32,
     /// Behind it: how far, how blurred, and which colour.
     pub shadow: Option<(f32, f32, f32, Rgba)>,
+    /// A mask over it.
+    pub fade: Option<Fade>,
+}
+
+/// A mask that is a gradient along a line: how much is seen of what is under it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fade {
+    /// How far along (x, y) is: x times the first, y times the second, and the third.
+    pub line: [f32; 3],
+    /// Up to four places on it, and how much is seen at each.
+    pub stops: [(f32, f32); 4],
+}
+
+impl Fade {
+    /// What `g` does as the mask of the box at (x, y), `w` by `h` large. (Only for a line, and
+    /// with the first and the last places if there are too many.)
+    pub fn of(g: &Gradient, current: Rgba, (x, y): (f32, f32), (w, h): (f32, f32)) -> Option<Fade> {
+        let GradientShape::Linear { angle } = g.shape else { return None };
+        if g.repeating || g.stops.is_empty() {
+            return None;
+        }
+        let (s, c) = angle.to_radians().sin_cos();
+        let length = (w * s).abs() + (h * c).abs();
+        if !(length > 0.01) {
+            return None;
+        }
+        let line = [s / length, -c / length, 0.5 - ((x + w / 2.0) * s - (y + h / 2.0) * c) / length];
+        // Those without a place are spread between their neighbours, and none is before one
+        // that comes earlier.
+        let last = g.stops.len() - 1;
+        let mut at: Vec<Option<f32>> = g.stops.iter().map(|s| s.position.map(|p| p.resolve(length) / length)).collect();
+        at[0].get_or_insert(0.0);
+        at[last].get_or_insert(1.0);
+        let mut stops: Vec<(f32, f32)> = Vec::with_capacity(at.len());
+        let mut before = f32::MIN;
+        for (i, s) in g.stops.iter().enumerate() {
+            let place = at[i].unwrap_or_else(|| {
+                let next = (i..=last).find(|j| at[*j].is_some()).unwrap_or(last);
+                before + (at[next].unwrap_or(1.0).max(before) - before) / (next - i + 1) as f32
+            });
+            before = place.max(before);
+            let color = if let ColorValue::Rgba(c) = s.color { c } else { current };
+            stops.push((before, f32::from(color.a) / 255.0));
+        }
+        // (What is between two that are the same says nothing.)
+        let mut i = 1;
+        while i + 1 < stops.len() {
+            if stops[i - 1].1 == stops[i].1 && stops[i].1 == stops[i + 1].1 {
+                stops.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if stops.len() > 4 {
+            stops.drain(2..stops.len() - 2);
+        }
+        let end = *stops.last()?;
+        stops.resize(4, end);
+        Some(Fade { line, stops: stops.try_into().ok()? })
+    }
 }
 
 impl Filtered {
-    pub const NOTHING: Filtered = Filtered { matrix: PLAIN, opacity: 1.0, blur: 0.0, shadow: None };
+    pub const NOTHING: Filtered = Filtered { matrix: PLAIN, opacity: 1.0, blur: 0.0, shadow: None, fade: None };
 
     /// All of `list`; `current`: the element's colour.
     pub fn of(list: &[Filter], current: Rgba) -> Filtered {
@@ -430,6 +490,21 @@ mod tests {
         let f = filter(&parse_values(list), &ctx()).unwrap().unwrap();
         let f = Filtered::of(&f, Rgba::BLACK);
         f.matrix.map(|r| ((r[0] * c[0] + r[1] * c[1] + r[2] * c[2] + r[3]) * 100.0).round() as i32)
+    }
+
+    #[test]
+    fn a_mask_fades_along_its_line() {
+        let fade = |v: &str, at, size| {
+            let Some(Some(paint::ImageSource::Gradient(g))) = paint::image_source(&parse_values(v), &ctx()) else { panic!("{v}") };
+            Fade::of(&g, Rgba::BLACK, at, size)
+        };
+        let f = fade("linear-gradient(to right, transparent, #000 20px, red, #000 80%, transparent)", (50.0, 10.0), (200.0, 40.0)).unwrap();
+        assert_eq!(f.stops, [(0.0, 0.0), (0.1, 1.0), (0.8, 1.0), (1.0, 0.0)]);
+        let along = |x: f32, y: f32| ((x * f.line[0] + y * f.line[1] + f.line[2]) * 100.0).round();
+        assert_eq!((along(50.0, 10.0), along(150.0, 99.0), along(250.0, 10.0)), (0.0, 50.0, 100.0));
+        assert_eq!(fade("linear-gradient(#000, #0000 50%, #000)", (0.0, 0.0), (9.0, 9.0)).unwrap().stops[1], (0.5, 0.0));
+        assert_eq!(fade("linear-gradient(#000, red)", (0.0, 0.0), (9.0, 0.0)), None, "there is no line");
+        assert_eq!(fade("radial-gradient(#000, red)", (0.0, 0.0), (9.0, 9.0)), None);
     }
 
     #[test]

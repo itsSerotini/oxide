@@ -1057,11 +1057,12 @@ impl<'t> Ctx<'t, '_> {
         } else if own {
             None
         } else if stretch {
-            Some(room)
+            Some(self.clamp_width(it, room, area_w))
         } else if by_height.is_some() {
             by_height
         } else if st.width.is_auto() {
-            Some(if super::fills(it) { room } else { self.intrinsic(it).1.min(room) })
+            let w = if super::fills(it) { room } else { self.intrinsic(it).1.min(room) };
+            Some(self.clamp_width(it, w, area_w))
         } else {
             None
         };

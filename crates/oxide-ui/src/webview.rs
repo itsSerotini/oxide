@@ -1019,7 +1019,12 @@ pub fn paint(
                         hidden = 1;
                         continue;
                     };
-                    ui.begin_apart(to, list.filters.get(space).map(|f| seen_through(f)));
+                    let filter = list.filters.get(space);
+                    ui.begin_apart(to, filter.map(|f| seen_through(f, from)));
+                    if filter.is_some_and(|f| f.fade.is_some()) {
+                        // (There is nothing outside of a mask.)
+                        ui.push_clip(c);
+                    }
                     turned.push(sp.node);
                     // Something small is drawn whole, wherever it is: its picture stays.
                     let small = c.w < 2000.0 && c.h < 2000.0;
@@ -1311,9 +1316,14 @@ pub fn paint(
     list.height
 }
 
-fn seen_through(f: &Filtered) -> Shown {
+/// `from`: what is at its (0, 0).
+fn seen_through(f: &Filtered, from: (f32, f32)) -> Shown {
+    let fade = f.fade.map(|m| {
+        let [x, y, more] = m.line;
+        oxide_gfx::Fade { line: [x, y, more + from.0 * x + from.1 * y], stops: m.stops }
+    });
     Shown {
-        filter: oxide_gfx::Filter { matrix: f.matrix, blur: f.blur },
+        filter: oxide_gfx::Filter { matrix: f.matrix, blur: f.blur, fade },
         opacity: f.opacity,
         shadow: f.shadow.map(|(x, y, blur, c)| (x, y, blur, color(c))),
         only: false,
@@ -1335,7 +1345,7 @@ fn glow(ui: &mut Ui, style: &oxide_gfx::TextStyle, text: &str, (x, y): (f32, f32
     }
     // Its blur is twice the standard deviation.
     let shadow = Some((g.x, g.y, g.blur / 2.0, c));
-    let plain = oxide_gfx::Filter { matrix: oxide_gfx::Filter::PLAIN, blur: 0.0 };
+    let plain = oxide_gfx::Filter { matrix: oxide_gfx::Filter::PLAIN, blur: 0.0, fade: None };
     ui.begin_apart(Affine::IDENTITY, Some(Shown { filter: plain, opacity: 1.0, shadow, only: true }));
     ui.text_at(style, text, x, y, Color::rgba(1.0, 1.0, 1.0, 1.0));
     ui.end_turn(key);
@@ -1608,8 +1618,9 @@ fn paint_background(ui: &mut Ui, page: &Page, cut: (Rect, Radii), area: Rect, la
         None => (area.w, area.h),
     };
     let (mut tw, mut th) = match layer.size {
-        BgSize::Auto if img.as_ref().is_some_and(|i| i.0.shape_only) => covering(f32::min),
+        BgSize::Auto | BgSize::Natural(_) if img.as_ref().is_some_and(|i| i.0.shape_only) => covering(f32::min),
         BgSize::Auto => own.unwrap_or((area.w, area.h)),
+        BgSize::Natural(by) => own.map_or((area.w, area.h), |(w, h)| (w * by, h * by)),
         BgSize::Cover => covering(f32::max),
         BgSize::Contain => covering(f32::min),
         BgSize::Explicit(w, h) => {
@@ -1636,7 +1647,7 @@ fn paint_background(ui: &mut Ui, page: &Page, cut: (Rect, Radii), area: Rect, la
     let whole = |room: f32, tile: f32| room / (room / tile).round().max(1.0);
     let (before, follows) =
         ((tw, th), |of: fn(oxide_css::values::LengthPercentageAuto, oxide_css::values::LengthPercentageAuto) -> bool| match layer.size {
-            BgSize::Auto => own.is_some(),
+            BgSize::Auto | BgSize::Natural(_) => own.is_some(),
             BgSize::Explicit(w, h) => own.is_some() && of(w, h),
             _ => false,
         });

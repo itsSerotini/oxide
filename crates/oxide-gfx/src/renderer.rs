@@ -854,12 +854,18 @@ mod tests {
             let at = paint(&mut gfx, &scene);
             [at(32, 24), at(23, 24), at(12, 24)]
         };
-        let plain = crate::Filter { matrix: crate::Filter::PLAIN, blur: 0.0 };
+        let plain = crate::Filter { matrix: crate::Filter::PLAIN, blur: 0.0, fade: None };
         assert_eq!(seen(plain), [[255, 0, 0, 255], [255; 4], [255; 4]]);
         // Red becomes green.
         let mut matrix = [[0.0; 4]; 3];
         matrix[1][0] = 1.0;
-        assert_eq!(seen(crate::Filter { matrix, blur: 0.0 })[0], [0, 255, 0, 255]);
+        assert_eq!(seen(crate::Filter { matrix, ..plain })[0], [0, 255, 0, 255]);
+        // A mask hides the left side of it.
+        let stops = [(0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (1.0, 1.0)];
+        let fade = Some(crate::Fade { line: [1.0, 0.0, 0.0], stops });
+        assert_eq!(seen(crate::Filter { fade, ..plain })[0], [255, 0, 0, 255]);
+        let fade = Some(crate::Fade { line: [-1.0, 0.0, 1.0], stops });
+        assert_eq!(seen(crate::Filter { fade, ..plain })[0], [255; 4]);
         // Soft edges reach over the box.
         let [middle, beside, far] = seen(crate::Filter { blur: 2.0, ..plain });
         assert!(middle[1] < 40 && (60..240).contains(&beside[1]) && far[1] > 250, "{middle:?} {beside:?} {far:?}");

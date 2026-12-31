@@ -136,6 +136,8 @@ pub struct LengthContext {
     /// Of the nearest containers that have one, for `cqw` and `cqh`.
     pub container_width: f32,
     pub container_height: f32,
+    /// `zoom`: how much longer all but `em` is. (The font size has it already.)
+    pub zoom: f32,
 }
 
 impl LengthContext {
@@ -148,6 +150,7 @@ impl LengthContext {
             viewport_height: viewport.1,
             container_width: viewport.0,
             container_height: viewport.1,
+            zoom: 1.0,
         }
     }
 }
@@ -176,6 +179,10 @@ pub fn number(v: &[CV]) -> Option<f32> {
 }
 
 fn unit_to_px(n: f32, unit: &str, ctx: Option<&LengthContext>) -> Option<f32> {
+    let n = match ctx {
+        Some(c) if c.zoom != 1.0 && !matches!(unit, "em" | "ex" | "ch" | "cap" | "lh") => n * c.zoom,
+        _ => n,
+    };
     Some(clamp_length(match unit {
         "px" => n,
         "pt" => n * 96.0 / 72.0,
@@ -846,6 +853,7 @@ mod tests {
         viewport_height: 500.0,
         container_width: 1000.0,
         container_height: 500.0,
+        zoom: 1.0,
     };
 
     fn c(s: &str) -> Option<Rgba> {

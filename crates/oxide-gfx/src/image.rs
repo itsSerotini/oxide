@@ -45,6 +45,24 @@ pub struct Filter {
     pub matrix: [[f32; 4]; 3],
     /// The standard deviation, in the group's own px.
     pub blur: f32,
+    pub fade: Option<Fade>,
+}
+
+/// A mask over the picture of a group.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fade {
+    /// How far along something is: its share of the picture's width times the first, that of
+    /// its height times the second, and the third.
+    pub line: [f32; 3],
+    /// Places on that line, and how much is seen there.
+    pub stops: [(f32, f32); 4],
+}
+
+impl Fade {
+    fn floats(fade: Option<Fade>) -> [[f32; 4]; 3] {
+        let Some(Fade { line: [x, y, more], stops }) = fade else { return [[0.0; 4]; 3] };
+        [[x, y, more, 1.0], stops.map(|s| s.0), stops.map(|s| s.1)]
+    }
 }
 
 impl Filter {
@@ -82,6 +100,7 @@ struct Instance {
     turn: [f32; 4],
     cut: [[f32; 4]; 2],
     colors: [[f32; 4]; 3],
+    fade: [[f32; 4]; 3],
 }
 
 /// Pictures drawn at less than one over this of their size are read from smaller copies
@@ -156,7 +175,7 @@ pub(crate) struct ImagePipeline {
     pub coarse: f32,
 }
 
-const ATTRS: [wgpu::VertexAttribute; 13] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4, 12 => Float32x4];
+const ATTRS: [wgpu::VertexAttribute; 16] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4, 12 => Float32x4, 13 => Float32x4, 14 => Float32x4, 15 => Float32x4];
 
 impl ImagePipeline {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, globals_layout: &wgpu::BindGroupLayout) -> Self {
@@ -371,6 +390,7 @@ impl ImagePipeline {
                 turn: [1.0, 0.0, 0.0, 1.0],
                 cut: d.cut.floats(),
                 colors: Filter::PLAIN,
+                fade: Fade::floats(None),
             });
         }
         // Pages say how many there are: past the most a buffer holds, the last are left out.
@@ -409,6 +429,7 @@ impl ImagePipeline {
             },
             tint: d.mask.map_or([0.0; 4], Color::to_array),
             colors: d.filter.map_or(Filter::PLAIN, |f| f.matrix),
+            fade: Fade::floats(d.filter.and_then(|f| f.fade)),
             turn: turn.m,
             cut: d.cut.floats(),
             ..Instance::default()
