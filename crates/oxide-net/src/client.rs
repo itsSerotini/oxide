@@ -1304,7 +1304,7 @@ impl NetClient {
                             let Some((head, bytes)) = whole.filter(|(head, _)| same_answer(&parts, head)) else { continue };
                             // A page may be a link that works once: what doesn't begin as the
                             // first did counts only if the first says nothing more for long.
-                            if req.destination != Destination::Document || bytes.starts_with(&buf) {
+                            if req.destination != Destination::Document || surely_the_same(&parts, &head, &buf, &bytes) {
                                 instead = Some((head, bytes));
                                 break;
                             }
@@ -1413,6 +1413,14 @@ impl NetClient {
             }));
         }
     }
+}
+
+/// Whether a second answer is surely the page whose beginning `begun` is: it has its strong
+/// `ETag`, or it is as long and begins with what has come of the first.
+fn surely_the_same(first: &http::response::Parts, second: &http::response::Parts, begun: &[u8], whole: &[u8]) -> bool {
+    let same = |name| first.headers.get(&name).filter(|v| second.headers.get(&name) == Some(*v));
+    same(header::ETAG).is_some_and(|tag| !tag.as_bytes().starts_with(b"W/"))
+        || !begun.is_empty() && same(header::CONTENT_LENGTH).is_some() && whole.starts_with(begun)
 }
 
 /// Whether a second answer can stand for the first.
@@ -1797,6 +1805,12 @@ mod tests {
                         ("/busy", _) => {
                             let _ = c.write_all(b"HTTP/1.1 503 No\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await;
                         }
+                        // Only headers, and the rest after a while.
+                        ("/headers", 1) => {
+                            let _ = c.write_all(head).await;
+                            tokio::time::sleep(Duration::from_millis(900)).await;
+                            let _ = c.write_all(b"late").await;
+                        }
                         // Another page than the one that was being sent.
                         ("/other", 1) => {
                             let _ = c.write_all(head).await;
@@ -1849,6 +1863,7 @@ mod tests {
         assert_eq!(ask(document("/page")).await, (None, 1), "a page may be a link that works once");
         assert_eq!(ask(style("/busy")).await, (full.clone(), 2), "the second's refusal doesn't count");
         assert_eq!(ask(document("/other")).await, (Some("half".into()), 2), "another page doesn't replace the first");
+        assert_eq!(ask(document("/headers")).await, (Some("late".into()), 2), "nor one whose beginning isn't known");
         let post = document("/half").with_body(Method::POST, Some(Bytes::from_static(b"x").into()), Some("text/plain"));
         assert_eq!(ask(post).await, (None, 1), "what may change something is never sent twice");
         assert_eq!(ask(style("/never")).await, (None, 2), "no third");
