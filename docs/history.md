@@ -814,7 +814,7 @@ How it is built, all numbers and what was checked: HANDOFF §6y. What is left: `
 
 ### Phase 29 as it was done (2026-12-31) — overall internet compatibility
 
-How it is built, and the causes: HANDOFF §6z. What is left: `NEXT_STEPS.md`, 29-A to 29-K.
+How it is built, and the causes: HANDOFF §6z. What is left: `NEXT_STEPS.md`, 29-A to 29-N.
 
 | # | Part | Result |
 |---|---|---|

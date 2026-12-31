@@ -188,7 +188,7 @@ Done on 2026-12-30: [docs/history.md](docs/history.md) has the list, HANDOFF §6
 | 28-F | A visit to YouTube hardly got faster as a whole: what is left are its network, and scripts that run (2 to 3 s of the page's thread) |
 | 28-G | Not tried on a slow computer or a simple graphics card, where the phase should matter most |
 
-## Phase 29: Overall internet compatibility ✅
+## Phase 29: Overall internet compatibility ✅ 📦
 
 Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 known sites 30 look right beside Edge, 19 have small faults and one is broken; before it were 5, 26 and 19. What is left:
 
@@ -203,9 +203,11 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 | 29-G | Sites that are slower than in Edge: parts of UOL, Terra, Estadão and Globo come after more than ten seconds. The card on web.dev loads for ever |
 | 29-H | Dark pages of real sites weren't compared |
 | 29-I | Several repairs have no test of their own yet: SVGs that fill a box, clipping at round corners, `image-set()` and `content: url()`, the look of form controls, light text |
-| 29-J | Speed: styling is about 15 % slower than before the phase and layout 2 to 11 % on real pages, up to 25 % on the small bench page (HANDOFF.md, 6z). A `ComputedStyle` is 1,328 bytes and is copied for every element: put what is rarely set behind one `Arc` |
+| 29-J | Speed: on the bench pages styling is 5 to 8 % slower than before the phase, small changes to a page up to 11 %, and layout about 10 to 20 % (HANDOFF.md, 6z). No single place is to blame. A `ComputedStyle` is 1,328 bytes and is copied for every element, a `Fragment` in layout 488: put what is rarely set behind one `Arc` or `Box` |
 | 29-K | Web platform tests that passed before: `elementFromPoint` on list bullets, `<noscript>` in documents without scripts, `font-variant` read back from its shorthand, an SVG as a flex item with `max-height`, whole `matrix3d()` between two keyframes |
 | 29-L | Seen in the last pictures, causes not looked for: Amazon's tiles have no words under them, Samsung shows the shadow of a closed box under its header and no sign for the chat, NPR's player and buttons come after more than ten seconds |
+| 29-M | Now and then a connection dies in the middle of a page's HTML (seen with UOL and Allbirds, while Edge loaded the same page). It is noticed after 8 seconds (`SILENCE` in `client.rs`), and the page then comes at once. A second request after two or three seconds without a byte would hide it |
+| 29-N | `length` and `frames[0]` of a window of another site say that it has no frames |
 
 ## Phase 30: Video and previews
 

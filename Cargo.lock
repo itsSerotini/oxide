@@ -2839,7 +2839,7 @@ dependencies = [
 
 [[package]]
 name = "oxide"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "image",
@@ -2860,7 +2860,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-bench"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "criterion",
  "image",
@@ -2881,7 +2881,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -2915,7 +2915,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-css"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "oxide-html",
  "rayon",
@@ -2926,7 +2926,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-gfx"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2940,7 +2940,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-html"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "serde",
  "smallvec",
@@ -2949,7 +2949,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-js"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "aws-lc-rs",
  "encoding_rs",
@@ -2970,7 +2970,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-layout"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "oxide-css",
  "oxide-html",
@@ -2980,7 +2980,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-media"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "serde",
  "windows",
@@ -2988,7 +2988,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-net"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "adblock",
  "brotli-decompressor",
@@ -3023,7 +3023,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-pass"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -3045,7 +3045,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-setup"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -3063,7 +3063,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-sites"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3073,7 +3073,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-ui"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3097,7 +3097,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-wpt"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "mimalloc",

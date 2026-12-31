@@ -76,7 +76,7 @@ Oxide gets new versions itself, in the background, and uses them once you have c
 
 ## What works, and what doesn't
 
-Sites such as Wikipedia, Hacker News, MDN and the Rust documentation load, run their scripts and can be used. Of 50 known sites that were put beside Edge on 2026-12-31, 30 looked right, 19 had small faults and one was broken ([the list](crates/oxide-sites/marks.txt)). Every change is checked against a chosen part of the browser makers' shared [web platform tests](https://github.com/web-platform-tests/wpt): 61,537 single checks pass there today, and none of them may stop passing. It is far from all of the web.
+Sites such as Wikipedia, Hacker News, MDN and the Rust documentation load, run their scripts and can be used. Of 50 known sites that were put beside Edge on 2026-12-31, 30 looked right, 19 had small faults and one was broken ([the list](crates/oxide-sites/marks.txt)). Every change is checked against a chosen part of the browser makers' shared [web platform tests](https://github.com/web-platform-tests/wpt): 61,824 single checks pass there today, and none of them may stop passing. It is far from all of the web.
 
 Good to know before you try it:
 
@@ -90,12 +90,10 @@ The full list is in [docs/features.md](docs/features.md). Something broken? [Ope
 
 ## What comes next
 
-Phases 1 to 27 are done; the new installer and the automatic updates came with 0.3. These are planned, in this order; plans can change.
+Phases 1 to 29 are done; faster starts, less memory and sites that look right came with 0.4. These are planned, in this order; plans can change.
 
 | Phase | What it brings |
 |---|---|
-| **28** | **Faster starts, less memory:** scripts that needn't be compiled again, HTTP/3 |
-| **29** | **Overall internet compatibility:** most sites look right. 50 popular sites are compared with another browser and repaired, and Oxide learns the CSS that is still missing |
 | **30** | **Video and previews:** a video in a small window above all others, and a look at a tab by pointing at it |
 | **31** | **For everyone:** screen readers, right-to-left text, printing and PDF, reader mode, Oxide in other languages |
 | **32–37** | **AI-Ready:** see below |

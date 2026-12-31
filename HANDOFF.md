@@ -13,10 +13,10 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **1,287 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **1,321 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate (after Phase 29) | net 71 (+1 ignored) · html 24 + 17 · css 136 · layout 165 · gfx 24 · media 44 · pass 56 · setup 33 + 1 + the whole way · core 202 + 50 (page thread, sandbox, stored data) · ui 204 · js 221 · bench 4 · wpt 5 · sites 1 · oxide (bin) 28 (renderer processes) |
-| `cargo run --release -p oxide-wpt` | web platform tests: 61,537 of the 87,744 subtests in the pages it compares pass (§6k, §6n, §6s to §6w); CI fails when one that passed stops passing |
+| Tests per crate (after Phase 29) | net 88 (+1 ignored) · html 24 + 17 · css 136 · layout 165 · gfx 24 · media 44 · pass 56 · setup 33 + 1 + the whole way · core 206 + 50 (page thread, sandbox, stored data) · ui 204 · js 229 · bench 4 · wpt 5 · sites 1 · oxide (bin) 28 (renderer processes) |
+| `cargo run --release -p oxide-wpt` | web platform tests: 61,824 of the 87,744 subtests in the pages it compares pass (§6k, §6n, §6s to §6w); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -2177,7 +2177,13 @@ Both phases began at `0129043` and changed the same files. What came of it:
 - **Fonts are waited for.** `document.fonts.load()` and `ready` used to resolve once the page's own request was through, which said nothing about the browser's. Now `Geometry::fonts_coming` says whether `FontStore` still expects some, and `fontsThere()` in `prelude.js` waits for a layout of the present document without any. It gives up after two seconds, for pages that nobody looks at. One that can't be had counts as come.
 - **Which `@font-face` counts** follows the cascade: `oxide_css::style::font_faces` gives those that apply, by layer and order, and `FontStore::all` goes by what the page declares now. This was the web test that failed one time in six (`layer-cssom-order-reverse`).
 - **A silent connection** is tried again over HTTP/3, too, and an answer that breaks off is asked for once more if that is safe.
+- **HTTP/3 that only seems to work.** `www.ikea.com` offers HTTP/3 and then answers every request for a style sheet or script over it with `400`, whatever its headers, so the page stood there bare. A safe request that gets 400 or 421 that way is asked again over TCP; if the answer is another one there, the host isn't asked over HTTP/3 for an hour (`Http3::refuses`). No test of either phase could show this: only the pictures did.
+- **A new connection that is reset** (seen with gov.br, now and then) used to show "Network error" at once. What changes nothing is now asked for once more after a quarter of a second (`RESET_PAUSE`).
+- **Six requests at once** for a server that speaks HTTP/1.1, as in other browsers (`lanes.rs`). Oxide used to open a connection for each file, 45 for gov.br, whose firewall then dropped some without a word: the page waited for up to 30 seconds, or was refused. Time in the queue doesn't count towards a request's timeout. What is taken bit by bit (videos, downloads, streams) leaves its place once the answer begins, so it holds up nobody. A server nobody has spoken to yet isn't limited, as it may speak HTTP/2.
+- **Windows above a frame** are one object each. In a frame of another site `parent` and `top` were always two, also where they are the same window, so `parent !== top`. Scripts for consent and ads climb from `parent` to `parent` until they are at `top`, and never got there: they kept a core busy until the watchdog ended them. A page now knows how deep it is (`Page::depth`), and `prelude.js` makes the chain of windows from it (`above`).
 - **`Referer`** goes with early requests by the page's policy. A `preload` of a picture with a `referrerpolicy` of its own is left alone.
+- **Speed.** Every kind of pseudo-element used to go through all rules again to make its index, and Phase 29 had made six of three: they are made in one go now (`Indexing`). The layouts kept for a box take room for one, not four. On the bench page styling is 5 to 8 % slower than in Phase 28 alone, layout 10 to 20 %.
+- **Checked together:** 1,321 tests, 61,824 of 87,744 web checks (287 more than Phase 29 alone, and nothing that passed stopped); the test above 50 times out of 50.
 - **`natives.txt`** must have the natives in the order of the tables. If the snapshot test fails after a merge, it prints the right list.
 
 ### Lessons

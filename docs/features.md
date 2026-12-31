@@ -142,10 +142,9 @@ Inside the command palette, `↑`/`↓` or `Tab` move the selection, `Enter` ope
 
 Not everything, but what is most often noticed.
 
-- **CSS:** nothing turns in space (`rotateX()`, `perspective`); no rules inside rules (nesting), conic gradients, `image-set()` or `background-clip: text`; dotted and dashed borders are solid; colours outside sRGB are brought into it; writing goes only from left to right and top to bottom.
+- **CSS:** `background-blend-mode`; masks that are sized or repeated; heights of `stretch`; colours outside sRGB are brought into it; writing goes only from left to right and top to bottom.
 - **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; no customized built-in elements or WebGL; a tab opened by `window.open` can be spoken to, but its document can't be reached; canvas has no text shaping, no conic gradients and no `OffscreenCanvas`.
-- **Pictures:** HDR is shown like any other picture; an AVIF never moves; no `loading=lazy`, everything is fetched at once.
-- **Forms:** a form that isn't filled in as it asks is sent all the same.
+- **Pictures:** HDR is shown like any other picture; an AVIF never moves.
 - **Browser:** tabs can't be dragged to another window; no printing, extensions or sync.
 - **Finding text:** not in what is typed into fields; editors that rely on `document.execCommand` don't work.
 - **Network:** a saved page is its HTML alone, without its images and styles.
