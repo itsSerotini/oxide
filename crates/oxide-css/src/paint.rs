@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::color::Space;
 use crate::parser::ComponentValue as CV;
 use crate::tokenizer::Token;
 use crate::values::{self, ColorValue, LengthContext, LengthPercentage as LP, significant};
@@ -105,19 +106,17 @@ pub struct ColorStop {
 }
 
 /// Where the colours between two stops are taken from.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub enum MixIn {
-    #[default]
-    Srgb,
-    Linear,
-    Oklab,
-    /// Around the circle of hues, the short way or the long one.
-    Oklch {
-        long: bool,
-    },
-    Hsl {
-        long: bool,
-    },
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MixIn {
+    pub space: Space,
+    /// Around the circle of hues: `shorter`, `longer`, `increasing` or `decreasing`.
+    pub way: &'static str,
+}
+
+impl Default for MixIn {
+    fn default() -> Self {
+        MixIn { space: Space::Srgb, way: "shorter" }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -277,19 +276,21 @@ pub fn gradient(c: &CV, ctx: &LengthContext) -> Option<Gradient> {
     };
     let mut groups = split_commas(args);
     // `in <space>`: where its colours are mixed.
-    let mut mix = MixIn::Srgb;
+    let mut mix = MixIn::default();
+    if groups.iter().flatten().any(|c| crate::color::is_newer(c)) {
+        mix.space = Space::Oklab;
+    }
     if let Some(i) = groups.first()?.iter().position(|c| c.ident().is_some_and(|i| i.eq_ignore_ascii_case("in"))) {
         let hue = groups[0].get(i + 3).is_some_and(|c| c.ident().is_some_and(|i| i.eq_ignore_ascii_case("hue")));
         let end = (i + if hue { 4 } else { 2 }).min(groups[0].len());
         let word = |at: usize| groups[0].get(at).and_then(|c| c.ident()).map(str::to_ascii_lowercase);
-        let long = word(i + 2).as_deref() == Some("longer");
-        mix = match word(i + 1).as_deref() {
-            Some("oklab" | "lab") => MixIn::Oklab,
-            Some("oklch" | "lch") => MixIn::Oklch { long },
-            Some("hsl" | "hwb") => MixIn::Hsl { long },
-            Some("srgb-linear" | "xyz" | "xyz-d50" | "xyz-d65") => MixIn::Linear,
-            _ => MixIn::Srgb,
+        let way = match word(i + 2).as_deref() {
+            Some("longer") if hue => "longer",
+            Some("increasing") if hue => "increasing",
+            Some("decreasing") if hue => "decreasing",
+            _ => "shorter",
         };
+        mix = MixIn { space: word(i + 1).and_then(|w| Space::parse(&w)).unwrap_or(Space::Srgb), way };
         groups[0].drain(i..end);
         if groups[0].is_empty() {
             groups.remove(0);
@@ -555,6 +556,11 @@ mod tests {
             (false, RadialSize::Radii(LP::px(20.0), half), (LP { px: -5.0, percent: 100.0 }, LP::ZERO))
         );
         assert!(!size("ellipse in oklch longer hue").0);
+        let mix = |s: &str| (grad(&format!("linear-gradient({s})")).mix.space, grad(&format!("linear-gradient({s})")).mix.way);
+        assert_eq!(mix("red, blue"), (Space::Srgb, "shorter"));
+        assert_eq!(mix("in lab, red, blue"), (Space::Lab, "shorter"));
+        assert_eq!(mix("to right in hsl decreasing hue, red, blue"), (Space::Hsl, "decreasing"));
+        assert_eq!(mix("red, oklch(0.5 0.2 200)"), (Space::Oklab, "shorter"), "newer colours");
         for bad in ["circle 10%", "circle 1px 2px", "ellipse 3px", "-1px", "circle circle", "1px 2px 3px", "closest-side 4px"] {
             assert_eq!(image_source(&parse_values(&format!("radial-gradient({bad}, red, blue)")), &ctx()), Some(None), "{bad}");
         }

@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use oxide_css::color::Space;
 use oxide_css::paint::{ColorStop, Gradient, GradientShape, MixIn, RadialSize};
 use oxide_css::values::{ColorValue, Rgba};
 
@@ -109,7 +110,7 @@ fn stops(g: &Gradient, current: Rgba, length: f32) -> (Vec<[f32; 4]>, Vec<f32>) 
     let pre = |[r, g, b, a]: [f32; 4]| [r * a, g * a, b * a, a];
     let pos = stop_positions(&g.stops, length);
     let colors: Vec<[f32; 4]> = g.stops.iter().map(|s| float(own(s.color))).collect();
-    if g.mix == MixIn::Srgb {
+    if g.mix.space == Space::Srgb {
         return (colors.into_iter().map(pre).collect(), pos);
     }
     let mut out = (vec![pre(colors[0])], vec![pos[0]]);
@@ -227,7 +228,7 @@ mod tests {
     }
 
     fn paint(shape: GradientShape, stops: Vec<(Rgba, Option<LP>)>, repeating: bool) -> Gradient {
-        Gradient { shape, stops: stops.into_iter().map(stop).collect(), repeating, mix: MixIn::Srgb }
+        Gradient { shape, stops: stops.into_iter().map(stop).collect(), repeating, mix: MixIn::default() }
     }
 
     fn rasterize(g: &Gradient, w: f32, h: f32, tw: u32, th: u32) -> Vec<u8> {
@@ -314,12 +315,16 @@ mod tests {
             mix,
             ..paint(GradientShape::Linear { angle: 90.0 }, vec![(Rgba::rgb(0xffff00), None), (Rgba::rgb(0x0000ff), None)], false)
         };
-        let middle = |mix| px(&rasterize(&across(mix), 101.0, 1.0, 101, 1), 101, 50, 0);
-        assert!(middle(MixIn::Srgb)[..3].iter().all(|v| (125..=130).contains(v)));
-        let (light, lab, long) = (middle(MixIn::Linear), middle(MixIn::Oklab), middle(MixIn::Oklch { long: false }));
+        let middle = |space, way| px(&rasterize(&across(MixIn { space, way }), 101.0, 1.0, 101, 1), 101, 50, 0);
+        assert!(middle(Space::Srgb, "shorter")[..3].iter().all(|v| (125..=130).contains(v)));
+        let (light, lab) = (middle(Space::Linear, "shorter"), middle(Space::Oklab, "shorter"));
+        let (long, down) = (middle(Space::Oklch, "increasing"), middle(Space::Oklch, "decreasing"));
         assert!(light[0] > 180, "{light:?}");
         assert!(lab[1] > lab[0] && lab[2] > 160, "{lab:?}");
         assert!(long[1] > 160 && long[0] < 60, "through green: {long:?}");
+        assert_eq!(long, middle(Space::Oklch, "shorter"));
+        assert!(down[0] > 180 && down[1] < 140, "through red: {down:?}");
+        assert_eq!(down, middle(Space::Oklch, "longer"));
     }
 
     #[test]
