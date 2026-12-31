@@ -2270,7 +2270,17 @@ It is still slower than before, more so on the bench pages, where measuring text
 ### Phase 28's leftovers (28-B, 28-E)
 
 - **28-E:** a part that scrolls wholly inside another one is cut out of it, and both move their own pixels (eight pieces at most, `damage.rs`). Parts that overlap otherwise are still painted again.
-- **28-B:** kept code is opened without a second copy. **Not done:** the two smaller copies (`Blob::visit_bytes`, the start of `ipc::frame`), and letting go of the second window picture while nothing scrolls (about 8 MB at 1920x1080). The browser's memory was not measured again.
+- **28-B:** kept code is opened without a second copy. **Not done:** the two smaller copies (`Blob::visit_bytes`, the start of `ipc::frame`), and letting go of the second window picture while nothing scrolls (about 8 MB at 1920x1080). The browser's memory with one YouTube video (measured later, release build, private bytes): 268 MB with a new tab, about 520 to 550 MB while it plays (plus about 440 to 500 MB for the page), 446 MB twenty seconds after the tab is closed. With fourteen tabs and a long video it reached 1.5 GB. What holds it was not looked for.
+
+### What still comes late (30-2)
+
+- **Terra:** the last thing to appear is a video player's still picture; its script is first asked for at about 7 s, after some hundred advertising requests. Edge's player plays, so the measure (`times.rs` leaves out what changes in the last seconds) doesn't count it there.
+- **Estadão:** Oxide is shown a subscription pop-up that Edge is not (why was not found), and a frame in it, refused by the site's server, arrives late.
+
+### Orders for a captured window, and the task list (30-3)
+
+- `capture.rs` takes `move`, `click`, `down`, `up`, `drag`, `type`, `key` and `wait`; they go through the same functions as real input. A captured window is silent, opens no file or folder and asks Windows for nothing.
+- [docs/tasks.md](docs/tasks.md) is filled with them. Seen there and not looked into: OpenStreetMap's map stays blank behind the route, typing very fast into a spreadsheet lost the first character, and `Ctrl+B` in an editor goes to Oxide's sidebar.
 
 ### A slow computer (30-j, a stand-in only)
 

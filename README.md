@@ -34,7 +34,7 @@ Oxide gets new versions itself, in the background, and uses them once you have c
 
 ## What you get
 
-- **Tabs where you want them.** In a sidebar, or along the top. Pin the ones you always need, group others by name and colour, and drag them where they belong. Workspaces keep things apart, and split view shows two pages side by side.
+- **Tabs where you want them.** In a sidebar, or along the top. Pin the ones you always need, group others by name and colour, and drag them where they belong, to another window too. Workspaces keep things apart, and split view shows two pages side by side.
 - **One box for everything.** `Ctrl+K` finds open tabs, history, bookmarks and commands, opens addresses and searches the web. It finishes the addresses you know.
 - **Finding things again.** Find in page, a history you can search and clean up, and bookmarks in folders or on a bar. Bring them along from another browser.
 - **An ad and tracker blocker, built in.** It's on from the start. The shield shows what was blocked, and turns it off for a site.

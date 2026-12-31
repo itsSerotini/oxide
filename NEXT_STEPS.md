@@ -194,9 +194,9 @@ Done on 2026-12-30: [docs/history.md](docs/history.md) has the list, HANDOFF §6
 |---|---|
 | 28-A | After a small change the whole document still goes from the page's process to the browser (1 ms there, 2 to 4 ms here on Wikipedia), and all boxes are made again (4 ms). Sending only what changed would end the first |
 | 28-B | Memory: the browser's process still holds 255 MB with one simple page, most of it the graphics driver's. A page that uses kept code takes 40 to 60 MB more at its peak |
-| 28-C | HTTP/3 was tried with servers here that refuse or swallow it, not on a real network that blocks it. A server's `103 Early Hints` and `Link` header aren't read |
+| 28-C | HTTP/3 was tried with servers here that refuse or swallow it, not on a real network that blocks it. A server's `103 Early Hints` isn't read (the `Link` header is, since Phase 30) |
 | 28-D | Canvas `measureText` still estimates; forced layouts know only the Latin letters of a page's fonts |
-| 28-E | Of two moving parts that overlap (a sheet that scrolls over a page that does), only the larger one keeps its picture |
+| 28-E | Of two moving parts that overlap without one lying wholly inside the other (a sheet that scrolls over a page that does), only the larger one keeps its picture |
 | 28-F | A visit to YouTube hardly got faster as a whole: what is left are its network, and scripts that run (2 to 3 s of the page's thread) |
 | 28-G | Not tried on a slow computer or a simple graphics card, where the phase should matter most |
 
@@ -229,7 +229,7 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 |---|---|---|
 | 30-1 | ✅ Styling and layout as fast as before Phase 29 (29-J) | The bench pages are as fast as at the end of Phase 29 (measured with `--save-baseline`) |
 | 30-2 | No page that comes late because a connection died (29-M) or for a reason not looked for (29-G) | UOL, Terra, Estadão and Globo are there within 2 s of Edge |
-| 30-3 | The task list, `docs/tasks.md` | About 25 tasks, each tried once, with what fails noted beside its phase |
+| 30-3 | ✅ The task list, `docs/tasks.md` | About 25 tasks, each tried once, with what fails noted beside its phase |
 
 **Small:**
 
@@ -238,15 +238,20 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 | 30-a | ✅ A closed tab comes back |
 | 30-b | ✅ `mailto:`, `tel:` and other links that another program opens, with a question first |
 | 30-c | ✅ Windows come back where they were (19-D) |
-| 30-d | A tab is dragged to another window, and a group as a whole (20-C) |
+| 30-d | ✅ A tab is dragged to another window, and a group as a whole (20-C) |
 | 30-e | Sending only what changed, and the memory and early hints left from Phase 28 (28-A, 28-B, 28-C, 28-E, 28-F) |
-| 30-f | Clearing and importing without the window standing still (23-K) |
+| 30-f | ✅ Clearing and importing without the window standing still (23-K) |
 | 30-g | ✅ "Go there" scrolls to the setting (24-L) |
 | 30-h | ✅ Decided: To decide: what Oxide calls itself (29-A) |
 | 30-i | ✅ Real `navigator.userAgent` version (part of 29-A) |
 | 30-j | Try on a slow computer (28-G, again in 41) |
 
-**Where it stands** (HANDOFF §6aa). **Part of the phase is done.** Done: 30-1 (against the end of Phase 29: styling 4 to 9% faster, layout 3 to 14%, small changes 2 to 10%; hover on the large page 2% slower), 30-a, 30-b, 30-c, 30-g, 30-h (decided: the name stays, the address is oxide.techtini.dev; Bradesco now refuses the whole page), 30-i. Partly: 30-2 (late scripts no longer hold up a page and silent connections are asked again, but **not met on UOL and Terra**, 5 to 8 s against Edge's 0.5 to 5 s; what arrives late there and on Estadão wasn't traced to its cause) and 30-j (only a two-core stand-in; goes on to 41-e). **Not begun; nothing blocks them, each is large and goes to a session of its own:** 30-3 (the task list, and the input orders for a captured window it needs), 30-d (tabs between windows), 30-e (Phase 28 leftovers: 28-A, B, C, E, F), 30-f (clearing without a standstill).
+**Where it stands** (HANDOFF §6aa). **The phase is built; two of its parts are not wholly met.**
+
+- **Done:** 30-1 (against the end of Phase 29: styling 4 to 9% faster, layout 3 to 14%, small changes 2 to 10%; hover on the large page 2% slower), 30-3 ([docs/tasks.md](docs/tasks.md), tried once), 30-a, 30-b, 30-c, 30-d (dragging between two real windows was not tried by hand), 30-f (how long real frames take meanwhile was not measured), 30-g, 30-h (decided: the name stays, the address is oxide.techtini.dev; Bradesco now refuses the whole page), 30-i.
+- **30-2, not met on Terra and Estadão.** UOL and Globo are there within 2 s of Edge. Terra is 3.5 s behind: what comes last is a video player's still picture at about 7 s, which Edge plays, so that the measure doesn't count it there. Estadão was 2 s behind in one round and 12 s in another: Oxide gets a subscription pop-up that Edge doesn't (why was not found), with a frame in it that the site's server refuses and that comes late.
+- **30-e, in part.** 28-A was built, made styling 21% slower and was taken out. 28-C: the `Link` header is read, `103 Early Hints` is not. 28-E: a moving part inside another one is done; other overlaps are painted again. 28-B: one copy less; the browser's memory is still large.
+- **30-j** was only a two-core stand-in; it goes on to 41-e.
 
 To decide: whether to keep the new address, given Bradesco.
 

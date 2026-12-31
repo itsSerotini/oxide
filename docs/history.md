@@ -832,9 +832,11 @@ How it is built, and the causes: HANDOFF §6z. What is left: `NEXT_STEPS.md`, 29
 | 29-h ✅ (24-H, 20-E) | tldraw's buttons, words on MDN | Pictures that share one file show the part the address names. That lines on tldraw show as dots wasn't looked at (24-H) |
 | 29-i ✅ | "Looks Wrong Here" | Picture and page in the downloads folder; nothing is sent |
 
-## Phase 30 — Fast and steady (first part, 2026-12-31)
+## Phase 30 — Fast and steady (2026-12-31)
 
-Styling and layout faster than at the end of Phase 29 (30-1), scripts and silent connections that no longer hold up a page (30-2), closed tabs that come back (30-a), links that another program opens, asked about first (30-b), windows that come back where they were (30-c, profile v10), "Go there" in the settings (30-g), the real version in `navigator.userAgent` (30-i) and the new web address in the user agent. Details in HANDOFF §6aa; what is left in NEXT_STEPS.
+Styling and layout faster than at the end of Phase 29 (30-1), scripts and silent connections that no longer hold up a page (30-2), closed tabs that come back (30-a), links that another program opens, asked about first (30-b), windows that come back where they were (30-c, profile v10), "Go there" in the settings (30-g), the real version in `navigator.userAgent` (30-i) and the new web address in the user agent.
+
+Then: clearing history and the cache without the window standing still (30-f), tabs and groups that go to another window or to one of their own (30-d), a page's `Link` header acted on before its body, moving parts inside moving parts that keep their pictures, input orders for a captured window, and the everyday tasks of [tasks.md](tasks.md), each tried once. Not met: within 2 s of Edge on Terra and Estadão. Details in HANDOFF §6aa; what is left in NEXT_STEPS.
 
 ## Milestone 4 — Performance (interleave with 2–3)
 
