@@ -353,7 +353,13 @@ fn woff1_to_sfnt(d: &[u8]) -> Option<Vec<u8>> {
         };
         tables.push((tag, sum, data));
     }
-    // sfnt header, table records, then 4-byte aligned tables.
+    Some(sfnt(flavor, &tables))
+}
+
+/// A TrueType or OpenType file of tables with their sums: header, records, then the tables,
+/// each at a multiple of four.
+pub(crate) fn sfnt(flavor: u32, tables: &[([u8; 4], u32, Vec<u8>)]) -> Vec<u8> {
+    let num = tables.len().max(1);
     let mut out = Vec::new();
     let entry = (num as f32).log2().floor() as u16;
     let search = 16u16 << entry;
@@ -363,18 +369,18 @@ fn woff1_to_sfnt(d: &[u8]) -> Option<Vec<u8>> {
     out.extend(entry.to_be_bytes());
     out.extend((num as u16 * 16 - search).to_be_bytes());
     let mut offset = 12 + 16 * num;
-    for (tag, sum, data) in &tables {
+    for (tag, sum, data) in tables {
         out.extend(tag);
         out.extend(sum.to_be_bytes());
         out.extend((offset as u32).to_be_bytes());
         out.extend((data.len() as u32).to_be_bytes());
         offset += data.len().div_ceil(4) * 4;
     }
-    for (_, _, data) in &tables {
+    for (_, _, data) in tables {
         out.extend(data);
         out.resize(out.len().div_ceil(4) * 4, 0);
     }
-    Some(out)
+    out
 }
 
 /// Whether it looks like a TrueType or OpenType file of a size that is taken.
@@ -389,7 +395,7 @@ pub fn decode(data: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     match data.get(..4)? {
-        b"wOF2" => woff2_patched::convert_woff2_to_ttf(&mut &data[..]).ok().filter(|v| v.len() <= 4 * MAX_FONT_BYTES),
+        b"wOF2" => crate::woff2::decode(data, 4 * MAX_FONT_BYTES),
         b"wOFF" => woff1_to_sfnt(data),
         [0, 1, 0, 0] | b"OTTO" | b"true" => Some(data.to_vec()),
         _ => None,
