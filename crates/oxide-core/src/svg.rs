@@ -303,6 +303,9 @@ impl Writer<'_> {
             self.here.insert(id.to_string());
         }
         let name = svg_names::tag(&e.name);
+        if name.contains(':') || !is_name(name) {
+            return;
+        }
         self.out.push('<');
         self.out.push_str(name);
         let mut declared = self.declared(n, root);
@@ -328,7 +331,7 @@ impl Writer<'_> {
         let size = style.filter(|_| root && vb.is_none()).and_then(own_size).or(self.laid.filter(|_| root));
         for a in &e.attrs {
             let an = svg_names::attribute(&a.name);
-            if root && (an == "xmlns" || an == "color") || declared.iter().any(|d| d.0 == an) {
+            if root && an == "xmlns" || an == "color" && style.is_some() || !is_name(an) || declared.iter().any(|d| d.0 == an) {
                 continue;
             }
             // The bitmap is the viewBox, whatever the root's own size: [`fit`] places it in
@@ -375,6 +378,15 @@ impl Writer<'_> {
         self.out.push_str(name);
         self.out.push('>');
     }
+}
+
+/// Whether an element or an attribute can be called `name` in the XML that is written. Pages
+/// have more than that: `@click`, `:class`, and prefixes of drawing programs that stand for
+/// nothing here (one of these, and there would be no picture at all).
+fn is_name(name: &str) -> bool {
+    let local = name.strip_prefix("xlink:").or_else(|| name.strip_prefix("xml:")).unwrap_or(name);
+    local.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && local.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 /// Whether an SVG file says how large it is, not only what shape it has.
@@ -600,6 +612,8 @@ fn escape(s: &str, attr: bool, out: &mut String) {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' if attr => out.push_str("&quot;"),
+            // (XML can't have these at all.)
+            '\0'..'\t' | '\x0b' | '\x0c' | '\x0e'..' ' | '\u{fffe}' | '\u{ffff}' => {}
             c => out.push(c),
         }
     }
@@ -613,6 +627,19 @@ mod tests {
         let doc = oxide_html::parse(html);
         let n = doc.find_element("svg").unwrap();
         (doc, n)
+    }
+
+    #[test]
+    fn what_xml_has_no_names_for_is_left_out() {
+        // LinkedIn's logo says `xmlns:xlink` itself; twice is an error.
+        let (doc, n) = svg_doc(
+            "<svg viewBox='0 0 9 9' xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' @click='x' :class='y' [z]=1>\
+             <sodipodi:view></sodipodi:view><g sketch:type='MSPage' color='red'><path xml:space='preserve' d='M0 0h9v9z'/></g></svg>",
+        );
+        let styles = oxide_css::compute_styles(&doc, &[], &oxide_css::StyleContext::default());
+        let m = markup(&doc, n, &styles, None, &mut Ids::default());
+        assert!(m.contains("<path xml:space=\"preserve\"") && !m.contains("sketch") && !m.contains("view>"), "{m}");
+        assert!(tree(m.as_bytes()).is_some(), "{m}");
     }
 
     #[test]

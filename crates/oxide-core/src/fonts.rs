@@ -62,7 +62,7 @@ pub struct FontFace {
     pub family: String,
     pub url: String,
     /// The lightest and the heaviest it has.
-    pub weight: (u16, u16),
+    pub weight: Option<(u16, u16)>,
     pub italic: bool,
     /// The characters it is for (`unicode-range`); none: all it has.
     pub ranges: Vec<(u32, u32)>,
@@ -272,7 +272,7 @@ impl Wanted {
         let mut out = Vec::new();
         for (&(_, weight, italic), of) in &Uses::of(doc, styles).of {
             for family in of.families.iter() {
-                let far = |f: &FontFace| (f.italic != italic, weight_distance(f.weight, weight));
+                let far = |f: &FontFace| (f.italic != italic, weight_distance(f.weight.unwrap_or((400, 400)), weight));
                 let named = || self.declared.iter().filter(|f| f.family.eq_ignore_ascii_case(family));
                 let Some(best) = named().map(far).min() else { continue };
                 for f in named().filter(|f| far(f) == best && of.meets(&f.ranges)) {
@@ -304,18 +304,20 @@ fn ranges(text: &str) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// `font-weight` of a rule: one, or the first and the last that the font has.
-fn weights(d: Option<&Declaration>) -> (u16, u16) {
+/// `font-weight` of a rule: one, or the first and the last that the font has. `None`: all
+/// that turn out to be in the file.
+fn weights(d: Option<&Declaration>) -> Option<(u16, u16)> {
     use oxide_css::parser::ComponentValue as CV;
     use oxide_css::tokenizer::Token;
-    let mut all = d.iter().flat_map(|d| &d.value).filter_map(|c| match c {
+    let d = d.filter(|d| !d.value.iter().filter_map(|c| c.ident()).any(|i| i.eq_ignore_ascii_case("auto")))?;
+    let mut all = d.value.iter().filter_map(|c| match c {
         CV::Token(Token::Number(n)) => Some(n.clamp(1.0, 1000.0) as u16),
         c if c.ident().is_some_and(|i| i.eq_ignore_ascii_case("bold")) => Some(700),
         _ => None,
     });
     let a = all.next().unwrap_or(400);
     let b = all.next().unwrap_or(a);
-    (a.min(b), a.max(b))
+    Some((a.min(b), a.max(b)))
 }
 
 fn be16(d: &[u8], at: usize) -> Option<u16> {
@@ -464,9 +466,11 @@ mod tests {
              @font-face { font-family: B; src: url(b); font-weight: bold }",
         );
         let f = font_faces(&[s]);
-        assert_eq!((f[0].weight, f[0].italic), ((100, 900), true));
+        assert_eq!((f[0].weight, f[0].italic), (Some((100, 900)), true));
         assert_eq!(f[0].ranges, [(0, 0x7f), (0x400, 0x4ff), (0x1f600, 0x1f600)]);
-        assert_eq!((f[1].weight, f[1].italic, f[1].ranges.len()), ((700, 700), false, 0));
+        let unsaid = oxide_css::parse_stylesheet("@font-face { font-family: C; src: url(c) }");
+        assert_eq!(font_faces(&[unsaid])[0].weight, None, "all that are in the file");
+        assert_eq!((f[1].weight, f[1].italic, f[1].ranges.len()), (Some((700, 700)), false, 0));
     }
 
     #[test]

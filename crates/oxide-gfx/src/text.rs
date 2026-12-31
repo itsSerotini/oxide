@@ -645,7 +645,7 @@ mod web_font_tests {
     fn add(ts: &mut TextSystem, family: &str, data: std::sync::Arc<Vec<u8>>, weight: u16) -> bool {
         let before = ts.scope.1.clone();
         let mut all: Vec<WebFace> = before.iter().map(|i| WebFace::clone(&ts.loaded[*i as usize].face)).collect();
-        let new = WebFace { weight: (weight, weight), ..WebFace::plain(family, data) };
+        let new = WebFace { weight: Some((weight, weight)), ..WebFace::plain(family, data) };
         if all.contains(&new) {
             return false;
         }
@@ -669,7 +669,7 @@ mod web_font_tests {
         let (Some(arial), Some(bold), Some(courier)) = (file("arial.ttf"), file("arialbd.ttf"), file("cour.ttf")) else { return };
         let mut ts = TextSystem::new();
         let part = |data: &std::sync::Arc<Vec<u8>>, weight, ranges: &[(u32, u32)]| WebFace {
-            weight: (weight, weight),
+            weight: Some((weight, weight)),
             ranges: ranges.into(),
             ..WebFace::plain("Brand", data.clone())
         };

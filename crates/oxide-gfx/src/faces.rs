@@ -19,8 +19,9 @@ pub struct WebFace {
     pub family: String,
     /// TrueType or OpenType data.
     pub data: Arc<Vec<u8>>,
-    /// The weights it is for: twice the same unless the font has several.
-    pub weight: (u16, u16),
+    /// The weights it is for: twice the same unless the font has several. `None`: all that
+    /// are in the file.
+    pub weight: Option<(u16, u16)>,
     pub italic: bool,
     /// The characters it is for (`unicode-range`); none: all it has.
     pub ranges: Arc<[(u32, u32)]>,
@@ -29,7 +30,7 @@ pub struct WebFace {
 impl WebFace {
     /// A font for all characters, of the usual weight.
     pub fn plain(family: &str, data: Arc<Vec<u8>>) -> Self {
-        Self { family: family.into(), data, weight: (400, 400), italic: false, ranges: [].into() }
+        Self { family: family.into(), data, weight: Some((400, 400)), italic: false, ranges: [].into() }
     }
 
     /// Whether it says that it is for `c`.
@@ -51,6 +52,8 @@ pub(crate) struct Loaded {
     id: ID,
     /// The weights the font itself can take on.
     axis: Option<(u16, u16)>,
+    /// Those it is used for.
+    weight: (u16, u16),
     cover: Arc<Coverage>,
 }
 
@@ -238,7 +241,8 @@ pub(crate) fn load(db: &mut Database, face: WebFace, number: usize) -> Option<Lo
         let info = FaceInfo { families: vec![(name.clone(), lang)], weight: Weight::NORMAL, style, stretch: Default::default(), ..info };
         let id = db.push_face_info(info);
         let (axis, cover) = read(db, id, |f| (axis(f), Coverage::of(f))).unwrap_or_default();
-        loaded = Some(Loaded { face: Arc::new(face.clone()), css: css.clone(), name, id, axis, cover: Arc::new(cover) });
+        let weight = face.weight.or(axis).unwrap_or((400, 400));
+        loaded = Some(Loaded { face: Arc::new(face.clone()), css: css.clone(), name, id, axis, weight, cover: Arc::new(cover) });
     }
     loaded
 }
@@ -251,11 +255,11 @@ pub(crate) fn picks(db: &Database, loaded: &[Loaded], members: &[Member], weight
             Member::Installed(name) => out.extend(installed(db, name, weight, italic)),
             Member::Web(faces) => {
                 let faces = || faces.iter().filter_map(|i| loaded.get(*i as usize));
-                let rank = |l: &Loaded| (l.face.italic != italic, weight_distance(l.face.weight, weight));
+                let rank = |l: &Loaded| (l.face.italic != italic, weight_distance(l.weight, weight));
                 let Some(best) = faces().map(rank).min() else { continue };
                 // (Those that are declared later count more.)
                 for l in faces().filter(|l| rank(l) == best).collect::<Vec<_>>().into_iter().rev() {
-                    let (low, high) = l.face.weight;
+                    let (low, high) = l.weight;
                     let own = weight.clamp(low.min(high), high.max(low));
                     let has = l.axis.map_or(own, |a| own.clamp(a.0, a.1.max(a.0)));
                     out.push(Pick {
