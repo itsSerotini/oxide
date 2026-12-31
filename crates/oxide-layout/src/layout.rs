@@ -3833,6 +3833,14 @@ mod tests {
     }
 
     #[test]
+    fn items_of_a_column_are_no_wider_than_they_may_be() {
+        let css = "body,p{margin:0}.f{display:flex;flex-direction:column;width:600px}";
+        let html = "<div class=f><p id=a style='max-width:300px;padding-right:40px'>x</p><p id=b style='max-width:50%'>x</p><p id=c>x</p>";
+        let p = places(html, css, 800.0);
+        assert_eq!(["a", "b", "c"].map(|id| p[id].2), [340.0, 300.0, 600.0]);
+    }
+
+    #[test]
     fn margins_of_what_has_nothing_in_it_are_one() {
         let css = "body,p,div{margin:0}.own{display:flow-root}.e{margin:24px 0}b{display:block;height:10px}";
         let of = |html: &str| {

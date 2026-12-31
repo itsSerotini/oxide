@@ -262,7 +262,7 @@ impl<'t> Ctx<'t, '_> {
         for c in items {
             let mg = margins(&c.style, content_w);
             let room = (content_w - mg.l - mg.r).max(0.0);
-            let w = if stretches(c, &mg) { room } else { self.shrink_to_fit(c, room, (content_w, spec_h)) };
+            let w = if stretches(c, &mg) { self.clamp_width(c, room, content_w) } else { self.shrink_to_fit(c, room, (content_w, spec_h)) };
             let f = self.block(c, content_w, spec_h, &mut Bfc::default(), (0.0, 0.0), Some(w), false);
             all.push(Item { b: c, mg, f });
         }
@@ -328,7 +328,7 @@ impl<'t> Ctx<'t, '_> {
             let range = line.items.clone();
             if several && each > 0.0 {
                 for it in all[range.clone()].iter_mut().filter(|it| stretches(it.b, &it.mg)) {
-                    let (w, h) = ((line.cross - it.mg.l - it.mg.r).max(0.0), it.f.rect.h);
+                    let (w, h) = (self.clamp_width(it.b, (line.cross - it.mg.l - it.mg.r).max(0.0), content_w), it.f.rect.h);
                     it.f = self.block(it.b, content_w, spec_h, &mut Bfc::default(), (0.0, 0.0), Some(w), false);
                     self.set_height(it.b, (content_w, spec_h), Some(w), &mut it.f, h);
                 }
