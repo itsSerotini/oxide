@@ -368,7 +368,8 @@ impl<'t> Ctx<'t, '_> {
             (f.rect.x, f.rect.y) = (off.0 + x, off.1 + y);
             Self::stack_item(it.b, &mut f);
             if frag.baseline.is_none() {
-                frag.baseline = f.baseline.map(|bl| f.rect.y + bl);
+                // (An item without one, like a picture, stands on its bottom edge.)
+                frag.baseline = Some(f.rect.y + f.baseline.unwrap_or(f.rect.h));
             }
             frag.inside().children.push(f);
         }
@@ -380,6 +381,14 @@ mod tests {
     use crate::layout::tests::boxes;
 
     const ITEMS: &str = "body { margin: 0; font-size: 10px; line-height: 10px } i { display: block; width: 20px; height: 10px }";
+
+    #[test]
+    fn a_container_of_pictures_stands_on_the_line_as_its_first_one_does() {
+        let css = "body{margin:0;font:10px/20px a}span{display:inline-flex}a{display:flex;padding:8px}i{display:block;width:20px;height:18px}";
+        // Text goes from 5 px below the top to 5 above the bottom, and 2 of that are below the line.
+        let b = boxes("<div id=d>x<span id=s><a><i></i></a></span></div>", css, 200.0);
+        assert_eq!((b["s"].y, b["s"].h, b["d"].h), (0.0, 34.0, 34.0));
+    }
 
     #[test]
     fn a_reversed_column_runs_from_the_bottom() {

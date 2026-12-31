@@ -1255,7 +1255,7 @@ impl<'t> Ctx<'t, '_> {
             f.rect.y = off.1 + row_y.get(a.rows.start).copied().unwrap_or(0.0) + m.t + dy.max(0.0);
             Self::stack_item(it, &mut f);
             if frag.baseline.is_none() {
-                frag.baseline = f.baseline.map(|bl| f.rect.y + bl);
+                frag.baseline = Some(f.rect.y + f.baseline.unwrap_or(f.rect.h));
             }
             frag.inside().children.push(f);
         }
