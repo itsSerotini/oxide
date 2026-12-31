@@ -345,8 +345,10 @@ globalThis.__oxide_animations = function (env) {
       for (const [k, v] of [...e._properties()].map((k) => [cssName(k), now.getPropertyValue(cssName(k))])) el.style.setProperty(k, v);
     }
     _send(type, at) {
-      const ev = trusted(new AnimationPlaybackEvent(type, { currentTime: at, timelineTime: time() }));
-      setTimer(() => dispatch(this, ev), 0);
+      const then = time();
+      // (`remove` is stamped as it is delivered: the time can go on between two tasks, and
+      // its listener compares the stamp with the timeline's.)
+      setTimer(() => dispatch(this, trusted(new AnimationPlaybackEvent(type, { currentTime: at, timelineTime: type === 'remove' ? time() : then }))), 0);
     }
     // Whether it has a part in how the page looks, now or later.
     _shows() {
