@@ -1840,7 +1840,10 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             }
             set!(s.width, value)
         }
-        "height" | "block-size" => set!(s.height, sizing(v, ctx)),
+        // (As high as there is room isn't done.)
+        "height" | "block-size" => {
+            set!(s.height, sizing(v, ctx).map(|l| if l == LPA::Content(ContentSize::Fill) { LPA::Auto } else { l }))
+        }
         "min-width" | "min-inline-size" => {
             s.in_ch[1] = in_ch(v, ctx);
             set!(s.min_width, sizing(v, ctx))
@@ -2405,7 +2408,8 @@ fn limited(v: &[CV], ctx: &LengthContext) -> (Option<LPA>, (Option<LP>, Option<L
 
 fn sizing(v: &[CV], ctx: &LengthContext) -> Option<LPA> {
     match keyword(v).as_deref() {
-        Some("auto" | "-webkit-fill-available" | "stretch") => Some(LPA::Auto),
+        Some("auto") => Some(LPA::Auto),
+        Some("-webkit-fill-available" | "stretch") => Some(LPA::Content(ContentSize::Fill)),
         Some("min-content" | "-webkit-min-content") => Some(LPA::Content(ContentSize::Min)),
         Some("max-content" | "-webkit-max-content") => Some(LPA::Content(ContentSize::Max)),
         Some("fit-content" | "-webkit-fit-content" | "-moz-fit-content") => Some(LPA::Content(ContentSize::Fit)),

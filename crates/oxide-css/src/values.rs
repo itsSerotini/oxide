@@ -82,12 +82,14 @@ impl std::fmt::Display for LengthPercentage {
     }
 }
 
-/// `min-content`, `max-content` and `fit-content`: a size found from what is in the box.
+/// `min-content`, `max-content` and `fit-content`: a size found from what is in the box. And
+/// `stretch`, which many pages write `-webkit-fill-available`: all the room there is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContentSize {
     Min,
     Max,
     Fit,
+    Fill,
 }
 
 /// `auto | <length-percentage>`, and for `width` and `height` the content sizes.
@@ -120,6 +122,7 @@ impl std::fmt::Display for LengthPercentageAuto {
             Self::Content(ContentSize::Min) => f.write_str("min-content"),
             Self::Content(ContentSize::Max) => f.write_str("max-content"),
             Self::Content(ContentSize::Fit) => f.write_str("fit-content"),
+            Self::Content(ContentSize::Fill) => f.write_str("stretch"),
             Self::Auto => f.write_str("auto"),
             Self::Lp(l) => l.fmt(f),
         }

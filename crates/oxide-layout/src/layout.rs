@@ -1161,19 +1161,21 @@ impl<'t> Ctx<'t, '_> {
 
     /// What a `width`, `min-width` or `max-width` other than `auto` makes of the border box.
     fn width_of(&mut self, b: &'t LayoutBox, l: LPA, cb_w: f32) -> Option<f32> {
+        let room = || {
+            let mg = margins(&b.style, cb_w);
+            (cb_w - mg.l - mg.r).max(0.0)
+        };
         let size = match l {
             LPA::Auto => return None,
             LPA::Lp(l) => return Some(border_box_width(&b.style, l, cb_w)),
+            LPA::Content(ContentSize::Fill) => return Some(room()),
             LPA::Content(size) => size,
         };
         let (min, max) = self.content_intrinsic(b);
         Some(match size {
             ContentSize::Min => min,
             ContentSize::Max => max,
-            ContentSize::Fit => {
-                let mg = margins(&b.style, cb_w);
-                max.min((cb_w - mg.l - mg.r).max(0.0)).max(min)
-            }
+            ContentSize::Fit | ContentSize::Fill => max.min(room()).max(min),
         })
     }
 
@@ -1191,7 +1193,7 @@ impl<'t> Ctx<'t, '_> {
         let known = |l: LPA| match l {
             LPA::Lp(l) if l.percent != 0.0 => LPA::Auto,
             // (Whatever fits into any width.)
-            LPA::Content(ContentSize::Fit) => LPA::Auto,
+            LPA::Content(ContentSize::Fit | ContentSize::Fill) => LPA::Auto,
             l => l,
         };
         let w = self.width_of(b, known(b.style.max_width), 0.0).map_or(w, |max| w.min(max));
@@ -1262,6 +1264,7 @@ impl<'t> Ctx<'t, '_> {
             Some(w) => w,
             None => match (s.width.lp(), replaced_size) {
                 (Some(w), _) => border_box_width(s, w, cb_w),
+                _ if s.width == LPA::Content(ContentSize::Fill) => (cb_w - mg.l - mg.r).max(0.0),
                 (None, Some((rw, _))) => width_by_height(b, cb_w, cb_h).unwrap_or(match fills(b) {
                     true => (cb_w - mg.l - mg.r).max(0.0),
                     false => rw + bd.h() + pd.h(),
@@ -1755,6 +1758,9 @@ impl<'t> Ctx<'t, '_> {
     fn shrink_to_fit(&mut self, b: &'t LayoutBox, avail: f32, (cb_w, cb_h): (f32, Option<f32>)) -> f32 {
         if let Some(w) = b.style.width.lp() {
             return self.clamp_width(b, border_box_width(&b.style, w, cb_w), cb_w);
+        }
+        if b.style.width == LPA::Content(ContentSize::Fill) {
+            return self.clamp_width(b, avail, cb_w);
         }
         if let Some(w) = width_by_height(b, cb_w, cb_h) {
             return self.clamp_width(b, w, cb_w);
@@ -3631,6 +3637,25 @@ mod tests {
         assert_eq!(one("min-width:max-content"), max);
         assert_eq!(one("flex:none;width:900px;max-width:max-content"), max);
         assert_eq!(one("flex:0 0 min-content"), min);
+    }
+
+    #[test]
+    fn a_box_can_ask_for_all_the_room_there_is() {
+        let w = |around: &str, css: &str| {
+            let html = format!(
+                "<!doctype html><body style='margin:0'><div style='width:400px;position:relative;{around}'><p id=a style='{css}'>a</p>b</div>"
+            );
+            places(&html, "p{margin:0 0 0 10px;width:-webkit-fill-available}", 800.0)["a"].2
+        };
+        assert_eq!(w("", ""), 390.0);
+        assert_eq!(w("", "display:inline-block"), 390.0);
+        assert_eq!(w("", "float:left"), 390.0);
+        assert_eq!(w("", "position:absolute;left:20px"), 370.0);
+        assert_eq!(w("", "width:900px;max-width:stretch"), 390.0);
+        // (The other item gives way no further than its text.)
+        assert!(w("display:flex", "") > 350.0);
+        assert_eq!(w("display:flex;flex-direction:column;align-items:center", ""), 390.0);
+        assert_eq!(w("display:grid;justify-items:start", ""), 390.0);
     }
 
     #[test]

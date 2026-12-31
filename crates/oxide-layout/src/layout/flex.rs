@@ -137,6 +137,7 @@ impl<'t> Ctx<'t, '_> {
                 Some(w) => w,
                 None => match c.style.width.lp() {
                     Some(w) => border_box_width(&c.style, w, content_w),
+                    None if c.style.width == LPA::Content(ContentSize::Fill) => (content_w - mg.l - mg.r).max(0.0),
                     // By its `aspect-ratio`, from the height it has or will be stretched to.
                     None => by_height.or_else(|| width_by_ratio(c, known?, content_w)).unwrap_or(if super::fills(c) {
                         (content_w - mg.l - mg.r).max(0.0)
