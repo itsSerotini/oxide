@@ -36,6 +36,19 @@ pub(super) struct Tall {
     pub own: Option<f32>,
 }
 
+/// How far a `-webkit-line-clamp` box is.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Clamp {
+    /// Lines left to show.
+    pub left: u32,
+    /// Something is known to follow the last of them: it ends in an ellipsis.
+    pub more: bool,
+    /// Something was left out after it.
+    pub skipped: bool,
+    /// Where it ends, in the coordinates of the formatting context.
+    pub end: f32,
+}
+
 /// What [`Ctx::block`] is told about a box, except for its surroundings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Given {
@@ -45,7 +58,7 @@ pub(super) struct Given {
     pub h: Option<f32>,
     pub absorb_top: bool,
     /// Lines left in the clamped box around it.
-    pub clamp: Option<u32>,
+    pub clamp: Option<Clamp>,
     /// Which tracks it got from the grid around it, if it is a subgrid (else 0).
     pub sub: u64,
 }
@@ -64,7 +77,7 @@ struct Kept {
     /// The absolutely positioned boxes it left to others, by their distance from it in
     /// tree order.
     left: Vec<u32>,
-    clamp: Option<u32>,
+    clamp: Option<Clamp>,
     /// The box's number at the time.
     order: u32,
     frag: Fragment,
@@ -100,6 +113,11 @@ impl<'t> Ctx<'t, '_> {
             bfc.floats.extend_from_slice(&kept.floats);
             bfc.top = bfc.top.min(at.1 + (kept.top - kept.at.1));
             self.clamp = kept.clamp;
+            if let (Some(c), Some(was)) = (&mut self.clamp, given.clamp)
+                && was.left > 0
+            {
+                c.end += at.1 - kept.at.1;
+            }
         }
         for d in kept.left.clone() {
             let p = self.by_order[(b.order + d) as usize];

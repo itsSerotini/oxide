@@ -39,7 +39,7 @@ mod memo;
 
 use lines::{Lift, balanced, keeps_spaces};
 pub use memo::Layouter;
-use memo::{Given, Memo, Tall};
+use memo::{Clamp, Given, Memo, Tall};
 
 /// How long one layout may take. A page can ask for work that grows much faster than the
 /// page does, and the window lays all its pages out on one thread: past this, the boxes
@@ -1061,8 +1061,8 @@ struct Ctx<'t, 'm> {
     memos: Vec<Memo>,
     by_order: Vec<&'t LayoutBox>,
     abs: Vec<AbsFrame<'t>>,
-    /// Lines left to show in the `-webkit-line-clamp` box being laid out.
-    clamp: Option<u32>,
+    /// The `-webkit-line-clamp` box being laid out.
+    clamp: Option<Clamp>,
     /// The border-box height the next [`Ctx::block`] call gives its box.
     forced_h: Option<f32>,
     /// What is known of heights while intrinsic widths are looked for (else nothing), and
@@ -1306,8 +1306,11 @@ impl<'t> Ctx<'t, '_> {
 
         let off = (bd.l + pd.l, bd.t + pd.t);
         // Boxes with a formatting context of their own don't count for an outer clamp.
-        let outer_clamp =
-            new_bfc.then(|| std::mem::replace(&mut self.clamp, s.line_clamp.filter(|_| s.legacy_box && s.legacy_box_vertical)));
+        let outer_clamp = new_bfc.then(|| {
+            let lines = s.line_clamp.filter(|_| s.legacy_box && s.legacy_box_vertical);
+            let more = given.clamp.is_some_and(|c| c.more);
+            std::mem::replace(&mut self.clamp, lines.map(|left| Clamp { left, more, ..Clamp::default() }))
+        });
         let mut content_h = match &b.kind {
             _ if columns::has_columns(b) => {
                 let most = definite(s.max_height.map_or(LPA::Auto, LPA::Lp), cb_h).map(content_of);
@@ -1420,8 +1423,21 @@ impl<'t> Ctx<'t, '_> {
                 h
             }
         };
-        if let Some(outer) = outer_clamp {
-            self.clamp = outer;
+        if let Some(outer) = outer_clamp
+            && let Some(c) = std::mem::replace(&mut self.clamp, outer)
+            && c.skipped
+        {
+            // What follows the last line is in another block: only now is it known that
+            // the line has to end in an ellipsis.
+            if !c.more && self.may_redo() {
+                if positioned {
+                    self.abs.pop();
+                }
+                let given = Given { clamp: Some(Clamp { more: true, ..c }), ..*given };
+                return self.redo(|l| l.block_anew(b, &given, true, &mut Bfc::default(), at));
+            }
+            // It is as high as the lines it shows.
+            content_h = content_h.min(c.end - bd.t - pd.t);
         }
         if new_bfc {
             // Formatting-context roots contain their floats.
@@ -2193,7 +2209,13 @@ impl<'t> Ctx<'t, '_> {
                 i += 1;
                 before = before.and(Join::Space);
             }
-            if i >= n || self.clamp == Some(0) || self.is_late() {
+            if i >= n || self.is_late() {
+                break;
+            }
+            if let Some(c) = &mut self.clamp
+                && c.left == 0
+            {
+                c.skipped |= pieces[i..n].iter().any(|p| matches!(p, Piece::Word { .. } | Piece::Atomic { .. }));
                 break;
             }
             let (lx0, space) = bfc.line_space(origin.1 + y, strut.line_height, origin.0, content_w);
@@ -2357,9 +2379,10 @@ impl<'t> Ctx<'t, '_> {
                 }
             }
             let cut = match &mut self.clamp {
-                Some(left) => {
-                    *left -= 1;
-                    *left == 0 && pieces[i..n].iter().any(|p| matches!(p, Piece::Word { .. } | Piece::Atomic { .. }))
+                Some(c) => {
+                    c.left -= 1;
+                    c.more |= c.left == 0 && pieces[i..n].iter().any(|p| matches!(p, Piece::Word { .. } | Piece::Atomic { .. }));
+                    c.left == 0 && c.more
                 }
                 None => false,
             };
@@ -2591,6 +2614,11 @@ impl<'t> Ctx<'t, '_> {
                 self.span_box(&ss, (sx, x), (starts, false), baseline, lift, off, &mut bgs, &mut rings);
             }
             y += line_h;
+            if let Some(c) = &mut self.clamp
+                && c.left == 0
+            {
+                c.end = origin.1 + y;
+            }
             first_line = false;
         }
         // What is out of flow in lines that aren't shown, or in elements that don't end.
@@ -4494,6 +4522,10 @@ mod tests {
         let (t, h) = shown(clamp, "aaaa bbbb <b>cccc dddddd</b> eeee ffff");
         assert_eq!((t.concat(), h), ("aaaa bbbbcccc…".into(), Some(40.0)));
         assert_eq!(shown(clamp, "aaaa bbbb cccc").0.concat(), "aaaa bbbbcccc", "it fits");
+        // The shortened posts on Reddit: what follows is in other blocks.
+        let (t, h) = shown(clamp, "<p>aaaa<p>bbbb<p>cccc<ul><li>dddd</ul>");
+        assert_eq!((t.concat(), h), ("aaaabbbb…".into(), Some(60.0)), "with a margin above each");
+        assert_eq!(shown(clamp, "<p>aaaa<p>bbbb<p></p>").0.concat(), "aaaabbbb", "nothing follows");
         let plain = clamp.replace("display:-webkit-box", "display:block");
         assert_eq!(shown(&plain, "aaaa bbbb cccc dddd eeee").0.concat(), "aaaa bbbbcccc ddddeeee", "only in the old flexbox");
         assert_eq!(shown(line, "aaaa <b>bbbb</b> cccc").0.concat(), "aaaabbbb…");

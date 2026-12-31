@@ -9,7 +9,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use oxide_css::color::Space;
-use oxide_css::paint::{ColorStop, Gradient, GradientShape, MixIn, RadialSize};
+use oxide_css::paint::{ColorStop, Gradient, GradientShape, RadialSize};
 use oxide_css::values::{ColorValue, Rgba};
 
 /// Largest texture side (logical px); larger boxes are scaled up from it.
@@ -221,6 +221,7 @@ pub fn texture(g: &Gradient, current: Rgba, w: f32, h: f32) -> (u64, Arc<[u8]>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxide_css::paint::MixIn;
     use oxide_css::values::LengthPercentage as LP;
 
     fn stop((c, position): (Rgba, Option<LP>)) -> ColorStop {
