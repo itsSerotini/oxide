@@ -12,8 +12,6 @@ use crate::Runtime;
 use crate::engine::{Call, Native, Result, Value};
 use crate::natives::{HostRequest, State, id_arg, ids, on_node, with};
 
-pub(crate) const FORMS: &str = include_str!("forms.js");
-
 /// How long after the user did something a page may open a picker.
 const RECENT: Duration = Duration::from_secs(5);
 

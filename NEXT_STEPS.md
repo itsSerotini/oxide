@@ -2,7 +2,7 @@
 
 What comes next, and in which order. What is done, with the numbers and the reasons, is in [docs/history.md](docs/history.md); how things work is in [HANDOFF.md](HANDOFF.md).
 
-**Where it stands (2026-12-30):** Phases 1–27 are done, except for macOS and Linux (see the end). Oxide 0.3.2 is [published](https://github.com/itsSerotini/oxide/releases) for Windows, with everything up to Phase 27. 0.3.1 corrected the end of the update from 0.1.0 and 0.2.0, which 0.3.0 reported as failed. 0.3.2 corrected the self-test, which failed on busy computers, so that updates were taken back. The user chose the number 0.3.0 on 2026-12-28; the marks of the later releases moved with it.
+**Where it stands (2026-12-30):** Phases 1–28 are done, except for macOS and Linux (see the end). Oxide 0.3.2 is [published](https://github.com/itsSerotini/oxide/releases) for Windows, with everything up to Phase 27; Phase 28 comes with the next release. 0.3.1 corrected the end of the update from 0.1.0 and 0.2.0, which 0.3.0 reported as failed. 0.3.2 corrected the self-test, which failed on busy computers, so that updates were taken back. The user chose the number 0.3.0 on 2026-12-28; the marks of the later releases moved with it.
 
 ## How the plan works
 
@@ -22,7 +22,7 @@ What comes next, and in which order. What is done, with the numbers and the reas
 | **25** ✅ | Private windows, permissions and passwords | 7 | 📦 0.2.0 |
 | **26** ✅ | Modern CSS: container queries, rotation | 9 | |
 | **27** ✅ | A modern installer, and updates by themselves | 7 | 📦 0.3.0 |
-| **28** | Faster starts, less memory | 7 | |
+| **28** ✅ | Faster starts, less memory | 7 | |
 | **29** | Overall internet compatibility: most sites look right | 9 | |
 | **30** | Video in a window of its own, tab previews | 6 | 📦 0.4.0 |
 | **31** | For everyone: screen readers, right-to-left, printing | 5 | |
@@ -180,27 +180,19 @@ What is left:
 | 27-F | Whoever never closes Oxide hears of a new version after three days, and has to press *Restart*. What was typed into pages is lost then; keeping it would need forms to be saved |
 | 27-G | A folder outside the user's own, such as `C:\Oxide`, can be changed by the other users of the computer: they could put another program there. The setup window lets the user choose one and says nothing. It should warn, or take that right away from them |
 
-## Phase 28: Faster starts, less memory
+## Phase 28: Faster starts, less memory ✅
 
-**Big: do less, and do it only once.** Measured before and after on the same pages.
+Done on 2026-12-30: [docs/history.md](docs/history.md) has the list, HANDOFF §6y how it works, with all numbers. What is left:
 
-| # | Part | Done when |
-|---|---|---|
-| 28-1 | V8 starts from a snapshot, and compiled scripts are kept | A page's start loses the 7–10 ms, and a second visit to YouTube compiles next to nothing |
-| 28-2 | HTTP/3, and connections opened ahead (`preconnect`, `preload`, DNS) | A site that offers it is loaded over it, and falls back when it is blocked |
-| 28-3 | Memory of open pages (17-B) | Wikipedia and YouTube give back most of the 100 MB that Phase 17 added |
-
-**Small:**
-
-| # | Fix |
+| # | What |
 |---|---|
-| 28-a | Tabs in other workspaces sleep too, and a tab can be put to sleep by hand |
-| 28-b | Endless little animations are drawn less often (17-H) |
-| 28-c | Forced layouts measure text with the page's own fonts (13-4) |
-| 28-d | Less work for the whole page after a small change (17-C, 14-A) |
-| 28-e | Several `Vary` variants of one address; answers to CORS questions are kept |
-| 28-f | `zstd` |
-| 28-h | More than one moving part keeps its picture (17-G) |
+| 28-A | After a small change the whole document still goes from the page's process to the browser (1 ms there, 2 to 4 ms here on Wikipedia), and all boxes are made again (4 ms). Sending only what changed would end the first |
+| 28-B | Memory: the browser's process still holds 255 MB with one simple page, most of it the graphics driver's. A page that uses kept code takes 40 to 60 MB more at its peak |
+| 28-C | HTTP/3 was tried with servers here that refuse or swallow it, not on a real network that blocks it. A server's `103 Early Hints` and `Link` header aren't read |
+| 28-D | Canvas `measureText` still estimates; forced layouts know only the Latin letters of a page's fonts |
+| 28-E | Of two moving parts that overlap (a sheet that scrolls over a page that does), only the larger one keeps its picture |
+| 28-F | A visit to YouTube hardly got faster as a whole: what is left are its network, and scripts that run (2 to 3 s of the page's thread) |
+| 28-G | Not tried on a slow computer or a simple graphics card, where the phase should matter most |
 
 ## Phase 29: Overall internet compatibility
 

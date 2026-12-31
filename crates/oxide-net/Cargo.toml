@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Async HTTP/1.1 + HTTP/2 over rustls, HTTPS-Only, RFC 9111 memory cache, partitioned cookies."
+description = "Async HTTP/1.1, HTTP/2 and HTTP/3 over rustls, HTTPS-Only, RFC 9111 memory cache, partitioned cookies."
 
 [dependencies]
 tokio = { workspace = true, features = ["time", "sync", "macros", "net"] }
@@ -12,6 +12,10 @@ hyper.workspace = true
 hyper-util.workspace = true
 hyper-rustls.workspace = true
 tokio-rustls.workspace = true
+quinn.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+tower-service.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 webpki-roots.workspace = true
@@ -19,6 +23,7 @@ rustls.workspace = true
 http-body-util.workspace = true
 flate2.workspace = true
 brotli-decompressor.workspace = true
+ruzstd.workspace = true
 rusqlite.workspace = true
 http.workspace = true
 bytes.workspace = true

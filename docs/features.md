@@ -3,12 +3,13 @@
 The details, part by part. The short version is in the [README](../README.md), and the state of the code in [HANDOFF.md](../HANDOFF.md).
 
 **Networking** (`oxide-net`)
-- HTTP/1.1 and HTTP/2 over `hyper`, negotiated with ALPN; TLS via `rustls` with the `aws-lc-rs` provider and post-quantum key exchange (X25519MLKEM768) where the server supports it.
+- HTTP/1.1 and HTTP/2 over `hyper`, negotiated with ALPN, and HTTP/3 where a site offers it and the network lets it through; TLS via `rustls` with the `aws-lc-rs` provider and post-quantum key exchange (X25519MLKEM768) where the server supports it.
 - HTTPS-Only mode by default: `http://` URLs and redirects are upgraded. It can be loosened for all sites or for one.
-- Redirects (up to 20), timeouts, a 32 MiB body cap, streaming progress, and gzip/deflate/brotli decoding.
-- HTTP cache with revalidation (`ETag`, `Last-Modified`) and `Vary`: a 64 MiB in-memory LRU backed by a 256 MB on-disk tier.
+- Redirects (up to 20), timeouts, a 32 MiB body cap, streaming progress, and gzip/deflate/brotli/zstd decoding.
+- HTTP cache with revalidation (`ETag`, `Last-Modified`) and `Vary`, with an answer for each kind of request: a 64 MiB in-memory LRU backed by a 256 MB on-disk tier.
+- What a page says it will need (`preconnect`, `dns-prefetch`, `preload`, `modulepreload`) is asked for a moment sooner.
 - Cookie jar partitioned by top-level site (registrable domain from the public-suffix list), with `SameSite`, `Secure`, `HttpOnly` and persistent cookies; cookies for a public suffix are refused.
-- CORS for script requests, including preflights and credentialed requests.
+- CORS for script requests, including preflights, whose answers are kept as long as the server says, and credentialed requests.
 - WebSocket client connections (RFC 6455) for pages, made by the browser with the page's cookies, origin and HTTPS policy.
 - Ad and tracker blocking for every kind of request, with EasyList, EasyPrivacy, 13 more lists to pick from and your own rules. The lists update themselves. The shield next to the star counts what was blocked; its panel says what and by which list, and turns it off for a site or everywhere.
 - Private windows: nothing of them is kept but bookmarks and the files you save.
@@ -46,7 +47,8 @@ The details, part by part. The short version is in the [README](../README.md), a
 - On-demand rendering with FIFO (vsync) presentation; an idle window draws nothing, and only what changed is painted again.
 
 **JavaScript and interaction** (`oxide-js`, `oxide-core`)
-- V8 with a per-page event loop: timers, `requestAnimationFrame`, promises and microtasks, `DOMContentLoaded` and `load`.
+- V8, which starts from a snapshot with Oxide's own scripts in it. Compiled scripts are kept for the next visit; they are made apart from pages, so that no page can leave code for another.
+- A per-page event loop: timers, `requestAnimationFrame`, promises and microtasks, `DOMContentLoaded` and `load`.
 - WebAssembly (including streaming compilation), `Intl`, and dedicated Web Workers, which can use the network and storage.
 - IndexedDB and the Cache API, kept apart for each top-level site.
 - A time limit per script task and a memory limit per page: a runaway page fails alone.
@@ -72,7 +74,7 @@ The details, part by part. The short version is in the [README](../README.md), a
 - Find in page (`Ctrl+F`): counts and marks every hit, also inside frames, and goes from one to the next. The page can't tell that you search.
 - History (`Ctrl+H`): every visit by day, with a search; delete one, several or a whole day.
 - Bookmarks (`Ctrl+Shift+O`) in folders, which you can put in order by dragging, rename and search; a bookmarks bar (`Ctrl+Shift+B`); import from another browser's bookmarks file, and export.
-- Split view, zen (fullscreen) mode, dark and light themes, background-tab hibernation after 10 minutes.
+- Split view, zen (fullscreen) mode, dark and light themes, and tabs that go to sleep after 10 minutes in the background, or when you say so.
 - Downloads (`Ctrl+J`), one list for all windows: progress, cancel, open and show in folder. One that broke off goes on where it stopped, also after a restart, if the server can tell that it still has the same file; otherwise it starts over. Links, images and pages can be saved under a name you choose. No existing file is overwritten unless you say so, and a page that saves several files at once has to ask.
 - Several windows (`Ctrl+N`), each with its own tabs. All that were open come back on the next start, also after a crash. "Close All Windows" closes them together.
 - **Settings** (`oxide://settings`, the gear next to the star, or `Ctrl+,`), with a search. They apply at once, in every window, and one file takes them all to another profile:
@@ -142,5 +144,5 @@ Not everything, but what is most often noticed.
 - **Forms:** a form that isn't filled in as it asks is sent all the same.
 - **Browser:** tabs can't be dragged to another window; no printing, extensions or sync.
 - **Finding text:** not in what is typed into fields; editors that rely on `document.execCommand` don't work.
-- **Network:** no HTTP/3; a saved page is its HTML alone, without its images and styles; the HTTP cache keeps one `Vary` variant per URL.
+- **Network:** a saved page is its HTML alone, without its images and styles.
 - **Platforms:** only Windows 11 is tested; see [development.md](development.md#prerequisites).

@@ -8,6 +8,20 @@ use tracing_subscriber::EnvFilter;
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+unsafe extern "C" {
+    fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+}
+/// `mi_option_page_commit_on_demand`: the crate has no name for it (a test holds the number to
+/// the version in use).
+const COMMIT_ON_DEMAND: std::ffi::c_int = 40;
+
+/// Has the heap ask Windows for memory as it fills, not for whole pages of up to 4 MB for
+/// every size and thread: 50 to 120 MB less for a page.
+fn thrifty_heap() {
+    // SAFETY: a plain setter of the allocator that is linked in.
+    unsafe { mi_option_set(COMMIT_ON_DEMAND, 1) };
+}
+
 const USAGE: &str = "usage: oxide [--private] [--devtools] [<url>...] | oxide --open-link <url> | oxide --dump <url> [--js] [--width <px>] [--lines <n>] [--click <selector>] [--eval <js>]... [--wait <ms>]... [--type <text>]... [--settle <ms>] [--timeout <s>] [--no-follow] [--net] [--height <px>] [--resize <w>x<h>] [--profile <dir>] [--filters <dir>]";
 /// Marks a `--wait` among the evals (they run in order).
 const WAIT: &str = "\u{0}wait ";
@@ -15,18 +29,25 @@ const RESIZE: &str = "\u{0}resize ";
 const TYPE: &str = "\u{0}type ";
 
 fn main() -> anyhow::Result<()> {
+    thrifty_heap();
     // Logs are written without `log_internal_errors`: whoever started Oxide may have taken its
     // output and be gone, and telling of it on the error output, gone too, ends the thread.
     //
     // A renderer process (started by the browser): its own minimal entry point.
-    if std::env::args().nth(1).as_deref() == Some("--renderer") {
+    // So is one that compiles a script.
+    let entry: Option<fn() -> i32> = match std::env::args().nth(1).as_deref() {
+        Some("--renderer") => Some(oxide_core::renderer::main),
+        Some("--compile") => Some(oxide_core::code::main),
+        _ => None,
+    };
+    if let Some(entry) = entry {
         tracing_subscriber::fmt()
             .with_env_filter(EnvFilter::try_from_env("OXIDE_LOG").unwrap_or_else(|_| EnvFilter::new("warn")))
             .with_writer(std::io::stderr)
             .with_target(false)
             .log_internal_errors(false)
             .init();
-        std::process::exit(oxide_core::renderer::main());
+        std::process::exit(entry());
     }
     // The setup program asks a new version whether it runs here, before a user sees it.
     if std::env::args_os().nth(1).is_some_and(|a| a == "--self-test") {
@@ -486,7 +507,8 @@ fn tell_geometry(
     }
     *laid_out = now;
     let mut m = oxide_ui::webview::PageMeasurer::new(text);
-    let (list, _) = oxide_layout::layout_document(&page.document, &page.styles, media.width, media.height, &mut m, &|_| None);
+    let (mut list, _) = oxide_layout::layout_document(&page.document, &page.styles, media.width, media.height, &mut m, &|_| None);
+    m.note_fonts(&mut std::sync::Arc::make_mut(&mut list.geometry).fonts);
     let msg = oxide_core::script::HostMsg::Layout {
         revision: list.revision,
         pictures: u64::MAX,
@@ -500,6 +522,21 @@ fn tell_geometry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The options around it have the values the allocator gives them: the number is still right.
+    #[test]
+    fn the_heap_option_is_the_one_meant() {
+        unsafe extern "C" {
+            fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
+        }
+        // SAFETY: a plain getter of the allocator that is linked in.
+        let get = |o| unsafe { mi_option_get(COMMIT_ON_DEMAND + o) };
+        // Full pages kept, candidates, address bits (3 before it is the page map), itself, and
+        // the pages taken back from the same and from other threads.
+        assert_eq!([get(-4), get(-3), get(-2), get(1), get(2)], [2, 4, 0, -1, 32]);
+        thrifty_heap();
+        assert_eq!(get(0), 1);
+    }
 
     #[test]
     fn a_link_brings_no_options() {

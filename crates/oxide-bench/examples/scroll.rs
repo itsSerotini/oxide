@@ -9,7 +9,8 @@
 //! worth; its time counts until the GPU is done. With `--compare`, every tenth frame is
 //! also painted from nothing, and the pictures have to be the same. With `--moving`, boxes
 //! of the page are animated instead: a few and then many by `transform` and `opacity`, and
-//! one by its width, which takes a layout per step.
+//! one by its width, which takes a layout per step. With `--parts`, on a generated page,
+//! three lists beside each other scroll at once, each its own way.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -82,7 +83,28 @@ fn generated() -> Arc<Page> {
     Arc::new(oxide_core::page::load_blocking(url, MediaContext { width: 1280.0, height: 800.0, ..Default::default() }).unwrap())
 }
 
+/// Three lists that scroll on their own, with something above and over them.
+fn parts() -> Arc<Page> {
+    let mut html = String::from(
+        "<!DOCTYPE html><style>body{margin:0;font:15px sans-serif;background:%23f4f4f6}header{padding:12px;background:white}\
+         .l{position:absolute;top:50px;bottom:10px;width:400px;overflow:auto;background:white}\
+         p{margin:8px;padding:8px;border:1px solid %23ccc;border-radius:8px}\
+         .over{position:absolute;left:300px;top:300px;width:300px;height:60px;border-radius:30px;background:rgba(200,80,40,.6)}</style>\
+         <header>Header</header>",
+    );
+    for l in 0..3 {
+        html.push_str(&format!("<div class=l style='left:{}px'>", 10 + l * 420));
+        (0..400).for_each(|i| html.push_str(&format!("<p>Row {i} of list {l}, with <b>bold</b> words and <a href='/{i}'>a link</a></p>")));
+        html.push_str("</div>");
+    }
+    html.push_str("<div class=over></div>");
+    let url = url::Url::parse(&format!("data:text/html,{html}")).unwrap();
+    Arc::new(oxide_core::page::load_blocking(url, MediaContext { width: 1280.0, height: 800.0, ..Default::default() }).unwrap())
+}
+
 struct View {
+    /// How far the page's own lists are scrolled.
+    inner: f32,
     gfx: Offscreen,
     painted: Vec<f64>,
     scene: Scene,
@@ -99,7 +121,8 @@ impl View {
         let theme = oxide_ui::tokens::Theme::new(oxide_ui::tokens::ThemeMode::Light);
         let mut ui = Ui::new(&mut self.scene, &mut self.gfx.text, theme, &input, &mut self.state, start);
         ui.begin_page(0);
-        let of = |_| (0.0, 0.0);
+        let inner = self.inner;
+        let of = |n: oxide_html::NodeId| (0.0, (inner * (1 + n.0 % 3) as f32).round());
         let s = Scrolled { page: (0.0, scroll), viewport: self.size, of: &of };
         let frame = Rect::new(0.0, 0.0, self.size.0, self.size.1);
         webview::paint(&mut ui, TAB, page, list, frame, &s, &mut Vec::new(), &mut Vec::new(), &mut self.selection, None);
@@ -121,6 +144,7 @@ fn main() {
         let media = MediaContext { width: size.0, height: size.1, ..Default::default() };
         let page = match args.first() {
             Some(url) => load(url, args.get(1).and_then(|s| s.parse().ok()).unwrap_or(10.0), media),
+            None if std::env::args().any(|a| a == "--parts") => parts(),
             None => generated(),
         };
         if std::env::args().any(|a| a == "--moving") {
@@ -195,12 +219,13 @@ fn moving(page: &Page, size: (f32, f32)) {
 fn view(size: (f32, f32)) -> View {
     let software = std::env::args().any(|a| a == "--software");
     let gfx = pollster::block_on(Offscreen::new(size.0 as u32, size.1 as u32, 1.0, software)).expect("a GPU");
-    View { gfx, painted: Vec::new(), scene: Scene::default(), state: UiState::default(), selection: Default::default(), size }
+    View { inner: 0.0, gfx, painted: Vec::new(), scene: Scene::default(), state: UiState::default(), selection: Default::default(), size }
 }
 
 fn measure(page: &Page, size: (f32, f32)) {
     let mut v = view(size);
     let compare = std::env::args().any(|a| a == "--compare");
+    let parts = std::env::args().any(|a| a == "--parts");
     let list = webview::lay_out(&mut v.gfx.text, page, size.0, size.1, 0.0).0;
     webview::register_fonts(&mut v.gfx.text, page);
     println!("{:.60} · {} items · {} px high · {}×{} on {}", page.url, list.items.len(), list.height, size.0, size.1, v.gfx.adapter);
@@ -219,7 +244,10 @@ fn measure(page: &Page, size: (f32, f32)) {
         v.painted.clear();
         for i in 0..steps {
             // Smooth scrolling goes in steps of a few px.
-            let scroll = (i as f32 * 29.0) % max;
+            let mut scroll = (i as f32 * 29.0) % max;
+            if parts {
+                (v.inner, scroll) = (i as f32 * 5.0, 0.0);
+            }
             for (all, t) in times.iter_mut().zip(v.frame(page, &list, scroll.round())) {
                 all.push(t);
             }

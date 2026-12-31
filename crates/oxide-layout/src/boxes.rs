@@ -1,6 +1,7 @@
 //! Box generation (CSS Display §2, CSS 2.1 §9.2).
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use oxide_css::counters::CounterStyles;
@@ -112,7 +113,11 @@ fn picker(ty: &str) -> Option<Picker> {
 /// Whether two styles are the same to layout, which doesn't use custom properties (there
 /// can be thousands).
 fn same_style(a: &Arc<ComputedStyle>, b: &Arc<ComputedStyle>) -> bool {
-    if Arc::ptr_eq(a, b) || Arc::ptr_eq(&a.custom, &b.custom) {
+    // (A style is long, and most are the very same.)
+    if Arc::ptr_eq(a, b) {
+        return true;
+    }
+    if Arc::ptr_eq(&a.custom, &b.custom) {
         return a == b;
     }
     let mut a = (**a).clone();
@@ -301,13 +306,44 @@ struct Builder<'a> {
     counted: OnceCell<Counted>,
     /// Whether the page numbers list items in its own way.
     own_numbers: OnceCell<bool>,
+    anonymous: RefCell<&'a mut Anonymous>,
+}
+
+/// The styles of boxes without an element, by those of the boxes they are in: the same from one
+/// layout to the next, so that nothing has to compare them.
+#[derive(Default)]
+pub struct Anonymous {
+    /// By where the outer style is, which is held: nothing else gets there.
+    of: HashMap<usize, (Arc<ComputedStyle>, Arc<ComputedStyle>)>,
+    before: HashMap<usize, (Arc<ComputedStyle>, Arc<ComputedStyle>)>,
+}
+
+impl Anonymous {
+    fn get(&mut self, parent: &Arc<ComputedStyle>) -> Arc<ComputedStyle> {
+        let key = Arc::as_ptr(parent) as usize;
+        let before = &mut self.before;
+        let new = || before.remove(&key).unwrap_or_else(|| (parent.clone(), anonymous_style(parent)));
+        self.of.entry(key).or_insert_with(new).1.clone()
+    }
 }
 
 /// Builds the box tree for the document element. `None` if it renders nothing.
-pub fn build(doc: &Document, styles: &Styles, form: &FormState, sizes: ImageSizes<'_>) -> Option<LayoutBox> {
+pub fn build(doc: &Document, styles: &Styles, form: &FormState, sizes: ImageSizes<'_>, anonymous: &mut Anonymous) -> Option<LayoutBox> {
     let root = doc.document_element()?;
-    let b = Builder { doc, styles, sizes, form, written: OnceCell::new(), counted: OnceCell::new(), own_numbers: OnceCell::new() };
-    b.element(root, None)
+    anonymous.before = std::mem::take(&mut anonymous.of);
+    let b = Builder {
+        doc,
+        styles,
+        sizes,
+        form,
+        written: OnceCell::new(),
+        counted: OnceCell::new(),
+        own_numbers: OnceCell::new(),
+        anonymous: RefCell::new(anonymous),
+    };
+    let root = b.element(root, None);
+    b.anonymous.into_inner().before = HashMap::new();
+    root
 }
 
 enum Child {
@@ -383,7 +419,7 @@ impl<'a> Builder<'a> {
                             let anon = LayoutBox {
                                 node: None,
                                 attrs: Attrs::NONE,
-                                style: anonymous_style(&b.style),
+                                style: self.anonymous.borrow_mut().get(&b.style),
                                 kind: BoxKind::Inline(items),
                                 children: Vec::new(),
                                 link,
@@ -706,7 +742,7 @@ impl<'a> Builder<'a> {
                     out.push(LayoutBox {
                         node: None,
                         attrs: Attrs::NONE,
-                        style: anonymous_style(style),
+                        style: self.anonymous.borrow_mut().get(style),
                         kind: BoxKind::Inline(items),
                         children: Vec::new(),
                         link: None,
@@ -859,7 +895,7 @@ mod tests {
         let doc = oxide_html::parse(html);
         let sheet = parse_stylesheet(css);
         let styles = compute_styles(&doc, &[&sheet], &StyleContext::default());
-        build(&doc, &styles, &FormState::default(), &|_| None).unwrap()
+        build(&doc, &styles, &FormState::default(), &|_| None, &mut Default::default()).unwrap()
     }
 
     fn body(root: &LayoutBox) -> &LayoutBox {

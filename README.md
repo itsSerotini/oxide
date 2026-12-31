@@ -76,14 +76,14 @@ Oxide gets new versions itself, in the background, and uses them once you have c
 
 ## What works, and what doesn't
 
-Sites such as Wikipedia, Hacker News, MDN and the Rust documentation load, run their scripts and can be used. Every change is checked against a chosen part of the browser makers' shared [web platform tests](https://github.com/web-platform-tests/wpt): 59,354 single checks pass there today, and none of them may stop passing. It is far from all of the web.
+Sites such as Wikipedia, Hacker News, MDN and the Rust documentation load, run their scripts and can be used. Every change is checked against a chosen part of the browser makers' shared [web platform tests](https://github.com/web-platform-tests/wpt): 59,625 single checks pass there today, and none of them may stop passing. It is far from all of the web.
 
 Good to know before you try it:
 
 - **YouTube** plays, but its server may stop a video after about a minute.
 - **Google and other sites** may ask you to prove that you aren't a robot.
 - **Passwords** stay on this computer: there is no sync yet. Google's manager lets no other browser on Windows connect to it, so its passwords come over as a file. KeePassXC was tried only against a stand-in so far.
-- **Not there yet:** extensions, sync, printing, WebGL, HTTP/3, and support for screen readers.
+- **Not there yet:** extensions, sync, printing, WebGL, and support for screen readers.
 - **Only Windows.** On macOS and Linux it has never been tried, and pages wouldn't be locked in there.
 
 The full list is in [docs/features.md](docs/features.md). Something broken? [Open an issue](https://github.com/itsSerotini/oxide/issues) with the page's address and what you expected.

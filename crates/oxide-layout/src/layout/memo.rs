@@ -21,7 +21,7 @@ use oxide_css::Styles;
 use oxide_html::{Document, FormState, NodeId};
 
 use super::{Bfc, Ctx, FloatBox, LayoutStats, Piece, lay_out};
-use crate::boxes::{BoxKind, ImageSizes, InlineItem, LayoutBox};
+use crate::boxes::{Anonymous, BoxKind, ImageSizes, InlineItem, LayoutBox};
 use crate::display::Fragment;
 use crate::{DisplayList, TextMeasurer};
 
@@ -161,6 +161,7 @@ impl Kept {
 pub struct Layouter {
     root: Option<LayoutBox>,
     memos: Vec<Memo>,
+    pub(super) anonymous: Anonymous,
     /// The element whose `overflow` the viewport took.
     viewport_overflow: Option<NodeId>,
 }

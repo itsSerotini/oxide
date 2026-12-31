@@ -445,6 +445,13 @@ pub struct Timing {
     pub easing: Easing,
 }
 
+/// The next moment after `now` on a clock that ticks every `step` seconds: the same for all that
+/// keep to it, so that ten dots take no more frames than one.
+pub fn calmly(now: f64, step: f64) -> f64 {
+    let next = ((now / step).floor() + 1.0) * step;
+    if next > now { next } else { now + step }
+}
+
 /// Longer than any page is open: times stay in range.
 const LONGEST: f64 = 1e9;
 
@@ -608,6 +615,10 @@ impl Effect {
             (Phase::After, false) => Some(when(self.timing.end())),
             _ => None,
         }
+    }
+
+    fn is_endless(&self) -> bool {
+        self.timing.iterations.is_infinite()
     }
 
     /// Whether it changes anything between two moments.
@@ -820,15 +831,21 @@ impl Animations {
         })
     }
 
-    /// When the layout is next out of date: now, while something runs that needs one.
-    pub fn next_layout(&self, now: f64, seen: impl Fn(NodeId) -> bool) -> Option<f64> {
+    /// When the layout is next out of date: now, while something runs that needs one. `seen`
+    /// says how often an element is worth painting anew for something that never ends and only
+    /// changes looks ([`calmly`]'s step, 0 for as often as can be); `None`: it is out of view.
+    pub fn next_layout(&self, now: f64, seen: impl Fn(NodeId) -> Option<f64>) -> Option<f64> {
         let mut next: Option<f64> = None;
         for (t, effects) in &self.by_target {
             for e in effects.iter().filter(|e| e.has(|p| !p.is_composited())) {
                 let Some(mut at) = e.next_change(now) else { continue };
-                if at <= now && !e.has(|p| !p.only_paints()) && !seen(t.node) {
-                    // Out of sight: only its end counts.
-                    at = e.start + e.timing.end() / e.rate;
+                if at <= now && !e.has(|p| !p.only_paints()) {
+                    match seen(t.node) {
+                        // Out of sight: only its end counts.
+                        None => at = e.start + e.timing.end() / e.rate,
+                        Some(step) if step > 0.0 && e.is_endless() => at = calmly(now, step),
+                        Some(_) => {}
+                    }
                 }
                 if at.is_finite() && next.is_none_or(|n| at < n) {
                     next = Some(at);
@@ -878,6 +895,12 @@ impl Animations {
         let effects = self.by_target.get(&target)?;
         let times = effects.iter().filter(|e| e.has(Prop::is_composited)).filter_map(|e| e.next_change(now));
         times.min_by(f64::total_cmp).filter(|t| t.is_finite())
+    }
+
+    /// Whether all that moves a [`Composited`] box now goes on for ever.
+    pub fn is_endless(&self, target: Target, now: f64) -> bool {
+        let running = |e: &&Effect| e.has(Prop::is_composited) && e.next_change(now).is_some_and(|at| at <= now);
+        self.by_target.get(&target).is_some_and(|all| all.iter().filter(running).all(Effect::is_endless))
     }
 
     /// For the page's process, whose clock isn't this one: times are how long ago. (What
@@ -1828,6 +1851,24 @@ mod tests {
     }
 
     #[test]
+    fn what_never_ends_is_painted_less_often() {
+        let css = "@keyframes glow { to { color: red } } @keyframes fade { to { opacity: 0 } }
+                   #a { animation: glow 1s infinite, fade 1s infinite } #b { animation: glow 2s, fade 2s }
+                   #c { animation: glow 1s infinite; transition: opacity 1s } .on { opacity: 0 }";
+        let mut p = Page::new("<i id=a>a</i><i id=b>b</i><i id=c>c</i>", css);
+        p.set(0.0, "c", "class", "on");
+        let a = p.timeline.animations().clone();
+        let t = |id: &str| Target::element(p.node(id));
+        assert!(a.is_endless(t("a"), 0.51) && !a.is_endless(t("b"), 0.51) && !a.is_endless(t("c"), 0.51));
+        let only = |id: &'static str, step| a.next_layout(0.51, |n| (n == p.node(id)).then_some(step));
+        assert_eq!((only("a", 0.0), only("a", 0.25)), (Some(0.51), Some(0.75)));
+        assert_eq!(only("b", 0.25), Some(0.51), "one that ends is seen whole");
+        for now in [0.0, 0.25, 0.7, 1e8, 1e300] {
+            assert!(calmly(now, 0.25) > now || now > 1e15);
+        }
+    }
+
+    #[test]
     fn the_painter_gets_what_it_can_do_alone() {
         let css = ".t { transition: transform 1s linear, opacity 1s, width 2s } .on { transform: translateX(100px); width: 5px }";
         let mut p = Page::new("<div id=a class=t style='width: 1px'></div>", css);
@@ -1840,7 +1881,7 @@ mod tests {
         assert_eq!(s.transform.as_ref().unwrap().whole().x.px, 100.0);
         assert_eq!(a.shown(t, s, 0.5).transform.x.px, 50.0);
         assert_eq!((a.next_frame(t, 0.5), a.next_frame(t, 1.5)), (Some(0.5), None));
-        assert_eq!(a.next_layout(0.5, |_| true), None, "no width changes: the attribute wins");
+        assert_eq!(a.next_layout(0.5, |_| Some(0.0)), None, "no width changes: the attribute wins");
         assert!(!a.moved_on(0.1, 0.5, |_| true));
     }
 

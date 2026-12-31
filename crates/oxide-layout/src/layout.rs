@@ -101,7 +101,7 @@ fn lay_out(
 ) -> (DisplayList, LayoutStats) {
     let mut stats = LayoutStats::default();
     let t = Instant::now();
-    let Some(mut root) = boxes::build(doc, styles, form, sizes) else {
+    let Some(mut root) = boxes::build(doc, styles, form, sizes, &mut known.anonymous) else {
         return (DisplayList { revision: doc.revision, width: viewport_w, height: viewport_h, ..Default::default() }, stats);
     };
     root.number(&mut 0);

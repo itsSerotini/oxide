@@ -84,7 +84,12 @@ impl Gfx {
         let adapter_info = adapter.get_info();
         tracing::info!(name = %adapter_info.name, backend = ?adapter_info.backend, "GPU adapter");
         let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor { label: Some("oxide device"), ..Default::default() })
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("oxide device"),
+                // (By default the blocks memory is taken in are made for games: 230 MB for a small page.)
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                ..Default::default()
+            })
             .await
             .context("request device")?;
 
@@ -328,12 +333,9 @@ impl Painter {
             Some(k) => damage::compare((&k.items, &k.scrollers), (&items, &scene.scrollers), size, scale),
             None => Damage::all(size),
         };
-        if let (Some(k), Some(m)) = (usable, damage.moved) {
+        if let Some(k) = usable.filter(|_| !damage.moved.is_empty()) {
             let to = k.other.take().unwrap_or_else(|| self.picture(size));
             let mut copy = |a: Area, (dx, dy): (i32, i32)| {
-                if a.x0 >= a.x1 || a.y0 >= a.y1 {
-                    return;
-                }
                 let at = |x: u32, y: u32, texture| wgpu::TexelCopyTextureInfo {
                     texture,
                     mip_level: 0,
@@ -345,12 +347,8 @@ impl Painter {
                 encoder.copy_texture_to_texture(from, at(a.x0, a.y0, &to), extent);
             };
             // What moved, and all that is around it.
-            let t = m.to;
-            copy(t, m.by);
-            copy(Area { x0: 0, y0: 0, x1: size.0, y1: t.y0 }, (0, 0));
-            copy(Area { x0: 0, y0: t.y1, x1: size.0, y1: size.1 }, (0, 0));
-            copy(Area { x0: 0, y0: t.y0, x1: t.x0, y1: t.y1 }, (0, 0));
-            copy(Area { x0: t.x1, y0: t.y0, x1: size.0, y1: t.y1 }, (0, 0));
+            damage.moved.iter().for_each(|m| copy(m.to, m.by));
+            damage.stays(size).into_iter().for_each(|a| copy(a, (0, 0)));
             k.other = Some(std::mem::replace(&mut k.picture, to));
         }
         let (picture, other) = match kept {

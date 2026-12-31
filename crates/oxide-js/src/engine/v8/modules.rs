@@ -9,6 +9,7 @@ use std::rc::Rc;
 use v8::{Global, Local, PinScope};
 
 use super::super::Result;
+use super::code::compile_with;
 use super::{Cx, Engine, InRealm, caught, error_text, origin, shared, string};
 
 struct Data {
@@ -29,19 +30,19 @@ pub(crate) struct Import(Global<v8::PromiseResolver>);
 pub(crate) type Evaluation = Global<v8::Promise>;
 
 impl Cx<'_, '_, '_> {
-    pub fn compile_module(&mut self, src: &str, url: &str) -> Result<Module, String> {
+    pub fn compile_module(&mut self, src: &str, kept: Option<&[u8]>, url: &str) -> Result<Module, String> {
         let limits = shared(self.scope).limits.clone();
         limits.exempt(|| {
             v8::tc_scope!(let tc, &mut *self.scope);
-            compile(tc, src, url).ok_or_else(|| caught(tc))
+            compile(tc, src, kept, url).ok_or_else(|| caught(tc))
         })
     }
 }
 
-fn compile(scope: &mut PinScope, src: &str, url: &str) -> Option<Module> {
-    let code = v8::String::new(scope, src)?;
+fn compile(scope: &mut PinScope, src: &str, kept: Option<&[u8]>, url: &str) -> Option<Module> {
     let origin = origin(scope, url, true);
-    let m = v8::script_compiler::compile_module(scope, &mut v8::script_compiler::Source::new(code, Some(&origin)))?;
+    let m =
+        compile_with(scope, src, kept, &origin, |scope, source, how, why| v8::script_compiler::compile_module2(scope, source, how, why))?;
     let module = Module(Rc::new(Data { url: url.into(), module: Global::new(scope, m), imports: RefCell::default() }));
     shared(scope).modules.borrow_mut().entry(m.get_identity_hash().get()).or_default().push(module.clone());
     Some(module)
@@ -105,8 +106,8 @@ fn evaluate<'s>(scope: &mut PinScope<'s, '_>, m: &Module) -> Option<Local<'s, v8
 }
 
 impl Engine {
-    pub fn compile_module(&mut self, src: &str, url: &str) -> Result<Module, String> {
-        self.enter(|scope| Cx { scope }.compile_module(src, url))
+    pub fn compile_module(&mut self, src: &str, kept: Option<&[u8]>, url: &str) -> Result<Module, String> {
+        self.enter(|scope| Cx { scope }.compile_module(src, kept, url))
     }
 
     /// Finds everything `m` imports, directly or not. After an error it can be called again.

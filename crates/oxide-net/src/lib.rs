@@ -1,24 +1,26 @@
 //! Networking & security.
 //!
-//! - [`NetClient`]: HTTP/1.1 and HTTP/2 (ALPN) over rustls with the Mozilla root store,
+//! - [`NetClient`]: HTTP/1.1, HTTP/2 (ALPN) and HTTP/3 over rustls with the Mozilla root store,
 //!   pooled connections, redirects, HTTPS-Only upgrades, a memory [`cache`] and a
 //!   partitioned [`cookies`] jar.
 //! - [`charset`]: HTML encoding sniffing.
 //! - [`filter`]: the ad blocker, which every request passes.
 //! - [`resume`]: going on with a file that came only in part.
-//!
-//! Planned: HTTP/3 (`quinn` + `h3`), disk cache, DNS prefetch.
 
+mod ahead;
 pub mod cache;
 pub mod charset;
 mod client;
 pub mod cookies;
 mod download;
 pub mod filter;
+mod http3;
+pub mod preflight;
 pub mod resume;
 pub mod schema;
 pub mod upload;
 pub mod websocket;
+mod zstd;
 
 pub use client::{
     Autoplay, CacheUse, CookiePolicy, Destination, NetClient, NetObserver, NetRecord, Permit, Policy, Progress, Request, Response,

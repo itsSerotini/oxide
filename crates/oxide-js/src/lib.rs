@@ -26,6 +26,7 @@ mod motion;
 mod natives;
 mod permits;
 mod ranges;
+mod source;
 mod text;
 mod worker;
 mod write;
@@ -40,12 +41,13 @@ use oxide_css::animate::{Effect, Part, Target};
 use oxide_html::{Document, NodeId};
 use url::Url;
 
-use engine::{Engine, Options, Setup, Value};
+use engine::{Engine, Kind, Options, Value};
 
 pub use asks::{FetchHead, FetchPart, HostAnswer};
+
 pub use blob::Blob;
 pub use css::SheetSource;
-pub use engine::Memory;
+pub use engine::{Memory, code_fingerprint, precompile};
 pub use forms::{BodyPart, ChosenFile, FileId, MAX_READ};
 pub use input::FieldRow;
 pub use input::{KeyInput, Modifiers};
@@ -55,11 +57,9 @@ pub use natives::{
 };
 pub use permits::{MAX_CLIP, Notice, NoticeEvent, Permit, Power, SiteAsk, SiteSaid, is_secure};
 pub use ranges::Ends;
+pub use source::Source;
 pub use worker::{WorkerEvent, WorkerHost, WorkerInbox};
 
-const PRELUDE: &str = include_str!("prelude.js");
-const CSSOM: &str = include_str!("cssom.js");
-const ANIMATIONS: &str = include_str!("animations.js");
 /// Scripts that take longer than this (parse, compile and run) are logged at info.
 const SLOW_SCRIPT: Duration = Duration::from_millis(100);
 /// How long the events of databases may go on before others get their turn.
@@ -195,21 +195,8 @@ impl Runtime {
     pub fn with_media(doc: Document, url: Url, media: oxide_css::media::MediaContext) -> Self {
         natives::install(doc, url, (media.width, media.height));
         natives::with(|st| st.prefers = media);
-        let mut engine = Engine::new(Options { loader: Some(Rc::new(modules::Current)), ..Options::default() });
-        // Structured clone and MessagePorts are shared with workers (worker.rs).
-        let scripts = &[
-            (worker::SHARED, "shared.js"),
-            (worker::MESSAGING, "messaging.js"),
-            (worker::NET, "net.js"),
-            (worker::IDB, "idb.js"),
-            (worker::CACHES, "caches.js"),
-            (CSSOM, "cssom.js"),
-            (ANIMATIONS, "animations.js"),
-            (forms::FORMS, "forms.js"),
-            (permits::PERMITS, "permits.js"),
-            (PRELUDE, "prelude.js"),
-        ];
-        if let Err(e) = engine.set_up(Setup { object: "__oxide", natives: natives::natives(), scripts }) {
+        let mut engine = Engine::new(Options { kind: Some(Kind::Page), loader: Some(Rc::new(modules::Current)), ..Options::default() });
+        if let Err(e) = engine.set_up() {
             // A bug in Oxide, not in the page.
             panic!("the web APIs failed: {e}");
         }
@@ -372,12 +359,21 @@ impl Runtime {
 
     /// Runs a classic script; errors are reported to the console, never propagated.
     pub fn run_script(&mut self, node: Option<NodeId>, source: &str, name: &str) {
+        self.run_classic(node, source, None, name);
+    }
+
+    /// [`Runtime::run_script`] with what was kept of it.
+    pub fn run_source(&mut self, node: Option<NodeId>, source: &Source, name: &str) {
+        self.run_classic(node, &source.text, source.code.as_ref().map(|c| &c.0[..]), name);
+    }
+
+    fn run_classic(&mut self, node: Option<NodeId>, source: &str, code: Option<&[u8]>, name: &str) {
         let id = Value::from(node.map(|n| n.0));
         self.call_global("__oxide_setCurrentScript", &[id]);
         if let Some(n) = node {
             natives::with(|st| st.mark_script_started(n));
         }
-        if let Err(e) = self.eval_timed(source, name) {
+        if let Err(e) = self.eval_timed(source, code, name) {
             self.report(&format!("Uncaught {e} ({name})"));
         }
         self.call_global("__oxide_setCurrentScript", &[Value::Null]);
@@ -386,12 +382,12 @@ impl Runtime {
 
     /// Parses, compiles and runs a classic script, logging how long each step took (at
     /// info for scripts slow enough to matter, else debug).
-    fn eval_timed(&mut self, source: &str, name: &str) -> Result<(), String> {
+    fn eval_timed(&mut self, source: &str, code: Option<&[u8]>, name: &str) -> Result<(), String> {
         let t = Instant::now();
         // Parsing and compiling a big bundle takes seconds but always ends: the page counts
         // as alive meanwhile. (Running it doesn't: that's where loops are.)
         self.progress.compiling.store(true, Ordering::Relaxed);
-        let compiled = self.engine.compile(source, name);
+        let compiled = self.engine.compile(source, code, name);
         self.progress.compiling.store(false, Ordering::Relaxed);
         let script = compiled.inspect_err(|e| {
             tracing::debug!(script = name, error = %e, starts = %source.chars().take(120).collect::<String>(), "script doesn't parse");
@@ -402,9 +398,9 @@ impl Runtime {
         let ms = |d: Duration| (d.as_secs_f64() * 1000.0).round() as u64;
         let (kb, compile, run) = (source.len() / 1024, ms(compiled), ms(total - compiled));
         if total >= SLOW_SCRIPT {
-            tracing::info!(script = name, kb, compile_ms = compile, run_ms = run, "slow script");
+            tracing::info!(script = name, kb, kept = code.is_some(), compile_ms = compile, run_ms = run, "slow script");
         } else {
-            tracing::debug!(script = name, kb, compile_ms = compile, run_ms = run, "script");
+            tracing::debug!(script = name, kb, kept = code.is_some(), compile_ms = compile, run_ms = run, "script");
         }
         result
     }
@@ -501,10 +497,10 @@ impl Runtime {
     }
 
     /// Executes a dynamically inserted `<script src>` (or fires its `error` event).
-    pub fn run_loaded_script(&mut self, node: NodeId, source: Result<String, String>, url: &str) {
+    pub fn run_loaded_script(&mut self, node: NodeId, source: Result<Source, String>, url: &str) {
         match source {
             Ok(src) => {
-                self.run_script(Some(node), &src, url);
+                self.run_source(Some(node), &src, url);
                 self.fire(node, "load");
             }
             Err(e) => {
@@ -518,19 +514,19 @@ impl Runtime {
     /// source fetched with the page, inline ones with `url` `None`. Parser-inserted
     /// modules run in document order; [`Runtime::modules_pending`] says whether some
     /// still wait for their imports (`DOMContentLoaded` waits for them).
-    pub fn run_module(&mut self, node: Option<NodeId>, url: Option<&str>, source: Result<String, String>) {
+    pub fn run_module(&mut self, node: Option<NodeId>, url: Option<&str>, source: Result<Source, String>) {
         if let Some(n) = node {
             natives::with(|st| st.mark_script_started(n));
         }
         match url {
             Some(u) => self.modules().add_external(node, u, Some(source), true, &mut self.engine),
-            None => self.modules().add_inline(node, source.as_deref().unwrap_or_default(), true, &mut self.engine),
+            None => self.modules().add_inline(node, source.as_ref().map_or("", |s| &s.text), true, &mut self.engine),
         }
         self.drive_modules();
     }
 
     /// The host's answer to a [`HostRequest::LoadModule`].
-    pub fn module_loaded(&mut self, url: &str, source: Result<String, String>) {
+    pub fn module_loaded(&mut self, url: &str, source: Result<Source, String>) {
         self.modules().arrived(url, source, &mut self.engine);
         self.drive_modules();
     }
@@ -779,7 +775,7 @@ impl Runtime {
                 match s {
                     natives::InsertedScript::Blob { node, url } => {
                         let source = match self.engine.call("__oxide_blobText", &[Value::from(url.as_str())]) {
-                            Ok(Value::Str(s)) => Ok(s),
+                            Ok(Value::Str(s)) => Ok(s.into()),
                             _ => Err("no such object".to_string()),
                         };
                         self.run_loaded_script(node, source, &url);
@@ -888,6 +884,7 @@ impl Runtime {
         natives::with(|st| {
             let nodes = st.nodes_in(revision);
             let sizes = geometry.containers.iter().copied().collect();
+            st.measuring.fonts_are(&geometry.fonts);
             st.laid = geometry::Laid::new(geometry, page, nodes);
             st.pictures_laid = st.pictures_laid.max(pictures);
             st.image_came.take_if(|i| i.1 <= pictures);

@@ -82,6 +82,11 @@ pub fn could_match(list: &MediaList, ctx: &MediaContext) -> bool {
     sizes.iter().any(|&(width, height)| list.matches(&MediaContext { width, height, ..*ctx }))
 }
 
+/// Whether what has this `media` attribute counts now.
+pub fn applies(media: Option<&str>, ctx: &MediaContext) -> bool {
+    media.is_none_or(|m| MediaList::parse(&parse_values(m)).matches(ctx))
+}
+
 /// An element's `media` attribute as conditions (`None`: it can never match).
 fn media_conditions(media: Option<&str>, ctx: &MediaContext) -> Option<Vec<MediaList>> {
     match media.map(|m| MediaList::parse(&parse_values(m))) {

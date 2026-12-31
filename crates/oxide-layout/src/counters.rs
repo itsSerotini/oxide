@@ -206,7 +206,7 @@ mod tests {
         let doc = oxide_html::parse(html);
         let styles = compute_styles(&doc, &[&parse_stylesheet(css)], &StyleContext::default());
         let mut out = Vec::new();
-        walk(&build(&doc, &styles, &FormState::default(), &|_| None).unwrap(), &mut out);
+        walk(&build(&doc, &styles, &FormState::default(), &|_| None, &mut Default::default()).unwrap(), &mut out);
         out
     }
 

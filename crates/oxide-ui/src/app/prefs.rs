@@ -242,6 +242,8 @@ pub(super) fn policy(s: &Settings, private: bool) -> Policy {
     }
     Policy {
         https: https(s.get("privacy.https")),
+        no_http3: !s.bool("privacy.http3"),
+        nothing_ahead: !s.bool("privacy.ahead"),
         cookies: cookies(s.get("privacy.cookies")),
         autoplay: autoplay(s.get("privacy.autoplay")),
         notifications: if private { Permit::Block } else { permit(s.get("privacy.notifications")) },

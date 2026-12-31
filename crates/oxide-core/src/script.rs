@@ -27,9 +27,10 @@ use oxide_css::container::Sizes;
 use oxide_css::sheets::{SheetPart, same_sheets};
 use oxide_css::{Restyler, StyleContext, Styles, Stylesheet};
 use oxide_html::NodeId;
-use oxide_js::{FetchHead, FetchResponse, LogLevel};
+use oxide_js::{FetchHead, FetchResponse, LogLevel, Source};
 pub use oxide_js::{FieldRow, KeyInput, MessageTarget, Modifiers, WindowAsk};
 pub use oxide_js::{MAX_CLIP, Notice, NoticeEvent, Permit, Power, SiteAsk, SiteSaid, is_secure};
+use oxide_net::preflight::{Allowed, Asked};
 use oxide_net::upload::Upload;
 use oxide_net::{Asker, CacheUse, Destination, Download, NetClient, Request};
 use url::Url;
@@ -46,7 +47,7 @@ use crate::ipc::{
 pub use crate::ipc::{Hidden, HostMsg, PointerAsk};
 use crate::loader::{LoadEvent, Waker};
 use crate::origin::Principal;
-use crate::page::{Page, fetch_script_text};
+use crate::page::{Page, fetch_script, fetch_script_text};
 use crate::renderer::{Link, run_page};
 use crate::sandbox::Job;
 use crate::watchdog::{WatchAction, Watchdog, WatchdogConfig};
@@ -703,6 +704,8 @@ impl Broker {
             self.publish_motion();
         }
         self.draw_svgs(&p);
+        // (Or the page as loaded, its document, styles and scripts, stays as long as this runs.)
+        drop(p);
         let start = Instant::now();
         loop {
             // Wake up at least every watchdog tick, messages or not, and more often while
@@ -1299,7 +1302,7 @@ impl Broker {
                     (self.net.clone(), self.to_page.clone(), self.page.principal.url().clone(), self.page.asker.clone());
                 self.request(held, async move {
                     let r = match Url::parse(&url) {
-                        Ok(u) => fetch_script_text(&net, u, &page, &asker).await,
+                        Ok(u) => fetch_script(&net, u, &page, &asker).await,
                         Err(e) => Err(e.to_string()),
                     };
                     tx.send(ToPage::Host(HostMsg::ScriptLoaded(node, url, r)));
@@ -1741,20 +1744,34 @@ const MAX_WHOLE: usize = 32 << 20;
 /// (`importScripts`), or a module. `main`: the one it begins with, which has the page's origin
 /// from then on. So it is of that origin, however often the server sends one elsewhere.
 async fn fetch_worker_script(net: &NetClient, url: &Url, module: bool, main: bool, page: &Url, asker: &Asker) -> Result<String, String> {
-    match (main, module) {
+    let fetched = match (main, module) {
         (true, _) => fetch_checked(net, url, "same-origin", page, asker).await,
-        (false, true) => fetch_module(net, url, page, asker).await,
+        (false, true) => fetch_checked(net, url, "cors", page, asker).await,
         (false, false) => fetch_script_text(net, url.clone(), page, asker).await,
-    }
+    };
+    fetched.map(|(text, _)| text)
 }
 
 /// Fetches a module script the way browsers do: in CORS mode (cookies only for the
 /// page's own origin), and only if it's served as JavaScript.
-pub(crate) async fn fetch_module(net: &NetClient, url: &Url, page: &Url, asker: &Asker) -> Result<String, String> {
-    fetch_checked(net, url, "cors", page, asker).await
+pub(crate) async fn fetch_module(net: &NetClient, url: &Url, page: &Url, asker: &Asker) -> Result<Source, String> {
+    let (text, cached) = fetch_checked(net, url, "cors", page, asker).await?;
+    Ok(crate::code::with_code(net, &asker.top, text, true, cached).await)
 }
 
-async fn fetch_checked(net: &NetClient, url: &Url, mode: &str, page: &Url, asker: &Asker) -> Result<String, String> {
+/// The request [`fetch_module`] begins with.
+pub(crate) fn module_request(url: Url, page: &Url, asker: &Asker) -> Request {
+    let same_origin = url.origin() == page.origin();
+    let mut r = Request::subresource(url, Destination::Script, asker);
+    (r.follow, r.credentials) = (false, same_origin);
+    if !same_origin {
+        r.browser_headers.push(("origin".into(), page.origin().ascii_serialization()));
+    }
+    r
+}
+
+/// The text, and whether the cache has it.
+async fn fetch_checked(net: &NetClient, url: &Url, mode: &str, page: &Url, asker: &Asker) -> Result<(String, bool), String> {
     let req = FetchRequest {
         url: url.to_string(),
         method: "GET".into(),
@@ -1765,7 +1782,7 @@ async fn fetch_checked(net: &NetClient, url: &Url, mode: &str, page: &Url, asker
         redirect: "follow".into(),
         cache: "default".into(),
     };
-    let r = js_fetch(net, req, None, Destination::Script, page, asker).await?;
+    let (r, cached) = js_fetch(net, req, None, Destination::Script, page, asker).await?;
     if !(200..300).contains(&r.status) {
         return Err(format!("HTTP {}", r.status));
     }
@@ -1774,7 +1791,7 @@ async fn fetch_checked(net: &NetClient, url: &Url, mode: &str, page: &Url, asker
     if !is_javascript_mime(&essence) {
         return Err(format!("refused to run a script served as \"{essence}\" (it must be JavaScript)"));
     }
-    Ok(String::from_utf8_lossy(&r.body).into_owned())
+    Ok((String::from_utf8_lossy(&r.body).into_owned(), cached))
 }
 
 /// JavaScript MIME type essences (MIME Sniffing §4.6).
@@ -1833,6 +1850,7 @@ fn cors_allows(r: &oxide_net::Response, origin: &str, credentials: bool) -> bool
 /// - `no-cors` requests get an opaque response (status 0, no body or headers).
 ///
 /// `what`: a script, or anything else the page fetches.
+/// A response, and whether the cache has it.
 async fn js_fetch(
     net: &NetClient,
     req: JsFetch,
@@ -1840,8 +1858,9 @@ async fn js_fetch(
     what: Destination,
     page: &Url,
     asker: &Asker,
-) -> Result<FetchResponse, String> {
+) -> Result<(FetchResponse, bool), String> {
     let (FetchHead { status, status_text, url, headers }, body) = js_open(net, req, body, what, page, asker).await?;
+    let kept = matches!(&body, Body::Net(d) if d.head.kept);
     let body = match body {
         Body::Whole(b) => b,
         Body::Net(mut d) => {
@@ -1855,7 +1874,7 @@ async fn js_fetch(
             all
         }
     };
-    Ok(FetchResponse { status, status_text, url, body, headers })
+    Ok((FetchResponse { status, status_text, url, body, headers }, kept))
 }
 
 /// Where the body of a response comes from.
@@ -1918,12 +1937,14 @@ pub(crate) async fn js_open(
         let simple = matches!(method.as_str(), "GET" | "HEAD" | "POST") && req.headers.iter().all(|(k, v)| cors_safelisted(k, v));
 
         // CORS preflight for non-simple cross-origin requests.
-        if !same_origin && !opaque && !simple {
+        let unsafe_headers: Vec<String> =
+            req.headers.iter().filter(|(k, v)| !cors_safelisted(k, v)).map(|(k, _)| k.to_ascii_lowercase()).collect();
+        let asked = Asked { top: asker.top.origin().ascii_serialization(), origin: origin.clone(), url: url.to_string(), credentials };
+        let covers = |a: &Allowed| a.covers(method.as_str(), &unsafe_headers, credentials);
+        if !same_origin && !opaque && !simple && !net.preflight(&asked).is_some_and(|a| covers(&a)) {
             let mut pre = Request::subresource(url.clone(), what, asker).with_body(oxide_net::Method::OPTIONS, None, None);
             pre.follow = false;
             pre.credentials = false;
-            let unsafe_headers: Vec<String> =
-                req.headers.iter().filter(|(k, v)| !cors_safelisted(k, v)).map(|(k, _)| k.to_ascii_lowercase()).collect();
             pre.browser_headers.push(("origin".into(), origin.clone()));
             pre.browser_headers.push(("access-control-request-method".into(), method.to_string()));
             if !unsafe_headers.is_empty() {
@@ -1936,16 +1957,14 @@ pub(crate) async fn js_open(
             let list = |name: &str| -> Vec<String> {
                 header(&r, name).unwrap_or("").split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect()
             };
-            let methods = list("access-control-allow-methods");
-            let allowed_headers = list("access-control-allow-headers");
-            let wildcard = !credentials;
-            let method_ok = matches!(method.as_str(), "GET" | "HEAD" | "POST")
-                || methods.iter().any(|m| m.eq_ignore_ascii_case(method.as_str()))
-                || (wildcard && methods.iter().any(|m| m == "*"));
-            let headers_ok =
-                unsafe_headers.iter().all(|h| allowed_headers.contains(h) || (wildcard && allowed_headers.iter().any(|a| a == "*")));
-            if !r.status.is_success() || !cors_allows(&r, &origin, credentials) || !method_ok || !headers_ok {
+            let allowed = Allowed { methods: list("access-control-allow-methods"), headers: list("access-control-allow-headers") };
+            if !r.status.is_success() || !cors_allows(&r, &origin, credentials) || !covers(&allowed) {
+                net.forget_preflight(&asked);
                 return Err(format!("CORS preflight for {url} was not approved"));
+            }
+            // (Many have the origin `null`.)
+            if origin != "null" {
+                net.keep_preflight(asked.clone(), allowed, header(&r, "access-control-max-age"));
             }
         }
 
@@ -1967,6 +1986,8 @@ pub(crate) async fn js_open(
         let r = &d.head;
         // What another origin answers is only for pages it lets in, redirects too.
         if !same_origin && !opaque && !cors_allows(r, &origin, credentials) {
+            // The server may have changed its mind about more than this.
+            net.forget_preflight(&asked);
             return Err(format!("CORS: {url} did not allow access from {origin}"));
         }
         let moved = matches!(r.status.as_u16(), 301 | 302 | 303 | 307 | 308);
@@ -2055,7 +2076,7 @@ pub(crate) async fn fetch_cors_image(
         redirect: "follow".into(),
         cache: "default".into(),
     };
-    let r = js_fetch(net, req, None, Destination::Image, page, asker).await?;
+    let (r, _) = js_fetch(net, req, None, Destination::Image, page, asker).await?;
     if !(200..300).contains(&r.status) {
         return Err(format!("HTTP {}", r.status));
     }
@@ -2738,6 +2759,11 @@ mod hostile_tests {
         let other = server(move |head| {
             heard.lock().unwrap().push(head.to_ascii_lowercase());
             match head {
+                h if h.contains("?") => {
+                    let age = if h.contains("?long") { 600 } else { 0 };
+                    let says = format!("access-control-allow-headers: X-One\r\naccess-control-max-age: {age}\r\n");
+                    reply("200 OK", &format!("access-control-allow-origin: *\r\n{says}"), "shared")
+                }
                 h if h.contains(" /open") => reply("200 OK", "access-control-allow-origin: *\r\n", "shared"),
                 _ => reply("200 OK", "", "private"),
             }
@@ -2745,6 +2771,8 @@ mod hostile_tests {
         let own = server(move |head| {
             let to = |path: &str| reply("302 Found", &format!("location: http://127.0.0.1:{other}{path}\r\n"), "");
             match head.split(' ').nth(1).unwrap_or("") {
+                "/open?long" => to("/open?long"),
+                "/open?never" => to("/open?never"),
                 "/open" => to("/open"),
                 "/private" => to("/private"),
                 "/same" => reply("302 Found", "location: /end\r\n", ""),
@@ -2767,7 +2795,7 @@ mod hostile_tests {
                 cache: "default".into(),
             };
             rt.block_on(js_fetch(&net, req, None, Destination::Fetch, &page, &Asker::page(&page)))
-                .map(|r| String::from_utf8(r.body).unwrap())
+                .map(|(r, _)| String::from_utf8(r.body).unwrap())
         };
         assert_eq!(get("/same", Vec::new()).as_deref(), Ok("own"));
         assert_eq!(get("/open", Vec::new()).as_deref(), Ok("shared"));
@@ -2781,6 +2809,18 @@ mod hostile_tests {
         {
             let seen = seen.lock().unwrap();
             assert!(seen.len() == 1 && seen[0].starts_with("options") && !seen[0].contains("x-secret: 1"), "{seen:?}");
+        }
+        // One that may be sent is asked about once for as long as the server says.
+        for (path, asks) in [("/open?long", 1), ("/open?never", 2)] {
+            seen.lock().unwrap().clear();
+            for _ in 0..2 {
+                assert_eq!(get(path, vec![("x-one".into(), "1".into())]).as_deref(), Ok("shared"));
+            }
+            let options = seen.lock().unwrap().iter().filter(|h| h.starts_with("options")).count();
+            assert_eq!((options, seen.lock().unwrap().len()), (asks, asks + 2), "{path}");
+            // Another header is another question.
+            assert!(get(path, vec![("x-two".into(), "1".into())]).is_err());
+            net.clear_cache();
         }
         // Nor does one that the page may not read the answer of have them.
         seen.lock().unwrap().clear();
@@ -2797,7 +2837,7 @@ mod hostile_tests {
             };
             rt.block_on(js_fetch(&net, req, None, Destination::Fetch, &page, &Asker::page(&page)))
         };
-        assert!(ask("no-cors", "default").is_ok_and(|r| r.body.is_empty()));
+        assert!(ask("no-cors", "default").is_ok_and(|(r, _)| r.body.is_empty()));
         {
             let seen = seen.lock().unwrap();
             assert!(seen.len() == 1 && !seen[0].contains("x-secret") && seen[0].contains("accept-language: de"), "{seen:?}");

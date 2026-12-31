@@ -10,8 +10,6 @@ use crate::Runtime;
 use crate::engine::{Call, Native, Result, Value};
 use crate::natives::{HostRequest, with};
 
-pub(crate) const PERMITS: &str = include_str!("permits.js");
-
 /// The longest text that goes to or from the clipboard.
 pub const MAX_CLIP: usize = 16 << 20;
 /// The longest title and text of a notification, in characters.

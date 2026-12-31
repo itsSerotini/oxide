@@ -816,6 +816,11 @@ impl Shell {
                     self.browser.duplicate(id);
                 }
             }
+            Command::SleepTab => {
+                if let Some(id) = active {
+                    self.browser.put_to_sleep(id);
+                }
+            }
             Command::NextTab | Command::PrevTab => {
                 let ws = self.browser.workspace();
                 // (Not into folded groups.)

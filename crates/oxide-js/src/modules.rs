@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use oxide_html::{Document, NodeId};
 use url::Url;
 
+use crate::Source;
 use crate::engine::{Cx, Engine, Import, Loader, Module};
 use crate::natives::{self, HostRequest};
 
@@ -85,7 +86,7 @@ impl Modules {
         &self,
         node: Option<NodeId>,
         url: &str,
-        source: Option<Result<String, String>>,
+        source: Option<Result<Source, String>>,
         ordered: bool,
         engine: &mut Engine,
     ) {
@@ -101,7 +102,7 @@ impl Modules {
         if let Some(src) = source
             && !matches!(self.inner.borrow().map.get(&key), Some(Entry::Ready(_) | Entry::Failed(_)))
         {
-            let _ = self.insert(&key, src, |src, url| engine.compile_module(src, url));
+            let _ = self.insert(&key, src, |src, url| engine.compile_module(&src.text, src.code.as_ref().map(|c| &c.0[..]), url));
         }
         let root = Root { import: None, node, url: Some(key), module: None, ordered, events: true, state: RootState::Loading };
         self.inner.borrow_mut().roots.push(root);
@@ -110,7 +111,7 @@ impl Modules {
     /// Adds an inline root. Its `import.meta.url` and base URL are the document's.
     pub fn add_inline(&self, node: Option<NodeId>, source: &str, ordered: bool, engine: &mut Engine) {
         let base = natives::with(|st| st.base().to_string());
-        let (module, state) = match engine.compile_module(source, &base) {
+        let (module, state) = match engine.compile_module(source, None, &base) {
             Ok(m) => (Some(m), RootState::Loading),
             Err(e) => (None, RootState::Failed(format!("{e} (inline module)"))),
         };
@@ -118,11 +119,11 @@ impl Modules {
     }
 
     /// The host answered a [`HostRequest::LoadModule`].
-    pub fn arrived(&self, url: &str, source: Result<String, String>, engine: &mut Engine) {
+    pub fn arrived(&self, url: &str, source: Result<Source, String>, engine: &mut Engine) {
         let Ok(key) = Url::parse(url).map(|u| u.to_string()) else { return };
         // Only answers to our requests.
         if matches!(self.inner.borrow().map.get(&key), Some(Entry::Fetching)) {
-            let _ = self.insert(&key, source, |src, url| engine.compile_module(src, url));
+            let _ = self.insert(&key, source, |src, url| engine.compile_module(&src.text, src.code.as_ref().map(|c| &c.0[..]), url));
         }
     }
 
@@ -130,8 +131,8 @@ impl Modules {
     fn insert(
         &self,
         key: &str,
-        source: Result<String, String>,
-        compile: impl FnOnce(&str, &str) -> Result<Module, String>,
+        source: Result<Source, String>,
+        compile: impl FnOnce(&Source, &str) -> Result<Module, String>,
     ) -> Result<Module, String> {
         let entry = match source {
             Ok(src) => match compile(&src, key) {

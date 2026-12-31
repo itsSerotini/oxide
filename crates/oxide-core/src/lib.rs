@@ -5,10 +5,12 @@
 //! [`loader::LoadEvent`]s come back through [`Browser::apply_load_event`]. In Phase 5 the
 //! loader moves into sandboxed renderer processes behind IPC.
 
+mod ahead;
 pub mod arrange;
 mod asks;
 pub mod bookmark_file;
 pub mod bookmarks;
+pub mod code;
 pub mod default_browser;
 pub mod devtools;
 pub mod downloads;
@@ -180,6 +182,12 @@ pub struct Tab {
 }
 
 impl Tab {
+    /// Its page goes; where it was stays.
+    fn fall_asleep(&mut self) {
+        self.hibernated = true;
+        self.load = LoadState::Unloaded;
+    }
+
     pub fn url(&self) -> &str {
         &self.history[self.cursor]
     }
@@ -1158,11 +1166,54 @@ impl Browser {
                 && !t.is_internal()
                 && self.sleep_after.is_some_and(|after| now.saturating_duration_since(t.last_active) > after)
             {
-                t.hibernated = true;
-                t.load = LoadState::Unloaded;
+                t.fall_asleep();
             }
         }
         self.is_loading()
+    }
+
+    /// Whether [`Browser::put_to_sleep`] would do anything: its page is there, and there is
+    /// something else to look at if it is in front.
+    pub fn can_sleep(&self, id: TabId) -> bool {
+        self.tab(id).is_some_and(|t| !t.hibernated && !t.is_internal()) && (!self.is_shown(id) || self.used_before(id).is_some())
+    }
+
+    /// Lets a tab sleep at once, because the user says so (it may play sound). One in front
+    /// makes way for the tab used before it.
+    pub fn put_to_sleep(&mut self, id: TabId) {
+        if !self.can_sleep(id) {
+            return;
+        }
+        if self.is_shown(id) {
+            let before = self.used_before(id);
+            let ws = self.workspace_mut();
+            let both = ws.split.take().is_some();
+            // (The other half of a split is in front then.)
+            if let Some(next) = before.filter(|_| !both || ws.active == Some(id)) {
+                self.activate(next);
+            }
+        }
+        self.pending.retain(|r| r.tab != id);
+        if let Some(t) = self.tab_mut(id) {
+            t.fall_asleep();
+        }
+    }
+
+    fn is_shown(&self, id: TabId) -> bool {
+        let ws = self.workspace();
+        ws.active == Some(id) || ws.split == Some(id)
+    }
+
+    /// The tab to look at instead of this one: the other half of a split, or else the one
+    /// used last, sooner one that is awake.
+    fn used_before(&self, id: TabId) -> Option<TabId> {
+        let ws = self.workspace();
+        if let Some(other) = [ws.active, ws.split].into_iter().flatten().find(|o| *o != id)
+            && ws.split.is_some()
+        {
+            return Some(other);
+        }
+        ws.tabs.iter().filter(|t| t.id != id).max_by_key(|t| (!t.hibernated, t.last_active)).map(|t| t.id)
     }
 }
 
@@ -1250,6 +1301,39 @@ mod tests {
         b.activate(other);
         b.tick(later);
         assert!(!b.tab(front).unwrap().hibernated);
+    }
+
+    #[test]
+    fn a_tab_is_put_to_sleep_by_hand() {
+        let mut b = Browser::with_demo_session();
+        let ids: Vec<TabId> = b.workspace().tabs.iter().skip(1).map(|t| t.id).collect();
+        for &t in &ids[..3] {
+            b.activate(t);
+        }
+        b.take_load_requests();
+        // One behind: nothing else changes.
+        b.tab_mut(ids[0]).unwrap().audible = true;
+        b.put_to_sleep(ids[0]);
+        assert!(b.tab(ids[0]).unwrap().hibernated && !b.can_sleep(ids[0]));
+        assert_eq!(b.workspace().active, Some(ids[2]));
+        // The one in front makes way for one that is awake.
+        b.put_to_sleep(ids[2]);
+        assert!(b.tab(ids[2]).unwrap().hibernated);
+        let front = b.workspace().active.unwrap();
+        assert!(front != ids[2] && !b.tab(front).unwrap().hibernated);
+        // It wakes when it is looked at.
+        b.activate(ids[2]);
+        assert!(!b.tab(ids[2]).unwrap().hibernated);
+        assert!(b.take_load_requests().iter().any(|r| r.tab == ids[2]));
+        // Half of a split leaves the other half.
+        b.workspace_mut().split = Some(ids[1]);
+        b.put_to_sleep(ids[2]);
+        assert_eq!((b.workspace().active, b.workspace().split), (Some(ids[1]), None));
+        // Alone there is nothing to look at instead, and the browser's own pages stay.
+        b.workspace_mut().tabs.retain(|t| t.id == ids[1]);
+        assert!(!b.can_sleep(ids[1]));
+        let own = b.open_tab("oxide://settings");
+        assert!(!b.can_sleep(own) && b.can_sleep(ids[1]));
     }
 
     #[test]

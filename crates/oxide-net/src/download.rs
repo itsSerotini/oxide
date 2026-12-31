@@ -7,10 +7,11 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::header;
 use http_body_util::BodyExt;
-use hyper::body::Incoming;
 
 use crate::NetError;
 use crate::client::{NetObserver, NetRecord, Response};
+use crate::http3::Answer;
+use crate::zstd::Zstd;
 
 /// How long a server may send nothing.
 const STALL: Duration = Duration::from_secs(60);
@@ -92,7 +93,7 @@ impl Drop for Report {
 }
 
 enum Source {
-    Net(Box<Incoming>),
+    Net(Answer),
     /// From the cache.
     Whole(Bytes),
     End,
@@ -106,6 +107,7 @@ enum Coding {
     /// `deflate`, until its first bytes tell which of the two it is.
     Deflate(Vec<u8>),
     Brotli(Box<brotli_decompressor::DecompressorWriter<Sink>>),
+    Zstd(Box<Zstd<Sink>>),
 }
 
 impl Coding {
@@ -114,6 +116,7 @@ impl Coding {
             "gzip" | "x-gzip" => Coding::Gzip(Box::new(flate2::write::MultiGzDecoder::new(Sink::default()))),
             "deflate" => Coding::Deflate(Vec::new()),
             "br" => Coding::Brotli(Box::new(brotli_decompressor::DecompressorWriter::new(Sink::default(), 64 << 10))),
+            "zstd" => Coding::Zstd(Box::new(Zstd::new(Sink::default()))),
             _ => return None,
         })
     }
@@ -148,6 +151,10 @@ impl Coding {
                 d.write_all(b)?;
                 std::mem::take(&mut d.get_mut().0)
             }
+            Coding::Zstd(d) => {
+                d.push(b)?;
+                std::mem::take(&mut d.to.0)
+            }
             Coding::Deflate(_) => Vec::new(),
         })
     }
@@ -165,6 +172,7 @@ impl Coding {
                 d.close()?;
                 Ok(std::mem::take(&mut d.get_mut().0))
             }
+            Coding::Zstd(d) => d.finish().map(|()| d.to.0),
             Coding::Deflate(first) if first.is_empty() => Ok(first),
             Coding::Deflate(_) => Err(std::io::ErrorKind::UnexpectedEof.into()),
         }
@@ -176,7 +184,7 @@ fn is_bomb(got: u64, made: u64) -> bool {
 }
 
 impl Download {
-    pub(crate) fn live(mut head: Response, body: Incoming) -> Self {
+    pub(crate) fn live(mut head: Response, body: Answer) -> Self {
         let get = |h: &header::HeaderName| head.headers.get(h).and_then(|v| v.to_str().ok()).map(str::to_ascii_lowercase);
         let announced = get(&header::CONTENT_LENGTH).and_then(|v| v.trim().parse().ok());
         let encoding = get(&header::CONTENT_ENCODING).unwrap_or_default();
@@ -194,13 +202,13 @@ impl Download {
         Self { announced, codings, ..Self::whole(head) }.over(body)
     }
 
-    fn over(mut self, body: Incoming) -> Self {
-        self.source = Source::Net(Box::new(body));
+    fn over(mut self, body: Answer) -> Self {
+        self.source = Source::Net(body);
         self
     }
 
     /// What a page fetches, which gets it without its codings.
-    pub(crate) fn in_parts(mut head: Response, body: Incoming, keep: Option<Keep>) -> Self {
+    pub(crate) fn in_parts(mut head: Response, body: Answer, keep: Option<Keep>) -> Self {
         let all = head.headers.get_all(header::CONTENT_ENCODING).iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join(",");
         let names: Vec<&str> = all.split(',').map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("identity")).collect();
         let codings: Vec<Coding> =
@@ -316,7 +324,7 @@ impl Download {
                 }
                 Source::Net(body) => match tokio::time::timeout(self.stall, body.frame()).await {
                     Err(_) => return Err(NetError::Timeout),
-                    Ok(Some(Err(e))) => return Err(NetError::Http(e.to_string())),
+                    Ok(Some(Err(e))) => return Err(e),
                     Ok(Some(Ok(frame))) => match frame.into_data() {
                         Ok(d) => d,
                         Err(_) => continue,
@@ -366,6 +374,11 @@ mod tests {
         let r = twice.chunks(STEP).try_for_each(|c| b.push(&a.push(c)?).map(|out| assert!(out.len() <= MAX_STEP)));
         assert!(r.is_err());
         // Compressed once, each step passes: 10 MB for 10 GB. All of it together doesn't.
+        // The same for blocks of 128 KB that take four bytes.
+        let mut many = vec![0x28, 0xb5, 0x2f, 0xfd, 0, 13 << 3];
+        (0..1000).for_each(|_| many.extend([2, 0, 16, 0]));
+        assert!(Coding::of("zstd").unwrap().push(&many).is_err());
+        assert_eq!(Coding::of("zstd").unwrap().push(&many[..6 + 4 * 100]).unwrap().len(), (100 << 17) - (8 << 20));
         assert!(is_bomb(10 << 20, 10 << 30));
         assert!(!is_bomb(1 << 20, 1 << 30) && !is_bomb(100 << 20, 5 << 30) && !is_bomb(u64::MAX, u64::MAX));
     }

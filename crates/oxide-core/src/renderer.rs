@@ -431,7 +431,7 @@ impl Renderer {
         for s in scripts.iter().filter(|s| !s.module) {
             self.rt.mark_script(s.node);
             match &s.source {
-                Ok(src) => self.rt.run_script(Some(s.node), src, &s.name),
+                Ok(src) => self.rt.run_source(Some(s.node), src, &s.name),
                 Err(e) => link.send(FromPage::Log(oxide_js::LogLevel::Warn, format!("script {} failed to load: {e}", s.name))),
             }
             self.service(no);

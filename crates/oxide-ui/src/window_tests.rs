@@ -728,6 +728,9 @@ mod arranging {
             w.choose("Duplicate Tab");
             assert_eq!(list(&w).len(), n + 1);
             open(&mut w);
+            w.choose("Put to Sleep");
+            assert!(w.shell.browser.tab(t).unwrap().hibernated && w.shell.browser.workspace().active != Some(t), "{side}");
+            open(&mut w);
             w.choose("Close Other Tabs");
             assert_eq!(list(&w), [(t, None)], "{side}");
             open(&mut w);
@@ -2139,7 +2142,9 @@ fn turning_costs_no_layout() {
     let list = w.shell.layouts[&w.tab].list.clone();
     let shown = |w: &Window| w.scene.layers().iter().flat_map(|l| &l.images).find_map(|(_, d)| Some((d.id, d.turn?.m[1]))).unwrap();
     let before = shown(&w);
-    assert!(w.animates);
+    // (As little as it is, and it never ends: 60 frames a second are enough.)
+    let next = w.wake.expect("another frame is due");
+    assert!(!w.animates && next <= Instant::now() + std::time::Duration::from_millis(17));
     std::thread::sleep(std::time::Duration::from_millis(200));
     w.frame();
     let after = shown(&w);

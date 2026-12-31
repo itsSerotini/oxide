@@ -3,12 +3,15 @@
 //! Handles, scopes and callbacks stay in this file and its submodules. An [`Engine`]'s
 //! isolate is entered only while the engine is used, so several may live on one thread.
 
+mod code;
 mod display;
 mod limits;
 mod memory;
 mod modules;
 mod platform;
 mod realms;
+mod snapshot;
+mod start;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -21,11 +24,13 @@ use std::time::{Duration, Instant};
 use v8::{Global, Local, PinScope};
 
 use super::{Error, Loader, MAX_ITEMS, Native, Options, Result, Value};
+pub use code::{fingerprint as code_fingerprint, precompile};
 use limits::{HEAP_LIMIT, Limits, Stopped};
 pub use memory::Memory;
 pub(crate) use modules::{Import, Module};
-pub(crate) use realms::Setup;
 use realms::{InRealm, PAGE};
+pub(crate) use start::Kind;
+use start::string;
 
 /// V8 keeps the exception a native lets through itself.
 pub(crate) type Pending = ();
@@ -56,7 +61,9 @@ struct Shared {
     /// The global objects in use: the page's, and its same-origin frames'.
     realms: RefCell<HashMap<u32, Global<v8::Context>>>,
     frames: RefCell<HashMap<realms::Key, realms::Frame>>,
-    prepared: RefCell<Rc<realms::Prepared>>,
+    /// Whose global objects these are, and what they start with. (Tests have plain ones.)
+    kind: Option<Kind>,
+    prepared: realms::Prepared,
     /// Bytes outside the heap it was told of ([`Call::held_outside`]).
     outside: std::cell::Cell<i64>,
 }
@@ -104,7 +111,7 @@ impl Engine {
             // SAFETY: an address in this thread's stack; the engine never leaves the thread.
             params = unsafe { params.set_stack_limit(limit) };
         }
-        let mut isolate = v8::Isolate::new(params);
+        let mut isolate = v8::Isolate::new(snapshot::start_from(params));
         let address = isolate_address(&isolate);
         let tasks = platform::queue(address);
         tasks.own();
@@ -120,15 +127,14 @@ impl Engine {
             modules: RefCell::default(),
             realms: RefCell::default(),
             frames: RefCell::default(),
-            prepared: RefCell::default(),
+            kind: o.kind,
+            prepared: Default::default(),
             outside: std::cell::Cell::default(),
         });
         isolate.set_slot(shared.clone());
         let context = {
             v8::scope!(let scope, &mut isolate);
-            let context = v8::Context::new(scope, Default::default());
-            let scope = &mut v8::ContextScope::new(scope, context);
-            realms::hide_shared_memory(scope);
+            let context = realms::context(scope, o.kind, None);
             Global::new(scope, context)
         };
         shared.realms.borrow_mut().insert(PAGE, context);
@@ -203,29 +209,16 @@ impl Engine {
         true
     }
 
-    /// Makes a global object of natives called `object`.
-    pub fn register(&mut self, object: &str, natives: &[(&str, Native, usize)]) {
-        self.enter(|scope| {
-            let obj = register(scope, natives);
-            let global = scope.get_current_context().global(scope);
-            let name = string(scope, object);
-            global.set(scope, name.into(), obj.into());
-        });
-    }
-
-    /// Compiles a classic script. Functions inside it are compiled when first called.
-    pub fn compile(&mut self, src: &str, name: &str) -> Result<Script, String> {
+    /// Compiles a classic script, or takes what was `kept` of that. Functions inside it are
+    /// compiled when first called.
+    pub fn compile(&mut self, src: &str, kept: Option<&[u8]>, name: &str) -> Result<Script, String> {
         let limits = self.shared.limits.clone();
         limits.exempt(|| {
             self.attempt(|scope| {
-                let script = compile(scope, src, name)?;
+                let script = compile(scope, src, kept, name)?;
                 Some(Global::new(scope, script))
             })
         })
-    }
-
-    pub fn run(&mut self, script: &Script) -> Result<(), String> {
-        self.attempt(|scope| Local::new(scope, script).run(scope).map(|_| ()))
     }
 
     /// Runs a script of the page. If it throws, `handler(error, file, line, column)` hears
@@ -258,7 +251,7 @@ impl Engine {
     /// Runs `src` and returns its value as `String()` gives it.
     pub fn eval_to_string(&mut self, src: &str) -> Result<String, String> {
         self.attempt(|scope| {
-            let v = compile(scope, src, "")?.run(scope)?;
+            let v = compile(scope, src, None, "")?.run(scope)?;
             Some(v.to_string(scope)?.to_rust_string_lossy(scope))
         })
     }
@@ -266,7 +259,7 @@ impl Engine {
     /// Runs `src` and returns its value as a console shows it.
     pub fn eval_to_display(&mut self, src: &str) -> Result<String, String> {
         self.attempt(|scope| {
-            let v = compile(scope, src, "")?.run(scope)?;
+            let v = compile(scope, src, None, "")?.run(scope)?;
             Some(display::display(scope, v))
         })
     }
@@ -327,7 +320,7 @@ impl Drop for Engine {
         self.shared.modules.borrow_mut().clear();
         self.shared.frames.borrow_mut().clear();
         self.shared.realms.borrow_mut().clear();
-        self.shared.prepared.take();
+        self.shared.prepared.forget();
         let address = isolate_address(&self.isolate);
         // SAFETY: the fields aren't used again. An `OwnedIsolate` has to be the current
         // one when it's dropped, which also exits it. `limits`, which its callback uses,
@@ -400,27 +393,6 @@ fn error_text<'s>(scope: &mut PinScope<'s, '_>, e: Local<'s, v8::Value>) -> Stri
     }
 }
 
-fn string<'s>(scope: &PinScope<'s, '_>, s: &str) -> Local<'s, v8::String> {
-    // Only a string over V8's limit (about 512 MB) fails.
-    v8::String::new(scope, s).unwrap_or_else(|| v8::String::empty(scope))
-}
-
-fn register<'s>(scope: &mut PinScope<'s, '_>, natives: &[(&str, Native, usize)]) -> Local<'s, v8::Object> {
-    let obj = v8::Object::new(scope);
-    for &(name, f, len) in natives {
-        let data = v8::External::new(scope, f as *mut c_void);
-        let f = v8::Function::builder(native).data(data.into()).length(len as i32);
-        let f = f.constructor_behavior(v8::ConstructorBehavior::Throw).build(scope).expect("a new function");
-        let name = string(scope, name);
-        f.set_name(name);
-        obj.set(scope, name.into(), f.into());
-    }
-    let all = v8::Function::new(scope, all_collection).expect("a new function");
-    let name = string(scope, "allCollection");
-    obj.set(scope, name.into(), all.into());
-    obj
-}
-
 fn global_function<'s>(scope: &mut PinScope<'s, '_>, name: &str) -> Option<Local<'s, v8::Function>> {
     let name = string(scope, name);
     let f = scope.get_current_context().global(scope).get(scope, name.into())?;
@@ -431,10 +403,9 @@ fn origin<'s>(scope: &PinScope<'s, '_>, name: &str, module: bool) -> v8::ScriptO
     v8::ScriptOrigin::new(scope, string(scope, name).into(), 0, 0, false, -1, None, false, false, module, None)
 }
 
-fn compile<'s>(scope: &mut PinScope<'s, '_>, src: &str, name: &str) -> Option<Local<'s, v8::Script>> {
-    let code = v8::String::new(scope, src)?;
+fn compile<'s>(scope: &mut PinScope<'s, '_>, src: &str, kept: Option<&[u8]>, name: &str) -> Option<Local<'s, v8::Script>> {
     let origin = origin(scope, name, false);
-    v8::Script::compile(scope, code, Some(&origin))
+    code::compile_with(scope, src, kept, &origin, |scope, source, how, why| v8::script_compiler::compile(scope, source, how, why))
 }
 
 fn to_js<'s>(scope: &mut PinScope<'s, '_>, v: &Value) -> Local<'s, v8::Value> {
@@ -666,7 +637,7 @@ impl<'s> Call<'_, 's, '_> {
     /// Runs a classic script in the global scope, now.
     pub fn run_script(&mut self, src: &str, name: &str) -> Result<()> {
         let limits = shared(self.scope).limits.clone();
-        let script = limits.exempt(|| compile(self.scope, src, name)).ok_or(Error::Pending(()))?;
+        let script = limits.exempt(|| compile(self.scope, src, None, name)).ok_or(Error::Pending(()))?;
         script.run(self.scope).map(|_| ()).ok_or(Error::Pending(()))
     }
 
