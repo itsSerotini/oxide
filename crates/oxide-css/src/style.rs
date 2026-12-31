@@ -474,6 +474,8 @@ pub fn start_threads() {
 /// Computed values for one element. Lengths are in CSS px; percentages are kept for layout.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
+    /// What few elements set ([`Rare`]); its fields are read and written as ones of this.
+    pub rare: Usual<Rare>,
     /// It took a value from its parent (`inherit`) that isn't inherited by itself.
     pub(crate) inherits_more: bool,
     /// How deep the element is in the tree ([`MAX_DEPTH`]).
@@ -488,11 +490,6 @@ pub struct ComputedStyle {
     pub native: bool,
     /// Its font size is in a unit that doesn't go by fonts: it stays for `monospace`.
     pub(crate) font_absolute: bool,
-    /// The least and the most `width` allows by itself (`min()`, `max()`, `clamp()`).
-    width_limits: (Option<LP>, Option<LP>),
-    /// How many `ch` are in its `width`, `min-width`, `max-width` and `flex-basis`, which have
-    /// half an `em` for each.
-    pub(crate) in_ch: [f32; 4],
     /// The painter moves or fades it (set by [`crate::animate`], not by the cascade).
     pub composited: Option<crate::animate::Composited>,
     pub display: Display,
@@ -522,10 +519,6 @@ pub struct ComputedStyle {
     pub border_color: Sides<ColorValue>,
     /// top-left, top-right, bottom-right, bottom-left
     pub border_radius: [LP; 4],
-    pub outline_width: f32,
-    pub outline_style: BorderStyle,
-    pub outline_color: ColorValue,
-    pub outline_offset: f32,
     pub cursor: Cursor,
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
@@ -539,22 +532,9 @@ pub struct ComputedStyle {
     /// In something `inert`: nothing the pointer can reach, whatever else is said.
     pub inert: bool,
     pub fill: Fill,
-    /// What SVG properties are declared on this very element.
-    pub svg: svg::Declared,
 
     pub color: Rgba,
     pub background_color: ColorValue,
-    /// There are as many layers as images; the first is on top.
-    pub background_image: Layers<Option<crate::paint::ImageSource>>,
-    pub background_size: Layers<BgSize>,
-    /// (x, y) offsets of the image within the box.
-    pub background_position: Layers<(LP, LP)>,
-    /// Across and down.
-    pub background_repeat: Layers<(BgRepeat, BgRepeat)>,
-    /// What the images are placed in, and what cuts them off (and the colour, for the last).
-    pub background_origin: Layers<BgBox>,
-    pub background_clip: Layers<BgBox>,
-    pub background_attachment: Layers<BgAttachment>,
     /// How a picture sits in its box.
     pub object_fit: ObjectFit,
     pub object_position: (LP, LP),
@@ -564,23 +544,10 @@ pub struct ComputedStyle {
     pub zoom: f32,
     /// It is shown dark: its scheme, and what the user wants.
     pub dark: bool,
-    /// `mask-image`: the image's alpha masks the element's background colour.
-    pub mask_image: Option<crate::paint::ImageSource>,
-    pub mask_size: BgSize,
-    pub mask_position: (LP, LP),
-    pub mask_repeat: (BgRepeat, BgRepeat),
     /// `box-shadow` layers, outermost first (empty: none).
     pub box_shadow: Usual<[crate::paint::Shadow]>,
-    /// `transform`; its origin is further down.
-    pub transform: Option<crate::transform::Functions>,
-    /// The `translate`, `rotate` (in degrees) and `scale` properties, applied around
-    /// `transform`.
-    pub translate: Option<(LP, LP)>,
-    pub rotate: Option<f32>,
-    pub scale: Option<(f32, f32)>,
     /// `transition-*` and `animation-*` (not inherited). Shared: most elements have none.
     pub motion: Usual<crate::motion::Motion>,
-    pub transform_origin: (LP, LP),
 
     pub font_family: Arc<Vec<String>>,
     pub font_size: f32,
@@ -620,8 +587,6 @@ pub struct ComputedStyle {
     /// `border-collapse: collapse`.
     /// Where a modal dialog (or its backdrop) is in the top layer; 0 for everything else.
     pub top_layer: u8,
-    /// For a `::backdrop`: whose it is.
-    pub backdrop_of: Option<NodeId>,
     pub border_collapse: bool,
     /// `caption-side: bottom`: a table's caption is below its rows.
     pub caption_bottom: bool,
@@ -640,13 +605,66 @@ pub struct ComputedStyle {
     pub align_content: Alignment,
     pub justify_items: Alignment,
     pub justify_self: Alignment,
+
+    /// `break-inside: avoid`.
+    pub break_inside_avoid: bool,
+    /// `None`: `normal`.
+    pub row_gap: Option<LP>,
+    pub column_gap: Option<LP>,
+
+    pub custom: Arc<CustomProperties>,
+    pub container_type: ContainerType,
+    /// The containers its children can ask about ([`crate::container`]).
+    pub(crate) containers: Option<Arc<Container>>,
+}
+
+/// The fields of a style that few elements set. A style reaches them as its own, and has a
+/// copy of them only once one is written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rare {
+    /// The least and the most `width` allows by itself (`min()`, `max()`, `clamp()`).
+    width_limits: (Option<LP>, Option<LP>),
+    /// How many `ch` are in its `width`, `min-width`, `max-width` and `flex-basis`, which have
+    /// half an `em` for each.
+    pub(crate) in_ch: [f32; 4],
+    pub outline_width: f32,
+    pub outline_style: BorderStyle,
+    pub outline_color: ColorValue,
+    pub outline_offset: f32,
+    /// What SVG properties are declared on this very element.
+    pub svg: svg::Declared,
+    /// There are as many layers as images; the first is on top.
+    pub background_image: Layers<Option<crate::paint::ImageSource>>,
+    pub background_size: Layers<BgSize>,
+    /// (x, y) offsets of the image within the box.
+    pub background_position: Layers<(LP, LP)>,
+    /// Across and down.
+    pub background_repeat: Layers<(BgRepeat, BgRepeat)>,
+    /// What the images are placed in, and what cuts them off (and the colour, for the last).
+    pub background_origin: Layers<BgBox>,
+    pub background_clip: Layers<BgBox>,
+    pub background_attachment: Layers<BgAttachment>,
+    /// `mask-image`: the image's alpha masks the element's background colour.
+    pub mask_image: Option<crate::paint::ImageSource>,
+    pub mask_size: BgSize,
+    pub mask_position: (LP, LP),
+    pub mask_repeat: (BgRepeat, BgRepeat),
+    /// `transform`; its origin is further down.
+    pub transform: Option<crate::transform::Functions>,
+    /// The `translate`, `rotate` (in degrees) and `scale` properties, applied around
+    /// `transform`.
+    pub translate: Option<(LP, LP)>,
+    pub rotate: Option<f32>,
+    pub scale: Option<(f32, f32)>,
+    pub transform_origin: (LP, LP),
+    /// For a `::backdrop`: whose it is.
+    pub backdrop_of: Option<NodeId>,
     // Grid containers and items.
     pub grid_template_columns: Usual<[crate::grid::TrackEntry]>,
     pub grid_template_rows: Usual<[crate::grid::TrackEntry]>,
     pub grid_template_areas: Option<Arc<crate::grid::GridAreas>>,
     pub grid_auto_columns: Usual<[crate::grid::Track]>,
     pub grid_auto_rows: Usual<[crate::grid::Track]>,
-
     pub grid_auto_flow: crate::grid::Flow,
     pub grid_row_start: crate::grid::GridLine,
     pub grid_row_end: crate::grid::GridLine,
@@ -662,23 +680,34 @@ pub struct ComputedStyle {
     pub column_fill_auto: bool,
     /// `column-span: all`.
     pub column_span_all: bool,
-    /// `break-inside: avoid`.
-    pub break_inside_avoid: bool,
-    /// `None`: `normal`.
-    pub row_gap: Option<LP>,
-    pub column_gap: Option<LP>,
-
-    pub custom: Arc<CustomProperties>,
     /// Generated content (`::before`/`::after`); `None` for `normal`/`none`.
     pub content: Option<Arc<[crate::counters::Part]>>,
     pub counter_reset: crate::counters::Changes,
     pub counter_increment: crate::counters::Changes,
     pub counter_set: crate::counters::Changes,
-    pub container_type: ContainerType,
     /// `None`: none.
     pub container_name: Option<Arc<[String]>>,
-    /// The containers its children can ask about ([`crate::container`]).
-    pub(crate) containers: Option<Arc<Container>>,
+}
+
+impl std::ops::Deref for ComputedStyle {
+    type Target = Rare;
+
+    fn deref(&self) -> &Rare {
+        &self.rare
+    }
+}
+
+impl std::ops::DerefMut for ComputedStyle {
+    fn deref_mut(&mut self) -> &mut Rare {
+        self.rare.make_mut()
+    }
+}
+
+impl crate::usual::HasUsual for Rare {
+    fn usual() -> &'static Self {
+        static USUAL: std::sync::LazyLock<Rare> = std::sync::LazyLock::new(Rare::initial);
+        &USUAL
+    }
 }
 
 impl ComputedStyle {
@@ -753,6 +782,7 @@ impl ComputedStyle {
     /// nothing otherwise.
     fn initial_with(font_family: Arc<Vec<String>>, custom: Arc<CustomProperties>) -> Self {
         ComputedStyle {
+            rare: Usual::USUAL,
             inherits_more: false,
             depth: 0,
             composited: None,
@@ -762,8 +792,6 @@ impl ComputedStyle {
             appearance: false,
             native: false,
             font_absolute: false,
-            width_limits: (None, None),
-            in_ch: [0.0; 4],
             display: Display::Inline,
             holds_items: false,
             position: Position::Static,
@@ -784,10 +812,6 @@ impl ComputedStyle {
             border_width: Sides::all(3.0),
             border_style: Sides::all(BorderStyle::None),
             border_color: Sides::all(ColorValue::CurrentColor),
-            outline_width: 3.0,
-            outline_style: BorderStyle::None,
-            outline_color: ColorValue::CurrentColor,
-            outline_offset: 0.0,
             cursor: Cursor::Auto,
             border_radius: [LP::ZERO; 4],
             overflow_x: Overflow::Visible,
@@ -799,33 +823,16 @@ impl ComputedStyle {
             scroll_smooth: false,
             inert: false,
             fill: Fill::Initial,
-            svg: None,
             motion: Usual::USUAL,
             color: Rgba::BLACK,
             background_color: ColorValue::Rgba(Rgba::TRANSPARENT),
-            background_image: Layers::one(None),
-            background_size: Layers::one(BgSize::Auto),
-            background_position: Layers::one((LP::ZERO, LP::ZERO)),
-            background_repeat: Layers::one((BgRepeat::Repeat, BgRepeat::Repeat)),
-            background_origin: Layers::one(BgBox::Padding),
-            background_clip: Layers::one(BgBox::Border),
-            background_attachment: Layers::one(BgAttachment::Scroll),
             object_fit: ObjectFit::Fill,
             object_position: (LP { px: 0.0, percent: 50.0 }, LP { px: 0.0, percent: 50.0 }),
             aspect_ratio: AspectRatio::AUTO,
             color_scheme: ColorScheme::default(),
             zoom: 1.0,
             dark: false,
-            mask_image: None,
-            mask_size: BgSize::Auto,
-            mask_position: (LP::ZERO, LP::ZERO),
-            mask_repeat: (BgRepeat::Repeat, BgRepeat::Repeat),
             box_shadow: Usual::USUAL,
-            transform: None,
-            translate: None,
-            rotate: None,
-            scale: None,
-            transform_origin: (LP { px: 0.0, percent: 50.0 }, LP { px: 0.0, percent: 50.0 }),
             font_family,
             font_size: 16.0,
             font_weight: 400,
@@ -852,7 +859,6 @@ impl ComputedStyle {
             list_style_position: ListStylePosition::Outside,
             border_spacing: 0.0,
             top_layer: 0,
-            backdrop_of: None,
             border_collapse: false,
             caption_bottom: false,
             table_layout_fixed: false,
@@ -868,33 +874,11 @@ impl ComputedStyle {
             align_content: Alignment::Normal,
             justify_items: Alignment::Normal,
             justify_self: Alignment::Auto,
-            grid_template_columns: Usual::USUAL,
-            grid_template_rows: Usual::USUAL,
-            grid_template_areas: None,
-            grid_auto_columns: Usual::USUAL,
-            grid_auto_rows: Usual::USUAL,
-            grid_auto_flow: Default::default(),
-            grid_row_start: crate::grid::GridLine::Auto,
-            grid_row_end: crate::grid::GridLine::Auto,
-            grid_column_start: crate::grid::GridLine::Auto,
-            grid_column_end: crate::grid::GridLine::Auto,
-            column_count: None,
-            column_width: None,
-            column_rule_width: 3.0,
-            column_rule_style: BorderStyle::None,
-            column_rule_color: ColorValue::CurrentColor,
-            column_fill_auto: false,
-            column_span_all: false,
             break_inside_avoid: false,
             row_gap: None,
             column_gap: None,
             custom,
-            content: None,
-            counter_reset: None,
-            counter_increment: None,
-            counter_set: None,
             container_type: ContainerType::Normal,
-            container_name: None,
             containers: None,
         }
     }
@@ -996,12 +980,23 @@ impl ComputedStyle {
     }
 }
 
+/// Writes a value only where it is another one: what few elements set is
+/// copied for the element at the first write to it (`Rare`, `Usual`).
+macro_rules! put {
+    ($field:expr, $val:expr) => {{
+        let value = $val;
+        if $field != value {
+            $field = value;
+        }
+    }};
+}
+
 /// Copies one longhand from `src` (for `inherit` / `initial` / `unset`).
 fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bool {
     macro_rules! copy {
         ($($n:literal => $($f:ident).+ $([$i:literal])?),* $(,)?) => {
             match name {
-                $($n => { dst.$($f).+ $([$i])? = src.$($f).+ $([$i])?.clone(); true })*
+                $($n => { put!(dst.$($f).+ $([$i])?, src.$($f).+ $([$i])?.clone()); true })*
                 _ => false,
             }
         };
@@ -1010,7 +1005,9 @@ fn copy_longhand(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> bo
         return done;
     }
     if svg::is_property(name) {
-        svg::copy(&mut dst.svg, name, &src.svg);
+        let mut new = dst.svg.clone();
+        svg::copy(&mut new, name, &src.svg);
+        put!(dst.svg, new);
         if name == "fill" {
             dst.fill = src.fill;
         }
@@ -1082,7 +1079,7 @@ fn copy_look(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> Option
         "appearance" => dst.appearance = src.appearance,
         "background-position-x" | "background-position-y" => {
             let x = name.ends_with('x');
-            dst.background_position = one_axis(&dst.background_position, &src.background_position, x);
+            put!(dst.background_position, one_axis(&dst.background_position, &src.background_position, x));
         }
         "text-shadow" => copy!(text_look: shadows),
         "-webkit-text-fill-color" => copy!(text_look: fill),
@@ -1767,7 +1764,7 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         ($field:expr, $val:expr) => {{
             match $val {
                 Some(x) => {
-                    $field = x;
+                    put!($field, x);
                     true
                 }
                 None => false,
@@ -1842,8 +1839,8 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "width" | "inline-size" => {
             let (value, limits) = limited(v, ctx);
             if value.is_some() {
-                s.width_limits = limits;
-                s.in_ch[0] = in_ch(v, ctx);
+                put!(s.width_limits, limits);
+                put!(s.in_ch[0], in_ch(v, ctx));
             }
             set!(s.width, value)
         }
@@ -1852,12 +1849,12 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             set!(s.height, sizing(v, ctx).map(|l| if l == LPA::Content(ContentSize::Fill) { LPA::Auto } else { l }))
         }
         "min-width" | "min-inline-size" => {
-            s.in_ch[1] = in_ch(v, ctx);
+            put!(s.in_ch[1], in_ch(v, ctx));
             set!(s.min_width, sizing(v, ctx))
         }
         "min-height" | "min-block-size" => set!(s.min_height, min_sizing(v, ctx)),
         "max-width" | "max-inline-size" => {
-            s.in_ch[2] = in_ch(v, ctx);
+            put!(s.in_ch[2], in_ch(v, ctx));
             set!(
                 s.max_width,
                 match limited(v, ctx) {
@@ -1906,7 +1903,10 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
                 let fill = if keyword(v).as_deref() == Some("none") { Some(Fill::None) } else { values::color(v).map(Fill::Color) };
                 s.fill = fill.unwrap_or(s.fill);
             }
-            svg::declare(&mut s.svg, n, v, ctx)
+            let mut new = s.svg.clone();
+            let known = svg::declare(&mut new, n, v, ctx);
+            put!(s.svg, new);
+            known
         }
         "color" => set!(
             s.color,
@@ -1932,7 +1932,7 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
             };
             match Layers::parse(v, one) {
                 Some(p) => {
-                    s.background_position = one_axis(&s.background_position, &p, x);
+                    put!(s.background_position, one_axis(&s.background_position, &p, x));
                     true
                 }
                 None => false,
@@ -2224,7 +2224,7 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "flex-grow" => set!(s.flex_grow, values::number(v).filter(|n| *n >= 0.0)),
         "flex-shrink" => set!(s.flex_shrink, values::number(v).filter(|n| *n >= 0.0)),
         "flex-basis" => {
-            s.in_ch[3] = in_ch(v, ctx);
+            put!(s.in_ch[3], in_ch(v, ctx));
             set!(
                 s.flex_basis,
                 match keyword(v).as_deref() {
@@ -2271,7 +2271,7 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
                     }
                     CV::Token(Token::Ident(k)) => match k.to_ascii_lowercase().as_str() {
                         "none" | "normal" => {
-                            s.content = None;
+                            put!(s.content, None);
                             return true;
                         }
                         "open-quote" => {
@@ -3651,12 +3651,15 @@ fn cascade_one(
     // Computed-value fixups.
     if s.zoom != 1.0 {
         // Pictures are as large as they are, times that.
+        let zoom = s.zoom;
         let natural = |size: &mut BgSize| {
             if *size == BgSize::Auto {
-                *size = BgSize::Natural(s.zoom);
+                *size = BgSize::Natural(zoom);
             }
         };
-        natural(&mut s.mask_size);
+        let mut mask = s.mask_size;
+        natural(&mut mask);
+        put!(s.mask_size, mask);
         if s.background_image.iter().any(Option::is_some) {
             let sizes = s.background_size.iter().copied().map(|mut b| {
                 natural(&mut b);
@@ -4291,6 +4294,59 @@ fn bg_position(v: &[CV], ctx: &LengthContext) -> Option<(LP, LP)> {
     crate::paint::position(&significant(first).collect::<Vec<_>>(), ctx)
 }
 
+impl Rare {
+    fn initial() -> Self {
+        Rare {
+            width_limits: (None, None),
+            in_ch: [0.0; 4],
+            outline_width: 3.0,
+            outline_style: BorderStyle::None,
+            outline_color: ColorValue::CurrentColor,
+            outline_offset: 0.0,
+            svg: None,
+            background_image: Layers::one(None),
+            background_size: Layers::one(BgSize::Auto),
+            background_position: Layers::one((LP::ZERO, LP::ZERO)),
+            background_repeat: Layers::one((BgRepeat::Repeat, BgRepeat::Repeat)),
+            background_origin: Layers::one(BgBox::Padding),
+            background_clip: Layers::one(BgBox::Border),
+            background_attachment: Layers::one(BgAttachment::Scroll),
+            mask_image: None,
+            mask_size: BgSize::Auto,
+            mask_position: (LP::ZERO, LP::ZERO),
+            mask_repeat: (BgRepeat::Repeat, BgRepeat::Repeat),
+            transform: None,
+            translate: None,
+            rotate: None,
+            scale: None,
+            transform_origin: (LP { px: 0.0, percent: 50.0 }, LP { px: 0.0, percent: 50.0 }),
+            backdrop_of: None,
+            grid_template_columns: Usual::USUAL,
+            grid_template_rows: Usual::USUAL,
+            grid_template_areas: None,
+            grid_auto_columns: Usual::USUAL,
+            grid_auto_rows: Usual::USUAL,
+            grid_auto_flow: Default::default(),
+            grid_row_start: crate::grid::GridLine::Auto,
+            grid_row_end: crate::grid::GridLine::Auto,
+            grid_column_start: crate::grid::GridLine::Auto,
+            grid_column_end: crate::grid::GridLine::Auto,
+            column_count: None,
+            column_width: None,
+            column_rule_width: 3.0,
+            column_rule_style: BorderStyle::None,
+            column_rule_color: ColorValue::CurrentColor,
+            column_fill_auto: false,
+            column_span_all: false,
+            content: None,
+            counter_reset: None,
+            counter_increment: None,
+            counter_set: None,
+            container_name: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4321,6 +4377,30 @@ mod tests {
         let a = by_id(&d, &s, "a");
         assert_eq!(a.color, Rgba::rgb(0x0000ee));
         assert_eq!(a.text_decoration_line, DECORATION_UNDERLINE);
+    }
+
+    #[test]
+    fn a_style_stays_small() {
+        // Every element of a page holds one.
+        let bytes = std::mem::size_of::<ComputedStyle>();
+        assert!(bytes <= 700, "{bytes}");
+    }
+
+    #[test]
+    fn what_few_set_is_not_copied_for_the_rest() {
+        let (d, s) = styles(
+            "<div id=a class=c><h1>x</h1><p>y <a href=#>z</a> <b>w</b></p><span>v</span><table><tr><td>t</td></tr></table></div>",
+            "div.c { width: 100px; min-width: 1px; color: red; background: none; transform: none; content: normal; outline: none }",
+        );
+        let own: Vec<_> = d
+            .descendants(Document::ROOT)
+            .filter_map(|n| Some((d.element(n)?.name.to_string(), s.get(n)?)))
+            .filter(|(_, st)| !st.rare.is_usual())
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(own, Vec::<String>::new());
+        let (d, s) = styles("<p id=p>y</p>", "p { transform: scale(2) }");
+        assert!(!by_id(&d, &s, "p").rare.is_usual());
     }
 
     #[test]
