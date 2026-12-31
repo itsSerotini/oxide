@@ -500,7 +500,12 @@ fn scrolled(before: &[Scroller], now: &[Scroller], size: (u32, u32), scale: f32)
     all.sort_by_key(|(_, m)| std::cmp::Reverse(m.to.pixels()));
     let mut chosen: Vec<(Area, (i32, i32))> = Vec::new();
     let mut best: Vec<(Box4, Moved)> = Vec::new();
-    for (area, m) in all {
+    // (A page says how many there are, and how they lie: looked at are only the largest. Else
+    // hundreds, one inside another, would be cut out of each other again for each one more.)
+    for (area, m) in all.into_iter().take(4 * MOVING) {
+        if chosen.len() == MOVING {
+            break;
+        }
         let ok = chosen.iter().all(|(other, _)| other.within(&area).is_none_or(|part| *other != area && (part == *other || part == area)));
         if !ok {
             continue;
@@ -649,6 +654,17 @@ mod tests {
         assert_eq!(half, Damage { moved: Vec::new(), areas: vec![area(8, 0, 62, 100)] });
         let far = compare((&list(&scene(0.0)), &at(0.0)), (&list(&scene(400.0)), &at(400.0)), SIZE, 1.0);
         assert_eq!((far.moved.len(), far.areas.len()), (0, 1));
+    }
+
+    #[test]
+    fn many_parts_inside_one_another_cost_no_more_than_a_few() {
+        let at = |y: f32| {
+            (0..500).map(|i| Scroller { id: i, area: Rect::new(0.0, 0.0, 200.0, 600.0 - i as f32), at: (0.0, y) }).collect::<Vec<_>>()
+        };
+        let start = std::time::Instant::now();
+        let pieces = scrolled(&at(0.0), &at(5.0), (200, 600), 1.0);
+        assert!(pieces.len() <= MOVING);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
     }
 
     #[test]

@@ -537,9 +537,6 @@ pub async fn load_page(
     load_page_with(net, url, None, None, None, media, progress).await
 }
 
-/// Like [`load_page`]; `post` sends the document request as a POST form submission,
-/// `asked_by` is the site whose page asks for it ([`Page::site`]; `None`: the user), and
-/// `frame` loads it in one.
 fn follow_links(net: &NetClient, head: &oxide_net::Response, media: &MediaContext, hinted: &mut crate::ahead::Hints) {
     let url = &head.url;
     let found: Vec<_> =
@@ -553,6 +550,9 @@ fn follow_links(net: &NetClient, head: &oxide_net::Response, media: &MediaContex
     crate::ahead::follow(net, found, principal.url(), &asker);
 }
 
+/// Like [`load_page`]; `post` sends the document request as a POST form submission,
+/// `asked_by` is the site whose page asks for it ([`Page::site`]; `None`: the user), and
+/// `frame` loads it in one.
 pub async fn load_page_with(
     net: &NetClient,
     url: Url,
@@ -599,10 +599,12 @@ pub async fn load_page_with(
         // on its way. (Only of the window's own pages: a frame's asker isn't known yet.)
         let early = frame.is_none();
         let head = |head: &oxide_net::Response| {
-            if early && head.status.is_success() && head.is_html() {
+            let file = crate::downloads::is_file(head);
+            // (A download is no page: what it names isn't asked for.)
+            if early && !file && head.status.is_success() && head.is_html() {
                 follow_links(net, head, &media, &mut hinted.lock());
             }
-            crate::downloads::is_file(head)
+            file
         };
         match net.fetch_or_open(req, &got, &head).await? {
             oxide_net::Fetched::Page(r) => r,
