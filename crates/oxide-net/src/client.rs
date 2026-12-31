@@ -42,7 +42,7 @@ const KNOWN_CONNECTIONS: usize = 1024;
 const CACHE_BUDGET: usize = 64 * 1024 * 1024;
 const DISK_CACHE_BUDGET: u64 = 256 * 1024 * 1024;
 pub const USER_AGENT: &str =
-    concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/", env!("CARGO_PKG_VERSION"), " (+https://github.com/oxide-browser)");
+    concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Oxide/", env!("CARGO_PKG_VERSION"), " (+https://oxide.techtini.dev)");
 
 /// What a request is for; drives `Accept` and cookie policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
