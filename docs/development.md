@@ -45,7 +45,7 @@ cargo run -- --dump <url> --js --type <text>        # also type into the focused
 | `OXIDE_SINGLE_PROCESS` | Run pages on threads instead of renderer processes |
 | `OXIDE_TRACE_DOM` | Log destructive DOM operations performed by scripts |
 | `OXIDE_SAMPLE` | Profile the page thread into this file (Windows release builds, with `OXIDE_SINGLE_PROCESS=1`) |
-| `OXIDE_CAPTURE` | Testing: keep the window off-screen and write its next frame to this PNG whenever `<file>.want` exists |
+| `OXIDE_CAPTURE` | Testing: keep the window off-screen and write its next frame to this PNG whenever `<file>.want` exists. The file may hold orders (`open`, `click`, `drag`, `type`, `key`, `wait` and more, see `crates/oxide-ui/src/capture.rs`) |
 | `OXIDE_SETUP_LOOK` | Testing, with `OXIDE_CAPTURE`, which counts for the setup program too: `dark` or `light` |
 | `OXIDE_CHOOSE` | Testing, with `OXIDE_CAPTURE`: the files a page gets when it asks for some (`path;path`), instead of a window of the system |
 | `OXIDE_V8_FLAGS` | Flags for V8, e.g. `--jitless` |

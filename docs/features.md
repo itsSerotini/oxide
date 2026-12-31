@@ -71,7 +71,7 @@ The details, part by part. The short version is in the [README](../README.md), a
 
 **Browser UI** (`oxide-ui`)
 - Collapsible, resizable sidebar with navigation controls, omnibox and workspaces.
-- Tabs you can arrange: pin them, put them in groups with a name and a colour that fold, and in as many as 50 workspaces, which can be added, renamed, moved and removed (you are asked what happens to the tabs). By dragging, in the sidebar and along the top, or from the menu of a tab, a group or a workspace (right button, or the keyboard's menu key).
+- Tabs you can arrange: pin them, put them in groups with a name and a colour that fold, and in as many as 50 workspaces, which can be added, renamed, moved and removed (you are asked what happens to the tabs). A tab or a whole group can also go to another window or to one of its own. By dragging, in the sidebar and along the top, or from the menu of a tab, a group or a workspace (right button, or the keyboard's menu key).
 - Floating command palette (`Ctrl+K` / `Ctrl+L`) with fuzzy search over open tabs, commands, workspaces, bookmarks and history; text that isn't a URL is searched with the engine you choose (DuckDuckGo by default), and an engine's keyword picks another for one search.
 - The address bar finishes addresses you know while you type, those you visit often first. What you typed, visited and bookmarked stays on your computer.
 - Find in page (`Ctrl+F`): counts and marks every hit, also inside frames, and goes from one to the next. The page can't tell that you search.
@@ -147,11 +147,11 @@ Not everything, but what is most often noticed.
 - **CSS:** `background-blend-mode`; masks that are sized or repeated; heights of `stretch`; colours outside sRGB are brought into it; writing goes only from left to right and top to bottom.
 - **JavaScript:** `import()` of a module that isn't loaded yet blocks the page until it arrives; no customized built-in elements or WebGL; a tab opened by `window.open` can be spoken to, but its document can't be reached; canvas has no text shaping, no conic gradients and no `OffscreenCanvas`.
 - **Pictures:** HDR is shown like any other picture; an AVIF never moves.
-- **Browser:** no PDF viewing, printing, extensions or sync, no sign-in box of a server, no passkeys, no import straight from another browser, and no support for screen readers.
+- **Browser:** a tab or group that goes to another window loads its page again there; no PDF viewing, printing, extensions or sync, no sign-in box of a server, no passkeys, no import straight from another browser, and no support for screen readers.
 - **Writing:** only `<input>` and `<textarea>` take text, so rich text editors can't be written in.
 - **Web apps:** no service workers, `EventSource`, `SharedWorker` or locks; a `BroadcastChannel` delivers nothing; `crypto.subtle` can only hash.
 - **Security rules of sites:** Content-Security-Policy, `frame-ancestors`, `X-Frame-Options` and Subresource Integrity aren't applied.
-- **Media:** no camera, microphone, calls or screen sharing, no HLS or subtitles, no live streams without an end (most radios), no DRM.
+- **Media:** no camera, microphone, calls or screen sharing, no HLS or subtitles, a live MP3 radio stream did not start, no DRM.
 - **Finding text:** not in what is typed into fields; editors that rely on `document.execCommand` don't work.
 - **Network:** a saved page lacks what is in frames and canvases.
 - **Platforms:** only Windows 11 is tested; see [development.md](development.md#prerequisites).

@@ -2275,12 +2275,12 @@ It is still slower than before, more so on the bench pages, where measuring text
 ### What still comes late (30-2)
 
 - **Terra:** the last thing to appear is a video player's still picture; its script is first asked for at about 7 s, after some hundred advertising requests. Edge's player plays, so the measure (`times.rs` leaves out what changes in the last seconds) doesn't count it there.
-- **Estadão:** Oxide is shown a subscription pop-up that Edge is not (why was not found), and a frame in it, refused by the site's server, arrives late.
+- **Estadão:** the last thing is `assets.estadao.com.br/modal/modal-lgpd.html`, which the page asks for at about 19 s and the server answers with 403. Edge gets it too, at about 17 s; `times.rs` leaves it out when it lands in Edge's last seconds, so the measured gap swings (Edge 3.6 to 17.1 s, Oxide 19.3 to 19.8 s). Apart from it, Oxide is shown a subscription pop-up that Edge is not (why was not found). Nothing was fixed for 30-2 after the first part.
 
 ### Orders for a captured window, and the task list (30-3)
 
 - `capture.rs` takes `move`, `click`, `down`, `up`, `drag`, `type`, `key` and `wait`; they go through the same functions as real input. A captured window is silent, opens no file or folder and asks Windows for nothing.
-- [docs/tasks.md](docs/tasks.md) is filled with them. Seen there and not looked into: OpenStreetMap's map stays blank behind the route, typing very fast into a spreadsheet lost the first character, and `Ctrl+B` in an editor goes to Oxide's sidebar.
+- [docs/tasks.md](docs/tasks.md) is filled with them. Seen there and not looked into: OpenStreetMap's map stays blank behind the route, typing very fast into a spreadsheet lost the first character, dragging over Stack Overflow's code selected the left column, and a live MP3 stream never starts, and `Ctrl+B` in an editor goes to Oxide's sidebar.
 
 ### A slow computer (30-j, a stand-in only)
 

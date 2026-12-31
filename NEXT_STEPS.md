@@ -54,7 +54,7 @@ Done on 2026-12-25, with all seven small fixes: [docs/history.md](docs/history.m
 | # | What |
 |---|---|
 | 20-B | Not tried by hand: the shortcuts with Ctrl, Alt or Shift, and the icon of a tab that really plays (both have tests) |
-| 20-C | A tab can't be dragged to another window, and a group can't be dragged as a whole |
+| 20-C | A tab can't be dragged to another window, and a group can't be dragged as a whole. Done in Phase 30 (30-d) |
 | 20-D | `Tab` leaves the sheet for clearing data; `Ui::forget_focus_order` is the way to keep it there |
 
 ## Phase 21: Forms that work ✅
@@ -100,7 +100,7 @@ Done on 2026-12-26, with all seven small fixes: [docs/history.md](docs/history.m
 | 23-H | Turning the wheel in a box that scrolls also stops the smooth scrolling of what is around it |
 | 23-I | Not tried by hand: shortcuts with Ctrl (tests cover them), the system's own windows for a bookmarks file, a bookmarks file made by a real browser |
 | 23-J | A page can fill the list for Back by itself with `pushState`, without a click. Other browsers pass over such entries |
-| 23-K | Clearing data, bringing in many bookmarks and deleting history happen on the window's own thread: with much of it the window stands still for a moment |
+| 23-K | Clearing data, bringing in many bookmarks and deleting history happen on the window's own thread: with much of it the window stands still for a moment. Done in Phase 30 (30-f) |
 | 23-L | What is selected in a component without a place for it (no `slot`) isn't marked. The frames of a tab share the room for `history.state`, so a frame can push out what another kept |
 
 ## Phase 24: Sites that keep data ✅ 📦
@@ -192,7 +192,7 @@ Done on 2026-12-30: [docs/history.md](docs/history.md) has the list, HANDOFF §6
 
 | # | What |
 |---|---|
-| 28-A | After a small change the whole document still goes from the page's process to the browser (1 ms there, 2 to 4 ms here on Wikipedia), and all boxes are made again (4 ms). Sending only what changed would end the first |
+| 28-A | After a small change the whole document still goes from the page's process to the browser (1 ms there, 2 to 4 ms here on Wikipedia), and all boxes are made again (4 ms). Sending only what changed would end the first. Tried in Phase 30 and left out: it made styling 21% slower |
 | 28-B | Memory: the browser's process still holds 255 MB with one simple page, most of it the graphics driver's. A page that uses kept code takes 40 to 60 MB more at its peak |
 | 28-C | HTTP/3 was tried with servers here that refuse or swallow it, not on a real network that blocks it. A server's `103 Early Hints` isn't read (the `Link` header is, since Phase 30) |
 | 28-D | Canvas `measureText` still estimates; forced layouts know only the Latin letters of a page's fonts |
@@ -249,7 +249,7 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 **Where it stands** (HANDOFF §6aa). **The phase is built; two of its parts are not wholly met.**
 
 - **Done:** 30-1 (against the end of Phase 29: styling 4 to 9% faster, layout 3 to 14%, small changes 2 to 10%; hover on the large page 2% slower), 30-3 ([docs/tasks.md](docs/tasks.md), tried once), 30-a, 30-b, 30-c, 30-d (dragging between two real windows was not tried by hand), 30-f (how long real frames take meanwhile was not measured), 30-g, 30-h (decided: the name stays, the address is oxide.techtini.dev; Bradesco now refuses the whole page), 30-i.
-- **30-2, not met on Terra and Estadão.** UOL and Globo are there within 2 s of Edge. Terra is 3.5 s behind: what comes last is a video player's still picture at about 7 s, which Edge plays, so that the measure doesn't count it there. Estadão was 2 s behind in one round and 12 s in another: Oxide gets a subscription pop-up that Edge doesn't (why was not found), with a frame in it that the site's server refuses and that comes late.
+- **30-2, not met on Terra and Estadão.** UOL and Globo (measured on the last build) are there within 2 s of Edge. Terra is 3.5 s behind: what comes last is a video player's still picture at about 7 s, which Edge plays, so that the measure doesn't count it there. Estadão: the last thing is a frame that the site's server refuses (403) and that the page itself asks for at about 19 s. Edge gets the same frame, at about 17 s; when it lands in Edge's last seconds the measure doesn't count it, so the gap swings from 2 to 16 s. Counted in both, Oxide is about 2.5 s behind.
 - **30-e, in part.** 28-A was built, made styling 21% slower and was taken out. 28-C: the `Link` header is read, `103 Early Hints` is not. 28-E: a moving part inside another one is done; other overlaps are painted again. 28-B: one copy less; the browser's memory is still large.
 - **30-j** was only a two-core stand-in; it goes on to 41-e.
 
