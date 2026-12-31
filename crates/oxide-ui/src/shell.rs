@@ -518,10 +518,19 @@ impl Shell {
     /// Opens a tab for what was typed where Oxide was started from; what another program
     /// opens is asked about instead.
     pub fn open_typed(&mut self, url: &str) {
-        match self.browser.active_tab().map(|t| t.id) {
-            Some(tab) if oxide_core::external::external(url).is_some() => drop(crate::questions::own_link(self, tab, String::new(), url)),
-            _ => drop(self.browser.open_tab(url)),
+        if oxide_core::external::external(url).is_none() {
+            self.browser.open_tab(url);
+            return;
         }
+        // (The question needs a tab to be over: a window may start with none.)
+        let tab = match self.browser.active_tab().map(|t| t.id) {
+            Some(tab) => tab,
+            None => {
+                let new_tab = self.new_tab_url();
+                self.browser.open_tab(&new_tab)
+            }
+        };
+        crate::questions::own_link(self, tab, String::new(), url);
     }
 
     pub fn page_of(&self, id: TabId) -> Option<(u64, std::sync::Arc<oxide_core::page::Page>)> {

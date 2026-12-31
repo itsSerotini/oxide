@@ -336,10 +336,12 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, area: Rect, actions: &mut Vec<Action
         || shell.page_menu.is_some()
         || shell.bar_menu.is_some()
         || shell.complaint.is_some()
-        || shell.downloads.open
         || shell.shield.open
         || shell.passwords.list.is_some()
-        || shell.palette.open;
+        || shell.palette.open
+        || shell.clear_data.open
+        || shell.arrange.is_open()
+        || shell.browser.active_tab().is_some_and(|t| shell.find.is_open(t.id));
     let mut found = None;
     for q in &mut shell.questions.open {
         if Some(q.root) == at && found.is_none() {

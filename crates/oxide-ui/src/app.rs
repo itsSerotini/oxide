@@ -151,6 +151,7 @@ struct WindowState {
     /// was looked at, and whether the profile has yet to hear of it.
     place: Option<Place>,
     place_moved: bool,
+    maximize_later: bool,
     place_unsaved: bool,
     place_stored: Instant,
     /// The pages that were open, and whether some of them have closed: their pictures go
@@ -324,7 +325,9 @@ impl App {
             }
             // Always last: nothing stored leaves a window where nobody sees it.
             fit::onto_screen(&window);
-            if place.is_some_and(|p| p.maximized) {
+            // (Maximizing activates it: a window that another one brought back waits until the
+            // user is in it.)
+            if place.is_some_and(|p| p.maximized) && self.opening.again.is_none() {
                 window.set_maximized(true);
             }
         }
@@ -340,6 +343,7 @@ impl App {
         shell.private = private;
         shell.settings = settings;
         shell.maximized = window.is_maximized();
+        let maximize_later = self.opening.again.is_some() && place.is_some_and(|p| p.maximized);
         shell.devtools.open = self.opening.devtools;
         if self.opening.again.is_none() {
             shell.start(!self.opening.typed.is_empty() || self.opening.link.is_some(), new);
@@ -469,6 +473,7 @@ impl App {
             tidy_at: None,
             place,
             place_moved: true,
+            maximize_later,
             place_unsaved: false,
             place_stored: Instant::now(),
             open: Default::default(),
@@ -772,6 +777,9 @@ impl ApplicationHandler<Wake> for App {
                     w.shell.bookmarks_page.let_go();
                     w.page_keys.clear();
                 }
+                if event == WindowEvent::Focused(true) && std::mem::take(&mut w.maximize_later) {
+                    w.window.set_maximized(true);
+                }
                 if event == WindowEvent::Focused(true) {
                     // They may come from Windows' settings.
                     w.shell.settings_page.looked = false;
@@ -795,8 +803,16 @@ impl ApplicationHandler<Wake> for App {
         }
         if let Some(w) = self.win.as_mut() {
             w.note_place();
+            // (Nothing else may wake a window that was only moved.)
+            if w.place_unsaved && w.place_stored.elapsed() >= Duration::from_secs(1) {
+                w.place_stored = Instant::now();
+                w.store_place();
+            }
         }
-        let next_of = |w: &WindowState| w.next_blink.into_iter().chain(w.tidy_at).chain(w.copied.due()).min();
+        let next_of = |w: &WindowState| {
+            let place = w.place_unsaved.then(|| w.place_stored + Duration::from_secs(1));
+            w.next_blink.into_iter().chain(w.tidy_at).chain(w.copied.due()).chain(place).min()
+        };
         let mut next = self.win.as_ref().and_then(next_of);
         // Windows may not ask a window outside the desktop to paint, so a captured one also
         // paints when its picture is wanted, and every second.
@@ -1577,7 +1593,7 @@ impl WindowState {
     /// Looks where the window is, once it has moved. Not from what the events say: a window
     /// that is maximized hears of its new place before it is known to be that.
     fn note_place(&mut self) {
-        if !std::mem::take(&mut self.place_moved) || self.shell.private || is_unseen() {
+        if !std::mem::take(&mut self.place_moved) || self.maximize_later || self.shell.private || is_unseen() {
             return;
         }
         if self.window.is_minimized() == Some(true) || self.window.fullscreen().is_some() {
