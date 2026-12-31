@@ -3549,7 +3549,7 @@ mod tests {
         let html = "<!doctype html><body style='margin:0'><div class=g><p id=a style='grid-column:span 2;width:300px;height:80px;grid-row:span 2'></p>\
                     <p id=b>b</p><p id=c style='grid-column:1'>c</p><p id=d>d</p></div>";
         let p = places(html, "p{margin:0;min-width:0} .g{display:grid;grid-template-columns:auto auto 50px;justify-content:start}", 600.0);
-        assert_eq!((p["b"].0, p["b"].3.round()), (300.0, 50.0), "both rows get as much more");
+        assert_eq!((p["b"].0, p["b"].3.round()), (300.0, 19.0), "the row nothing is in alone gets it all");
         assert_eq!((p["c"].2, p["d"].0), (150.0, 150.0), "and both columns as wide");
     }
 

@@ -809,17 +809,21 @@ fn place<'t>(b: &'t LayoutBox, content_w: Option<f32>, spec_h: Option<f32>, arou
 /// What items ask of tracks: those in one alone, and those over several.
 struct Asked {
     single: Vec<Contribution>,
+    /// Tracks that no item is in alone: they have no limit of their own yet, and so get what
+    /// those over several need before others do.
+    open: Vec<bool>,
     spanning: Vec<(Range<usize>, Contribution)>,
 }
 
 impl Asked {
     fn new(tracks: usize) -> Self {
-        Self { single: vec![Contribution::default(); tracks], spanning: Vec::new() }
+        Self { single: vec![Contribution::default(); tracks], open: vec![true; tracks], spanning: Vec::new() }
     }
 
     fn add(&mut self, r: Range<usize>, c: Contribution) {
         if r.len() == 1 {
             self.single[r.start].grow(c.least, c.min, c.max);
+            self.open[r.start] = false;
         } else if let Some((_, had)) = self.spanning.last_mut().filter(|(at, _)| *at == r) {
             had.grow(c.least, c.min, c.max);
         } else {
@@ -834,37 +838,49 @@ impl Asked {
         let fixed = |b: Breadth| if let Breadth::Fixed(l) = b { Some(l.resolve(basis)) } else { None };
         let mut out = self.single;
         // (Those over fewer tracks first, and over flexible ones last.)
-        self.spanning.sort_by_cached_key(|(r, _)| (r.clone().any(|i| is_fr(&i)), r.len()));
-        for (r, c) in self.spanning {
-            let flexible = r.clone().any(|i| is_fr(&i));
-            let gaps = gap * (r.len() - 1) as f32;
-            let weight = |i: usize| match tracks[i].max {
-                Breadth::Fr(f) => f,
-                _ => 1.0,
-            };
+        let kind = |r: &Range<usize>| (r.clone().any(|i| is_fr(&i)), r.len());
+        self.spanning.sort_by_cached_key(|(r, _)| kind(r));
+        let weight = |i: usize| match tracks[i].max {
+            Breadth::Fr(f) => f,
+            _ => 1.0,
+        };
+        // Those over as many tracks don't see what the others get: a track gets the most that
+        // any of them asks for.
+        for group in self.spanning.chunk_by(|a, b| kind(&a.0) == kind(&b.0)) {
+            let flexible = kind(&group[0].0).0;
+            let gaps = gap * (group[0].0.len() - 1) as f32;
             // Tracks take part unless what is asked for has a size of its own there.
-            let mut raise = |want: f32, of: fn(&mut Contribution) -> &mut f32, own: &dyn Fn(&Track) -> Option<f32>, limited: bool| {
-                let have: f32 = r.clone().map(|i| own(&tracks[i]).unwrap_or(*of(&mut out[i]))).sum();
-                let more = want - gaps - have;
-                if more <= 0.0 {
-                    return;
+            let mut raise = |of: fn(&mut Contribution) -> &mut f32, own: &dyn Fn(&Track) -> Option<f32>| {
+                let mut adds: Vec<(usize, f32)> = Vec::new();
+                for (r, c) in group {
+                    let have: f32 = r.clone().map(|i| own(&tracks[i]).unwrap_or(*of(&mut out[i]))).sum();
+                    let more = *of(&mut c.clone()) - gaps - have;
+                    if more <= 0.0 {
+                        continue;
+                    }
+                    let takers: Vec<usize> = r.clone().filter(|i| own(&tracks[*i]).is_none() && (!flexible || is_fr(i))).collect();
+                    let limit = |&i: &usize| match flexible || self.open[i] {
+                        true => f32::INFINITY,
+                        false => (out[i].max - *of(&mut out[i].clone())).max(0.0),
+                    };
+                    let limits: Vec<f32> = takers.iter().map(limit).collect();
+                    let weights: Vec<f32> = takers.iter().map(|&i| weight(i)).collect();
+                    adds.extend(takers.into_iter().zip(shares(more, &weights, &limits)));
                 }
-                let takers: Vec<usize> = r.clone().filter(|i| own(&tracks[*i]).is_none() && (!flexible || is_fr(i))).collect();
-                let limits: Vec<f32> = takers
-                    .iter()
-                    .map(|&i| if limited && !flexible { (out[i].max - *of(&mut out[i])).max(0.0) } else { f32::INFINITY })
-                    .collect();
-                let weights: Vec<f32> = takers.iter().map(|&i| weight(i)).collect();
-                for (i, add) in takers.into_iter().zip(shares(more, &weights, &limits)) {
+                adds.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+                adds.dedup_by_key(|a| a.0);
+                for (i, add) in adds {
                     *of(&mut out[i]) += add;
                 }
             };
-            raise(c.least, |c| &mut c.least, &|t| fixed(t.min), true);
-            raise(c.min, |c| &mut c.min, &|t| fixed(t.max).or(fixed(t.min).filter(|_| t.max != Breadth::MinContent)), true);
-            raise(c.max, |c| &mut c.max, &|t| fixed(t.max), false);
-            for o in &mut out[r] {
+            raise(|c| &mut c.least, &|t| fixed(t.min));
+            raise(|c| &mut c.min, &|t| fixed(t.max).or(fixed(t.min).filter(|_| t.max != Breadth::MinContent)));
+            raise(|c| &mut c.max, &|t| fixed(t.max));
+            for i in group.iter().flat_map(|(r, _)| r.clone()) {
+                let o = &mut out[i];
                 o.min = o.min.max(o.least);
                 o.max = o.max.max(o.min);
+                self.open[i] = false;
             }
         }
         out
@@ -1336,6 +1352,20 @@ mod tests {
     }
 
     /// A short rule can ask for millions of names, and for tracks past the last.
+    #[test]
+    fn what_spans_goes_to_tracks_that_nothing_is_in_alone() {
+        // The boxes on IKEA's front page.
+        let auto = Track { min: Breadth::Auto, max: Breadth::Auto };
+        let sizes = |items: &[(Range<usize>, f32)]| {
+            let mut a = Asked::new(3);
+            items.iter().for_each(|(r, h)| a.add(r.clone(), Contribution { least: *h, min: *h, max: *h }));
+            a.spread(&[auto; 3], 10.0, 0.0).iter().map(|c| c.max).collect::<Vec<_>>()
+        };
+        assert_eq!(sizes(&[(0..1, 100.0), (0..2, 140.0), (1..3, 140.0), (2..3, 100.0)]), [100.0, 30.0, 100.0]);
+        assert_eq!(sizes(&[(0..2, 50.0), (1..3, 90.0)]), [20.0, 40.0, 40.0], "the most that is asked for");
+        assert_eq!(sizes(&[(0..1, 10.0), (1..2, 20.0), (0..2, 60.0)]), [20.0, 30.0, 0.0]);
+    }
+
     #[test]
     fn repeated_names_have_an_end() {
         let one = Track { min: Breadth::Auto, max: Breadth::Auto };
