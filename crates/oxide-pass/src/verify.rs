@@ -21,6 +21,10 @@ pub fn with_system(_: isize) -> Verified {
 /// Asks the user, over the window. It waits for them.
 #[cfg(windows)]
 pub fn with_system(window: isize) -> Verified {
+    if std::env::var_os("OXIDE_CAPTURE").is_some() {
+        tracing::info!("captured window: skipping system verification dialog");
+        return Verified::CantAsk;
+    }
     windows_impl::hello(window).unwrap_or_else(|| windows_impl::password(window))
 }
 

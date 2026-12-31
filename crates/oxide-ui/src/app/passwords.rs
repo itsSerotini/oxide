@@ -10,10 +10,10 @@ use oxide_pass::keeper::Keep;
 use oxide_pass::verify::{Verified, with_system};
 use oxide_pass::{Secret, keepassxc};
 use winit::event_loop::EventLoopProxy;
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::raw_window_handle::HasWindowHandle;
 
-use super::{Command, KeyEvent, Wake, WindowState, clipboard_text};
+use super::{Command, Wake, WindowState, clipboard_text};
 use crate::passwords::hub::{After, Do, Hub};
 use crate::passwords::{At, PasswordAction, draw, look};
 use crate::shell::Action;
@@ -180,9 +180,9 @@ impl WindowState {
     }
 
     /// Gives a key to the list at a field. Returns whether it was for that.
-    pub(super) fn password_key(&mut self, event: &KeyEvent) -> bool {
-        let Key::Named(key) = &event.logical_key else { return false };
-        if !self.modifiers.is_empty() {
+    pub(super) fn password_key(&mut self, logical_key: &Key, mods: ModifiersState) -> bool {
+        let Key::Named(key) = logical_key else { return false };
+        if !mods.is_empty() {
             return false;
         }
         let open = self.shell.passwords.list.as_ref().is_some_and(draw::is_worth_it);

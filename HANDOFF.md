@@ -1196,7 +1196,8 @@ A `1fr` track was never smaller than its content. Items that scroll or have a `m
 
 ### Tools
 
-- **`OXIDE_CAPTURE=<file.png>`** keeps the window off-screen and out of fullscreen. Whenever `<file.png>.want` exists it writes the next frame to the file and removes the marker. The window takes posted mouse and key messages, so controls can be tried without disturbing the desktop. It isn't muted.
+- **`OXIDE_CAPTURE=<file.png>`** keeps the window off-screen and out of fullscreen. Whenever `<file.png>.want` exists it writes the next frame to the file and removes the marker. The window takes posted mouse and key messages, so controls can be tried without disturbing the desktop. Sound goes out at volume 0, and system file/folder opens and Windows Hello prompts are logged and skipped.
+- **Input orders in `<file.png>.want`** (`capture.rs`): `move`, `click`, `down`, `up`, `drag` (page logical px by default, or `window` px when prefixed with `window`, drags stepping one frame at a time), `type <text>`, `key <shortcut>` (reusing `settings::keys::Chord`), and `wait <ms>` (at most 30000, non-blocking) all feed through `on_cursor`, `on_mouse` and `press`.
 - **`--dump`** keeps laying the page out between `--eval` steps, takes `--resize` there too, and `--profile <dir>` uses a copy of a browser profile (the same cookies, so the same YouTube design).
 
 ### Checked in the release app

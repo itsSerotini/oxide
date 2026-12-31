@@ -54,6 +54,15 @@ fn is_function_key(key: &str) -> bool {
 
 impl Chord {
     pub fn parse(s: &str) -> Option<Chord> {
+        Self::parse_parts(s, false).filter(Chord::is_allowed)
+    }
+
+    /// Like [`Chord::parse`], without requiring a modifier or function key (also accepts `Escape`).
+    pub fn parse_key(s: &str) -> Option<Chord> {
+        Self::parse_parts(s, true)
+    }
+
+    fn parse_parts(s: &str, any: bool) -> Option<Chord> {
         let mut c = Chord { ctrl: false, alt: false, shift: false, key: String::new() };
         let mut parts = s.split('+').peekable();
         while let Some(p) = parts.next() {
@@ -68,7 +77,7 @@ impl Chord {
                     return None;
                 }
             } else {
-                let known = KEYS.iter().any(|(k, _)| *k == p) || is_function_key(p);
+                let known = KEYS.iter().any(|(k, _)| *k == p) || is_function_key(p) || (any && p == "Escape");
                 let one = p.len() == 1 && p.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
                 if !known && !one {
                     return None;
@@ -76,12 +85,82 @@ impl Chord {
                 c.key = p.to_string();
             }
         }
-        c.is_allowed().then_some(c)
+        Some(c)
     }
 
     /// Whether it can be a shortcut: keys alone are for typing and for moving about.
     pub fn is_allowed(&self) -> bool {
         self.ctrl || self.alt || is_function_key(&self.key)
+    }
+
+    /// Turns a parsed chord back into the key, typed text and modifiers a real press carries.
+    pub fn to_key(&self) -> (Key, Option<String>, ModifiersState) {
+        use NamedKey as N;
+        let mut mods = ModifiersState::empty();
+        if self.ctrl {
+            mods |= ModifiersState::CONTROL;
+        }
+        if self.alt {
+            mods |= ModifiersState::ALT;
+        }
+        if self.shift {
+            mods |= ModifiersState::SHIFT;
+        }
+        let named = match self.key.as_str() {
+            "Tab" => Some(N::Tab),
+            "Enter" => Some(N::Enter),
+            "Space" => Some(N::Space),
+            "Escape" => Some(N::Escape),
+            "Backspace" => Some(N::Backspace),
+            "Delete" => Some(N::Delete),
+            "Insert" => Some(N::Insert),
+            "Home" => Some(N::Home),
+            "End" => Some(N::End),
+            "PageUp" => Some(N::PageUp),
+            "PageDown" => Some(N::PageDown),
+            "Left" => Some(N::ArrowLeft),
+            "Right" => Some(N::ArrowRight),
+            "Up" => Some(N::ArrowUp),
+            "Down" => Some(N::ArrowDown),
+            "F1" => Some(N::F1),
+            "F2" => Some(N::F2),
+            "F3" => Some(N::F3),
+            "F4" => Some(N::F4),
+            "F5" => Some(N::F5),
+            "F6" => Some(N::F6),
+            "F7" => Some(N::F7),
+            "F8" => Some(N::F8),
+            "F9" => Some(N::F9),
+            "F10" => Some(N::F10),
+            "F11" => Some(N::F11),
+            "F12" => Some(N::F12),
+            "F13" => Some(N::F13),
+            "F14" => Some(N::F14),
+            "F15" => Some(N::F15),
+            "F16" => Some(N::F16),
+            "F17" => Some(N::F17),
+            "F18" => Some(N::F18),
+            "F19" => Some(N::F19),
+            "F20" => Some(N::F20),
+            "F21" => Some(N::F21),
+            "F22" => Some(N::F22),
+            "F23" => Some(N::F23),
+            "F24" => Some(N::F24),
+            _ => None,
+        };
+        let (key, text) = if let Some(n) = named {
+            let text = (n == N::Space && !self.ctrl && !self.alt).then(|| " ".into());
+            (Key::Named(n), text)
+        } else {
+            let s = KEYS
+                .iter()
+                .find(|(k, _)| *k == self.key)
+                .map(|(_, shown)| (*shown).to_string())
+                .unwrap_or_else(|| if self.shift { self.key.clone() } else { self.key.to_ascii_lowercase() });
+            let text = (!self.ctrl && !self.alt).then(|| s.clone());
+            (Key::Character(s.into()), text)
+        };
+        (key, text, mods)
     }
 
     /// As it is kept.
@@ -104,7 +183,7 @@ impl Chord {
         Self::of_key(&event.logical_key, event.physical_key, mods, typed)
     }
 
-    fn of_key(logical: &Key, physical: PhysicalKey, mods: ModifiersState, typed: bool) -> Vec<Chord> {
+    pub fn of_key(logical: &Key, physical: PhysicalKey, mods: ModifiersState, typed: bool) -> Vec<Chord> {
         let (ctrl, alt, shift) = (mods.control_key() || mods.super_key(), mods.alt_key(), mods.shift_key());
         // Ctrl with Alt is AltGr on many layouts: what types a letter isn't a shortcut.
         if ctrl && alt && typed {

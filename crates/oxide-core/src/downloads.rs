@@ -126,12 +126,20 @@ pub fn open_file(path: &Path, sure: bool) -> bool {
     if program && !sure {
         return false;
     }
+    if std::env::var_os("OXIDE_CAPTURE").is_some() {
+        tracing::info!(path = %path.display(), "captured window: not opening file");
+        return true;
+    }
     system::open(path);
     true
 }
 
 /// Shows a file in its folder.
 pub fn reveal_file(path: &Path) {
+    if std::env::var_os("OXIDE_CAPTURE").is_some() {
+        tracing::info!(path = %path.display(), "captured window: not revealing file");
+        return;
+    }
     system::reveal(path);
 }
 

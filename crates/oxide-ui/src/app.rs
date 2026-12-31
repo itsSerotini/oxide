@@ -22,12 +22,12 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey, NativeKeyCode, PhysicalKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
 pub(crate) use prefs::write_new;
 
-use crate::capture::Capture;
+use crate::capture::{Capture, Coords};
 use crate::chrome;
 use crate::commands::Command;
 use crate::settings::keys::{self, Chord};
@@ -242,6 +242,9 @@ struct WindowState {
     quitting: bool,
     capture: Option<Capture>,
     capture_frame_at: Option<Instant>,
+    capture_steps: std::collections::VecDeque<CaptureStep>,
+    capture_wait: Option<Instant>,
+    capture_say: bool,
     /// The next frame is kept, with this page (`looks_wrong.rs`).
     looks_wrong: Option<TabId>,
     /// The viewport size last sent to each tab's broker, and the latest one shown.
@@ -494,6 +497,9 @@ impl App {
             prefs,
             capture,
             capture_frame_at: None,
+            capture_steps: Default::default(),
+            capture_wait: None,
+            capture_say: false,
             looks_wrong: None,
             viewports: Default::default(),
             last_viewport: None,
@@ -867,19 +873,25 @@ impl ApplicationHandler<Wake> for App {
         // Windows may not ask a window outside the desktop to paint, so a captured one also
         // paints when its picture is wanted, and every second.
         if let Some(w) = self.win.as_mut()
-            && let Some(c) = &w.capture
+            && w.capture.is_some()
         {
             let now = Instant::now();
-            if c.is_wanted() && w.follow_orders(event_loop) {
+            let turn = w.follow_orders(event_loop);
+            if turn == CaptureTurn::Closed {
                 return;
             }
             let Some(c) = &w.capture else { return };
-            if c.is_wanted() || w.capture_frame_at.is_none_or(|t| now >= t) {
+            if turn == CaptureTurn::Frame || c.is_ready() || w.capture_frame_at.is_none_or(|t| now >= t) {
                 w.capture_frame_at = Some(now + Duration::from_secs(1));
                 w.frame(event_loop);
                 next = next_of(w);
             }
-            let look = now + Duration::from_millis(30);
+            let Some(c) = &w.capture else { return };
+            let look = match w.capture_wait {
+                Some(until) => until.min(w.capture_frame_at.unwrap_or(now + Duration::from_secs(1))),
+                None if c.is_reading() => now + Duration::from_millis(16),
+                None => now + Duration::from_millis(30),
+            };
             next = Some(next.map_or(look, |t| t.min(look)));
         }
         let flow = match next {
@@ -891,76 +903,60 @@ impl ApplicationHandler<Wake> for App {
 }
 
 /// Whether a key types something.
-fn types(event: &KeyEvent) -> bool {
-    event.text.as_ref().is_some_and(|t| !t.is_empty() && !t.chars().any(char::is_control))
+fn types(text: Option<&str>) -> bool {
+    text.is_some_and(|t| !t.is_empty() && !t.chars().any(char::is_control))
 }
 
 /// Whether a key does something in a page. Escape is for leaving things, keys like Shift do
 /// nothing alone, and those for the sound or the screen aren't meant for it.
-fn acts(event: &KeyEvent) -> bool {
+fn acts(logical_key: &Key, text: Option<&str>) -> bool {
     use NamedKey::*;
-    match event.logical_key {
+    match logical_key {
         Key::Character(_) => true,
         Key::Named(k) => matches!(
             k,
             Enter | Space | Tab | Backspace | Delete | ArrowUp | ArrowDown | ArrowLeft | ArrowRight | Home | End | PageUp | PageDown
         ),
-        _ => types(event),
+        _ => types(text),
     }
+}
+
+#[derive(PartialEq, Eq)]
+enum CaptureTurn {
+    Idle,
+    Frame,
+    Closed,
+}
+
+enum CaptureStep {
+    Order(crate::capture::Order),
+    Press,
+    Release,
+    Drag { coords: Coords, from: (f32, f32), to: (f32, f32), step: u32, steps: u32 },
 }
 
 /// The least time between two layouts of one document that its page hears of.
 const GEOMETRY_PACE: Duration = Duration::from_millis(100);
 
 impl WindowState {
-    /// Does what a wish for a picture asks for (`capture.rs`). `true`: the window is closed.
-    fn follow_orders(&mut self, event_loop: &ActiveEventLoop) -> bool {
-        use crate::capture::Order;
-        let orders = self.capture.as_mut().map(Capture::orders).unwrap_or_default();
-        if orders.is_empty() {
-            return false;
-        }
-        let tab = self.shell.browser.active_tab().map(|t| t.id);
-        let pane = tab.and_then(|t| self.shell.panes.iter().find(|p| p.0 == t)).map(|p| p.1);
-        for order in orders {
-            match order {
-                Order::Set(key, value) => {
-                    self.shell.settings.set(&key, &value);
-                }
-                Order::Size(w, h) => {
-                    let (now_w, now_h) = self.gfx.logical_size();
-                    if let Some(r) = pane {
-                        let size = winit::dpi::LogicalSize::new((now_w + w - r.w).max(300.0), (now_h + h - r.h).max(200.0));
-                        let _ = self.window.request_inner_size(size);
-                    }
-                }
-                Order::Open(address) => {
-                    let url = self.shell.typed(&address);
-                    self.shell.open_typed(&url);
-                }
-                Order::Scroll(y) => {
-                    if let Some(t) = tab {
-                        self.shell.page_scroll.insert(t, y);
-                        self.shell.scroll_jumps.insert(t);
-                    }
-                }
-                Order::Page => {
-                    let scale = self.gfx.scale();
-                    let whole = self.gfx.logical_size();
-                    if let (Some(r), Some(c)) = (pane, &mut self.capture) {
-                        let r = r.intersect(&Rect::new(0.0, 0.0, whole.0, whole.1));
-                        c.only([r.x, r.y, r.w, r.h].map(|n| (n * scale).round().max(0.0) as u32));
-                    }
-                }
-                Order::Quit => {
-                    if let Some(c) = &self.capture {
-                        c.say("quit");
-                    }
-                    self.close(event_loop, true);
-                    return true;
-                }
+    fn active_pane(&self) -> Option<Rect> {
+        let tab = self.shell.browser.active_tab().map(|t| t.id)?;
+        self.shell.panes.iter().find(|p| p.0 == tab).map(|p| p.1)
+    }
+
+    fn capture_move(&mut self, coords: Coords, x: f32, y: f32) {
+        let (wx, wy) = match coords {
+            Coords::Window => (x, y),
+            Coords::Page => {
+                let Some(r) = self.active_pane() else { return };
+                (r.x + x, r.y + y)
             }
-        }
+        };
+        let s = self.gfx.scale() as f64;
+        self.on_cursor(PhysicalPosition::new(wx as f64 * s, wy as f64 * s));
+    }
+
+    fn capture_say_state(&self) {
         if let (Some(t), Some(c)) = (self.shell.browser.active_tab(), &self.capture) {
             let of = |m: &std::collections::HashMap<_, f32>| m.get(&t.id).copied().unwrap_or(0.0);
             let stuck = self.shell.browser.is_unresponsive(t.id);
@@ -968,7 +964,155 @@ impl WindowState {
             let loading = t.load_progress().is_some();
             c.say(&format!("height {height}\nscroll {y}\nloading {loading}\nstuck {stuck}\nurl {}\ntitle {}\n", t.url(), t.title));
         }
-        false
+    }
+
+    /// Does what a wish for a picture asks for (`capture.rs`).
+    fn follow_orders(&mut self, event_loop: &ActiveEventLoop) -> CaptureTurn {
+        use crate::capture::Order;
+        if let Some(orders) = self.capture.as_mut().and_then(Capture::orders) {
+            self.capture_say = !orders.is_empty();
+            self.capture_steps.extend(orders.into_iter().map(CaptureStep::Order));
+            self.capture_wait = None;
+        }
+        let Some(c) = &self.capture else { return CaptureTurn::Idle };
+        if !c.is_reading() || c.is_ready() {
+            return CaptureTurn::Idle;
+        }
+        if let Some(until) = self.capture_wait {
+            if Instant::now() < until {
+                return CaptureTurn::Idle;
+            }
+            self.capture_wait = None;
+        }
+        let mut ran = false;
+        let mut yielded = false;
+        while let Some(step) = self.capture_steps.pop_front() {
+            ran = true;
+            match step {
+                CaptureStep::Order(Order::Set(key, value)) => {
+                    self.shell.settings.set(&key, &value);
+                }
+                CaptureStep::Order(Order::Size(w, h)) => {
+                    let (now_w, now_h) = self.gfx.logical_size();
+                    if let Some(r) = self.active_pane() {
+                        let size = winit::dpi::LogicalSize::new((now_w + w - r.w).max(300.0), (now_h + h - r.h).max(200.0));
+                        let _ = self.window.request_inner_size(size);
+                    }
+                }
+                CaptureStep::Order(Order::Open(address)) => {
+                    let url = self.shell.typed(&address);
+                    self.shell.open_typed(&url);
+                }
+                CaptureStep::Order(Order::Scroll(y)) => {
+                    if let Some(t) = self.shell.browser.active_tab().map(|t| t.id) {
+                        self.shell.page_scroll.insert(t, y);
+                        self.shell.scroll_jumps.insert(t);
+                    }
+                }
+                CaptureStep::Order(Order::Page) => {
+                    let scale = self.gfx.scale();
+                    let whole = self.gfx.logical_size();
+                    if let Some(r) = self.active_pane()
+                        && let Some(c) = &mut self.capture
+                    {
+                        let r = r.intersect(&Rect::new(0.0, 0.0, whole.0, whole.1));
+                        c.only([r.x, r.y, r.w, r.h].map(|n| (n * scale).round().max(0.0) as u32));
+                    }
+                }
+                CaptureStep::Order(Order::Quit) => {
+                    if let Some(c) = &self.capture {
+                        c.say("quit");
+                    }
+                    self.capture_steps.clear();
+                    self.capture_wait = None;
+                    self.close(event_loop, true);
+                    return CaptureTurn::Closed;
+                }
+                CaptureStep::Order(Order::Wait(ms)) => {
+                    self.capture_wait = Some(Instant::now() + Duration::from_millis(ms));
+                    yielded = true;
+                    break;
+                }
+                CaptureStep::Order(Order::Move(coords, x, y)) => {
+                    self.capture_move(coords, x, y);
+                    yielded = true;
+                    break;
+                }
+                CaptureStep::Order(Order::Click(coords, x, y)) => {
+                    self.capture_steps.push_front(CaptureStep::Release);
+                    self.capture_steps.push_front(CaptureStep::Press);
+                    self.capture_move(coords, x, y);
+                    yielded = true;
+                    break;
+                }
+                CaptureStep::Order(Order::Down(coords, x, y)) => {
+                    self.capture_steps.push_front(CaptureStep::Press);
+                    self.capture_move(coords, x, y);
+                    yielded = true;
+                    break;
+                }
+                CaptureStep::Order(Order::Up(coords, x, y)) => {
+                    self.capture_steps.push_front(CaptureStep::Release);
+                    self.capture_move(coords, x, y);
+                    yielded = true;
+                    break;
+                }
+                CaptureStep::Order(Order::Drag(coords, x1, y1, x2, y2)) => {
+                    let dist = (x2 - x1).hypot(y2 - y1).ceil() as u32;
+                    let steps = (dist / 16).clamp(4, 20);
+                    self.capture_steps.push_front(CaptureStep::Release);
+                    self.capture_steps.push_front(CaptureStep::Drag { coords, from: (x1, y1), to: (x2, y2), step: 1, steps });
+                    self.capture_steps.push_front(CaptureStep::Press);
+                    self.capture_move(coords, x1, y1);
+                    yielded = true;
+                    break;
+                }
+                CaptureStep::Order(Order::Type(text)) => {
+                    for ch in text.chars() {
+                        let s = ch.to_string();
+                        let key = if ch == ' ' { Key::Named(NamedKey::Space) } else { Key::Character(s.as_str().into()) };
+                        self.press(&key, Some(s.as_str()), ModifiersState::empty(), event_loop);
+                    }
+                    yielded = true;
+                    break;
+                }
+                CaptureStep::Order(Order::Key(chord)) => {
+                    let (key, text, mods) = chord.to_key();
+                    self.press(&key, text.as_deref(), mods, event_loop);
+                    yielded = true;
+                    break;
+                }
+                CaptureStep::Press => {
+                    self.on_mouse(ElementState::Pressed, MouseButton::Left, event_loop);
+                    yielded = true;
+                    break;
+                }
+                CaptureStep::Release => {
+                    self.on_mouse(ElementState::Released, MouseButton::Left, event_loop);
+                    yielded = true;
+                    break;
+                }
+                CaptureStep::Drag { coords, from, to, step, steps } => {
+                    let t = step as f32 / steps as f32;
+                    self.capture_move(coords, from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+                    if step < steps {
+                        self.capture_steps.push_front(CaptureStep::Drag { coords, from, to, step: step + 1, steps });
+                    }
+                    yielded = true;
+                    break;
+                }
+            }
+        }
+        if !yielded && self.capture_steps.is_empty() && self.capture_wait.is_none() {
+            if std::mem::take(&mut self.capture_say) {
+                self.capture_say_state();
+            }
+            if let Some(c) = &mut self.capture {
+                c.ready();
+            }
+            return CaptureTurn::Frame;
+        }
+        if ran { CaptureTurn::Frame } else { CaptureTurn::Idle }
     }
 
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
@@ -2010,7 +2154,19 @@ impl WindowState {
     }
 
     fn page_key(&mut self, event: &KeyEvent, down: bool) -> bool {
-        let heard = if down { None } else { self.page_keys.remove(&event.physical_key) };
+        self.page_key_press(&event.logical_key, event.physical_key, event.text.as_deref(), event.repeat, self.modifiers, down)
+    }
+
+    fn page_key_press(
+        &mut self,
+        logical_key: &Key,
+        physical_key: PhysicalKey,
+        text: Option<&str>,
+        repeat: bool,
+        mods: ModifiersState,
+        down: bool,
+    ) -> bool {
+        let heard = if down { None } else { self.page_keys.remove(&physical_key) };
         let Some(tab) = self.key_target() else { return false };
         let page = self.shell.page_of(tab).map(|(nav, _)| (tab, nav));
         // A page hears that a key was let go only if it heard that it was pressed.
@@ -2018,25 +2174,25 @@ impl WindowState {
             return false;
         }
         if let Some(page) = page.filter(|_| down) {
-            self.page_keys.insert(event.physical_key, page);
+            self.page_keys.insert(physical_key, page);
         }
         // A key that is held doesn't say it again and again.
-        if down && !event.repeat && acts(event) {
+        if down && !repeat && acts(logical_key, text) {
             // Shortcuts are for the browser or for what is typed, not for files.
-            let shortcut = (self.modifiers.control_key() || self.modifiers.alt_key() || self.modifiers.super_key()) && !types(event);
+            let shortcut = (mods.control_key() || mods.alt_key() || mods.super_key()) && !types(text);
             self.clicks.key(&self.shell, tab, !shortcut);
-            if let Some((_, nav)) = page.filter(|_| event.logical_key == Key::Named(NamedKey::Tab)) {
+            if let Some((_, nav)) = page.filter(|_| *logical_key == Key::Named(NamedKey::Tab)) {
                 self.shell.passwords.came(tab, nav, None);
             }
             self.typed_in(tab);
         }
-        if let Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::Home | NamedKey::End) = event.logical_key
+        if let Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::Home | NamedKey::End) = logical_key
             && let Some((node, rows)) = self.shell.rows_at_caret(tab)
         {
             self.loader.send(tab, oxide_core::script::HostMsg::Rows(node, rows));
         }
         let key = oxide_core::script::KeyInput {
-            key: match (&event.logical_key, event.text.as_deref()) {
+            key: match (logical_key, text) {
                 (Key::Character(s), _) => s.to_string(),
                 (Key::Named(NamedKey::Space), _) => " ".into(),
                 (Key::Named(n), _) => format!("{n:?}"),
@@ -2045,18 +2201,18 @@ impl WindowState {
                 (_, Some(t)) if !t.is_empty() && !t.chars().any(char::is_control) => t.to_string(),
                 _ => "Unidentified".into(),
             },
-            code: match event.physical_key {
+            code: match physical_key {
                 PhysicalKey::Code(c) => format!("{c:?}"),
                 PhysicalKey::Unidentified(_) => String::new(),
             },
-            text: event.text.as_ref().map(|t| t.to_string()),
+            text: text.map(str::to_string),
             mods: oxide_core::script::Modifiers {
-                shift: self.modifiers.shift_key(),
-                ctrl: self.modifiers.control_key(),
-                alt: self.modifiers.alt_key(),
-                meta: self.modifiers.super_key(),
+                shift: mods.shift_key(),
+                ctrl: mods.control_key(),
+                alt: mods.alt_key(),
+                meta: mods.super_key(),
             },
-            repeat: event.repeat,
+            repeat,
         };
         if down && (key.mods.ctrl || key.mods.meta) && matches!(key.key.to_ascii_lowercase().as_str(), "c" | "x") {
             self.copy_request = Some((tab, Instant::now()));
@@ -2466,22 +2622,41 @@ impl WindowState {
     }
 
     fn on_key(&mut self, event: &KeyEvent, event_loop: &ActiveEventLoop) {
-        let ctrl = self.modifiers.control_key() || self.modifiers.super_key();
-        let alt = self.modifiers.alt_key();
-        let shift = self.modifiers.shift_key();
-        let char_key = match &event.logical_key {
+        self.press_with(&event.logical_key, event.physical_key, event.text.as_deref(), event.repeat, self.modifiers, event_loop);
+    }
+
+    fn press(&mut self, key: &Key, text: Option<&str>, mods: ModifiersState, event_loop: &ActiveEventLoop) {
+        let physical = PhysicalKey::Unidentified(NativeKeyCode::Unidentified);
+        self.press_with(key, physical, text, false, mods, event_loop);
+        self.page_key_press(key, physical, text, false, mods, false);
+    }
+
+    fn press_with(
+        &mut self,
+        logical_key: &Key,
+        physical_key: PhysicalKey,
+        text: Option<&str>,
+        repeat: bool,
+        mods: ModifiersState,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let ctrl = mods.control_key() || mods.super_key();
+        let alt = mods.alt_key();
+        let shift = mods.shift_key();
+        let char_key = match logical_key {
             Key::Character(s) => s.to_lowercase(),
             _ => String::new(),
         };
         self.window.request_redraw();
-        let chords = Chord::of_press(event, self.modifiers);
+        let typed = text.is_some_and(|t| t.chars().any(|c| !c.is_control() && !c.is_ascii()));
+        let chords = Chord::of_key(logical_key, physical_key, mods, typed);
         let cmd = keys::command(&self.shell.settings, &chords);
 
         if self.shell.palette.open {
             let rows = chrome::palette_visible_rows(self.gfx.logical_size().1, &self.shell.theme().tokens);
             let pal = &mut self.shell.palette;
             pal.opened_at = Instant::now(); // keep the caret solid while typing
-            match &event.logical_key {
+            match logical_key {
                 Key::Named(NamedKey::Escape) => pal.hide(),
                 Key::Named(NamedKey::Enter) => {
                     // (Of all that was typed, also since the last picture.)
@@ -2506,7 +2681,7 @@ impl WindowState {
                 _ if matches!(cmd, Some(Command::Palette | Command::OpenAddress)) => pal.hide(),
                 _ if !ctrl && !alt || (ctrl && alt) => {
                     // Ctrl+Alt is AltGr on many layouts; let its characters through.
-                    if let Some(text) = &event.text {
+                    if let Some(text) = text {
                         let typed: String = text.chars().filter(|c| !c.is_control()).collect();
                         if !typed.is_empty() {
                             pal.insert(&typed);
@@ -2520,7 +2695,7 @@ impl WindowState {
 
         // An open select popup takes the keys.
         if let Some(pop) = self.shell.select.as_mut() {
-            match &event.logical_key {
+            match logical_key {
                 Key::Named(NamedKey::ArrowDown) => pop.step(1),
                 Key::Named(NamedKey::ArrowUp) => pop.step(-1),
                 Key::Named(NamedKey::Enter | NamedKey::Space) => {
@@ -2537,12 +2712,12 @@ impl WindowState {
         // So does an open picker.
         if let Some(picker) = &self.shell.picker {
             let close = picker.close();
-            match &event.logical_key {
+            match logical_key {
                 Key::Named(NamedKey::Escape) => self.apply(close, event_loop),
                 Key::Named(NamedKey::Tab) => self.ui_state.cycle_focus(shift),
                 key => {
                     let edits = self.ui_state.editing.is_some();
-                    let edit = self.edit_key(event, &char_key).filter(|k| edits || is_way(k));
+                    let edit = self.edit_key(logical_key, text, mods, &char_key).filter(|k| edits || is_way(k));
                     if let Some(k) = edit {
                         self.input.keys.push(k);
                     } else if matches!(key, Key::Named(NamedKey::Enter | NamedKey::Space)) && self.ui_state.focus_visible {
@@ -2554,7 +2729,7 @@ impl WindowState {
         }
 
         if let Some(menu) = self.shell.page_menu.as_mut() {
-            match &event.logical_key {
+            match logical_key {
                 Key::Named(NamedKey::ArrowDown) => menu.step(1),
                 Key::Named(NamedKey::ArrowUp) => menu.step(-1),
                 Key::Named(NamedKey::Enter | NamedKey::Space) => {
@@ -2569,7 +2744,7 @@ impl WindowState {
 
         if let Some(menu) = self.shell.bar_menu.as_mut() {
             let marks = &self.shell.browser.bookmarks;
-            match &event.logical_key {
+            match logical_key {
                 Key::Named(NamedKey::ArrowDown) => menu.step(marks, 1),
                 Key::Named(NamedKey::ArrowUp) => menu.step(marks, -1),
                 Key::Named(NamedKey::ArrowLeft) => drop(menu.leave()),
@@ -2585,13 +2760,13 @@ impl WindowState {
             return;
         }
 
-        if self.arrange_key(event, shift, &char_key, event_loop) {
+        if self.arrange_key(logical_key, text, mods, shift, &char_key, event_loop) {
             return;
         }
 
         // The settings page listens for a new shortcut.
         if self.shell.settings_page.is_recording() {
-            if event.logical_key == Key::Named(NamedKey::Escape) {
+            if *logical_key == Key::Named(NamedKey::Escape) {
                 self.shell.settings_page.stop_recording();
             } else if let Some(c) = chords.into_iter().next() {
                 self.shell.settings_page.pressed(&mut self.shell.settings, c);
@@ -2601,7 +2776,7 @@ impl WindowState {
 
         // The clear-data sheet is modal: Esc closes it, and keys never reach the page.
         if self.shell.clear_data.open {
-            match &event.logical_key {
+            match logical_key {
                 Key::Named(NamedKey::Escape) => self.shell.clear_data.open = false,
                 Key::Named(NamedKey::Tab) => self.ui_state.cycle_focus(shift),
                 Key::Named(NamedKey::Enter | NamedKey::Space) if self.ui_state.focus_visible => self.input.activate = true,
@@ -2610,25 +2785,25 @@ impl WindowState {
             return;
         }
 
-        if self.password_key(event) {
+        if self.password_key(logical_key, mods) {
             return;
         }
 
         // A text field of the window has the keyboard, or a slider that wants the arrows.
         // (Or the bar that looks for text will: it was just asked for.)
         if self.ui_state.editing.is_some() || self.shell.find.takes_keys() || self.shell.focus_search {
-            if let Some(k) = self.edit_key(event, &char_key) {
+            if let Some(k) = self.edit_key(logical_key, text, mods, &char_key) {
                 self.input.keys.push(k);
                 return;
             }
         } else if self.ui_state.arrows.is_some()
-            && let Some(k) = self.edit_key(event, "").filter(is_way)
+            && let Some(k) = self.edit_key(logical_key, text, mods, "").filter(is_way)
         {
             self.input.keys.push(k);
             return;
         }
 
-        if self.shell.shield.open && event.logical_key == Key::Named(NamedKey::Escape) {
+        if self.shell.shield.open && *logical_key == Key::Named(NamedKey::Escape) {
             self.shell.shield.open = false;
             return;
         }
@@ -2636,7 +2811,7 @@ impl WindowState {
         // Typing into the DevTools console.
         if self.shell.devtools.input_focused {
             let dt = &mut self.shell.devtools;
-            match &event.logical_key {
+            match logical_key {
                 Key::Named(NamedKey::Escape) => dt.input_focused = false,
                 Key::Named(NamedKey::Enter) => {
                     if let Some(a) = crate::devtools::submit_input(&mut self.shell) {
@@ -2655,7 +2830,7 @@ impl WindowState {
                 Key::Named(NamedKey::ArrowDown) => dt.recall(false),
                 Key::Named(NamedKey::F12) => dt.toggle(),
                 _ if !ctrl && !alt || (ctrl && alt) => {
-                    if let Some(text) = &event.text {
+                    if let Some(text) = text {
                         dt.input.extend(text.chars().filter(|c| !c.is_control()));
                     }
                 }
@@ -2663,13 +2838,13 @@ impl WindowState {
             }
             return;
         }
-        if self.shell.devtools.picking && matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+        if self.shell.devtools.picking && matches!(logical_key, Key::Named(NamedKey::Escape)) {
             self.shell.devtools.picking = false;
             return;
         }
 
         // The menu of what the keyboard is at.
-        let menu = event.logical_key == Key::Named(NamedKey::ContextMenu) || shift && event.logical_key == Key::Named(NamedKey::F10);
+        let menu = *logical_key == Key::Named(NamedKey::ContextMenu) || shift && *logical_key == Key::Named(NamedKey::F10);
         if menu && self.ui_state.focus.is_some() && self.ui_state.focus_visible {
             self.input.menu = true;
             return;
@@ -2695,7 +2870,7 @@ impl WindowState {
             && !alt
             && char_key == "v"
             && let Some(tab) = self.key_target()
-            && self.page_key(event, true)
+            && self.page_key_press(logical_key, physical_key, text, repeat, mods, true)
         {
             if let Some(text) = clipboard_text().filter(|t| !t.is_empty() && t.len() <= 16 << 20) {
                 self.loader.send(tab, oxide_core::script::HostMsg::Paste(text));
@@ -2703,15 +2878,15 @@ impl WindowState {
             return;
         }
         // A page that was clicked last gets the keys browser shortcuts didn't take.
-        if self.page_key(event, true) {
-            if matches!(event.logical_key, Key::Named(NamedKey::Escape)) && self.shell.zen {
+        if self.page_key_press(logical_key, physical_key, text, repeat, mods, true) {
+            if matches!(logical_key, Key::Named(NamedKey::Escape)) && self.shell.zen {
                 self.apply(Action::Run(Command::ToggleZen), event_loop);
             }
             return;
         }
 
         // Keyboard focus traversal for the chrome.
-        match &event.logical_key {
+        match logical_key {
             Key::Named(NamedKey::Tab) => self.ui_state.cycle_focus(shift),
             Key::Named(NamedKey::Enter | NamedKey::Space) if self.ui_state.focus_visible => {
                 self.input.activate = true;
@@ -2747,14 +2922,22 @@ impl WindowState {
 
     /// Gives a key to what is open of [`crate::arrange`], which then gets all of them: no page
     /// hears any. Returns whether something is.
-    fn arrange_key(&mut self, event: &KeyEvent, shift: bool, char_key: &str, event_loop: &ActiveEventLoop) -> bool {
+    fn arrange_key(
+        &mut self,
+        logical_key: &Key,
+        text: Option<&str>,
+        mods: ModifiersState,
+        shift: bool,
+        char_key: &str,
+        event_loop: &ActiveEventLoop,
+    ) -> bool {
         use crate::arrange::{Do, Part};
         if !self.shell.arrange.is_open() {
             return false;
         }
-        let Key::Named(key) = &event.logical_key else {
+        let Key::Named(key) = logical_key else {
             if self.shell.arrange.naming.is_some()
-                && let Some(k) = self.edit_key(event, char_key)
+                && let Some(k) = self.edit_key(logical_key, text, mods, char_key)
             {
                 self.input.keys.push(k);
             }
@@ -2792,7 +2975,7 @@ impl WindowState {
         }
         if self.shell.arrange.naming.is_some()
             && self.ui_state.editing.is_some()
-            && let Some(k) = self.edit_key(event, char_key)
+            && let Some(k) = self.edit_key(logical_key, text, mods, char_key)
         {
             self.input.keys.push(k);
             return true;
@@ -2810,18 +2993,17 @@ impl WindowState {
     }
 
     /// What a key does in a text field of the window; `None`: nothing there.
-    fn edit_key(&self, event: &KeyEvent, char_key: &str) -> Option<EditKey> {
+    fn edit_key(&self, logical_key: &Key, text: Option<&str>, mods: ModifiersState, char_key: &str) -> Option<EditKey> {
         use NamedKey as N;
-        let m = self.modifiers;
-        let (ctrl, alt, select) = (m.control_key() || m.super_key(), m.alt_key(), m.shift_key());
+        let (ctrl, alt, select) = (mods.control_key() || mods.super_key(), mods.alt_key(), mods.shift_key());
         // (Ctrl with Alt is AltGr on many layouts, which types.)
-        if let Some(t) = event.text.as_ref().filter(|_| types(event) && ctrl == alt) {
+        if let Some(t) = text.filter(|_| types(text) && ctrl == alt) {
             return Some(EditKey::Insert(t.to_string()));
         }
         if alt {
             return None;
         }
-        Some(match &event.logical_key {
+        Some(match logical_key {
             Key::Named(N::Backspace) => EditKey::Backspace { word: ctrl },
             Key::Named(N::Delete) if !(ctrl && select) => EditKey::Delete { word: ctrl },
             Key::Named(N::ArrowLeft) => EditKey::Left { word: ctrl, select },

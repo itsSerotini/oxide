@@ -219,6 +219,7 @@ mod wasapi {
             }
         };
         let ch = channels as usize;
+        let quiet = std::env::var_os("OXIDE_CAPTURE").is_some();
         let mut started = false;
         // Device position (in its clock's units) at the last flush.
         let mut origin: u64 = 0;
@@ -264,7 +265,7 @@ mod wasapi {
                         match d.render.GetBuffer(n as u32) {
                             Ok(p) => {
                                 let out = std::slice::from_raw_parts_mut(p as *mut f32, n * ch);
-                                let vol = f32::from_bits(s.volume.load(Ordering::Relaxed));
+                                let vol = if quiet { 0.0 } else { f32::from_bits(s.volume.load(Ordering::Relaxed)) };
                                 for (o, v) in out.iter_mut().zip(q.samples.drain(..n * ch)) {
                                     // The samples come from a page.
                                     *o = if v.is_finite() { (v * vol).clamp(-1.0, 1.0) } else { 0.0 };
