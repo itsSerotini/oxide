@@ -1,6 +1,6 @@
-# Oxide — Handoff after Phase 27
+# Oxide — Handoff after Phase 29
 
-> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; Phase 17 (smoothness) is in §6n; Phase 18 (settings) is in §6o; the first part of Phase 19 (downloads that go on, windows, default browser) is in §6p; Phase 20 (tabs) is in §6q; Phase 21 (forms) is in §6r; Phase 25 (private windows, permissions, passwords) is in §6v; Phase 26 (modern CSS) is in §6w; Phase 27 (the installer, updates by themselves) is in §6x; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline.
+> Phase 4 is in §6; Phase 5 (persistence, process isolation, hang detection, DevTools, clearing data, cookie and cache fixes) is in §6b; Phase 6 (layout fidelity and responsiveness) is in §6c; Phase 7 (modules, iframes, web components, input, storage, WebSockets, canvas) is in §6d; Phase 8 (real sites: Google and YouTube) is in §6e; Phase 9 (video playback) is in §6f; Phase 10 (speed, Web Workers, paint and CSS gaps) is in §6g; Phase 11 (V8 replaces the Boa engine) is in §6h; Phases 12 to 14 (real sites, YouTube's watch page, using websites) are in §6i to §6k; Phase 15 (stronger security) is in §6l; Phase 16 (everyday features) is in §6m; Phase 17 (smoothness) is in §6n; Phase 18 (settings) is in §6o; the first part of Phase 19 (downloads that go on, windows, default browser) is in §6p; Phase 20 (tabs) is in §6q; Phase 21 (forms) is in §6r; Phase 25 (private windows, permissions, passwords) is in §6v; Phase 26 (modern CSS) is in §6w; Phase 27 (the installer, updates by themselves) is in §6x; next steps and gotchas are in §8. Sections 1–5 describe the Phase 3 pipeline the later phases build on; where they changed it they say so inline. Phase 29 (sites beside Edge) is in §6z; §6y is Phase 28, on its own branch.
 
 Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-18 after Phase 7; §6e, §1 and §8 updated the same day for Phase 8; §6f, §1 and §8 updated 2026-12-19 for Phase 9; §6g, §1 and §8 updated 2026-12-20 for Phase 10; §6h, §1, §2 and §8 updated 2026-12-22 for Phase 11; §6i, §1 and §8 updated the same day for Phase 12, and §6j, §1 and §8 for Phase 13; §6k, §1 and §8 updated 2026-12-23 for Phase 14, §6l, §1 and §8 the same day for Phase 15, and §6m, §1, §6l's table and §8 for Phase 16; §6n, §1, §3.3–§3.5, §5 and §8 updated 2026-12-24 for Phase 17, §6o, §1, §3.1 and §8 for Phase 18, §6p, §1 and §8 for Phase 19's first part, §6q for Phase 20 and §6r for Phase 21. Sections 6–6g describe Boa where they say so: that engine is gone, and §6h says what took its place. Everything below was checked in the code. Roadmap items not yet built are labelled as not built.
 
@@ -13,10 +13,10 @@ Audited 2026-12-16 against the working tree; §6d, §1 and §8 updated 2026-12-1
 | Check (Windows 11, Rust 1.100.1, RTX 5060 Ti / Vulkan) | Result |
 |---|---|
 | `cargo check --workspace` | clean (MSRV 1.91 checked) |
-| `cargo test --workspace` | **1,175 passed**, 0 failed, 1 ignored (live-network test) |
+| `cargo test --workspace` | **1,287 passed**, 0 failed, 1 ignored (live-network test) |
 | `cargo clippy --workspace --all-targets` | 0 warnings |
-| Tests per crate (after Phase 27) | net 69 (+1 ignored) · html 24 + 17 · css 115 · layout 119 · gfx 15 · media 44 · pass 56 · setup 33 + 1 + the whole way · core 189 + 50 (page thread, sandbox, stored data) · ui 200 · js 205 · bench 4 · wpt 5 · oxide (bin) 28 (renderer processes) |
-| `cargo run --release -p oxide-wpt` | web platform tests: 59,354 of the 85,640 subtests in the pages it compares pass (§6k, §6n, §6s to §6w); CI fails when one that passed stops passing |
+| Tests per crate (after Phase 29) | net 71 (+1 ignored) · html 24 + 17 · css 136 · layout 165 · gfx 24 · media 44 · pass 56 · setup 33 + 1 + the whole way · core 202 + 50 (page thread, sandbox, stored data) · ui 204 · js 221 · bench 4 · wpt 5 · sites 1 · oxide (bin) 28 (renderer processes) |
+| `cargo run --release -p oxide-wpt` | web platform tests: 61,537 of the 87,744 subtests in the pages it compares pass (§6k, §6n, §6s to §6w); CI fails when one that passed stops passing |
 | `cargo bench -p oxide-bench` | criterion benches (§6g); CI runs them once with `-- --test` |
 
 Run the live-network tests with `cargo test -p oxide-net -- --ignored`.
@@ -579,7 +579,7 @@ URL ──► oxide_net::Request ──► NetClient::fetch ──► oxide_net:
 - **Responsiveness:** media queries and `vw`/`vh` are evaluated once per load, not on resize.
 - **Network:**
   - Missing: HTTP/3, DNS prefetch, (Compression, a content blocker (§6m), the disk cache, `Vary`, `Expires` on cookies, persistent cookies and the public-suffix list were added later.)
-  - No `Referer` or `Sec-Fetch-*` headers (`Origin` is sent for CORS since Phase 4).
+  - No `Sec-Fetch-*` headers (`Origin` is sent for CORS since Phase 4, `Referer` for what a page loads since Phase 29).
   - The user agent advertises Windows unconditionally.
 - **Platform:** the macOS window attributes (`app.rs`) were never compiled; Linux is untested. Windows has an installer (§6m); other systems have none. (The app icon was added; §7.)
 - **Persistence:** *added in Phase 5* (§6b).
@@ -811,7 +811,7 @@ Done on top of Phase 5, in `docs/history.md` Milestone 2 order. Each item has un
   - **Transforms:** `transform` is reduced to scale and translation about `transform-origin`, and applied while flattening to everything the box paints, its hit and link regions, and positioned descendants (`display::Xf`).
   - **Not rendered:** rotation and skew, true opacity groups, and per-corner radii on gradients and images (they use the top-left radius).
 - **6.5 Web fonts.**
-  - The parser keeps `@font-face` rules. `oxide-core/fonts.rs` picks the first usable source (WOFF2, WOFF, TrueType, OpenType), fetches up to 32 per page after the page is shown, and decodes them (WOFF2 via `woff2-patched`, WOFF 1.0 via `flate2`).
+  - The parser keeps `@font-face` rules. `oxide-core/fonts.rs` picks the first usable source (WOFF2, WOFF, TrueType, OpenType), fetches up to 32 per page after the page is shown, and decodes them (WOFF2 via `woff2-patched`, since Phase 29 `woff2.rs`, WOFF 1.0 via `flate2`).
   - `TextSystem::add_font` registers each font under its CSS family name in both the UI's and the worker's text systems. `Page.fonts.version()` is part of the layout key.
   - **Limits:** fonts are registered browser-wide (not scoped per page), and `unicode-range` and `font-display` are ignored.
 - **6.6 CSS Grid.**
@@ -2045,6 +2045,85 @@ What is saved is the page as it is now, with sheets, pictures and the fonts it h
 
 ---
 
+## 6z. Phase 29: overall internet compatibility
+
+Fifty known sites were put beside Edge, before and after. Repairs are for what the web asks, never for one site: no names of sites in the code, no other user agent, no way around checks for bots. (§6y is Phase 28, on a branch of its own.)
+
+| | Right | Small faults | Broken |
+|---|---|---|---|
+| Before (`0129043`) | 5 | 26 | 19 |
+| After | 33 | 16 | 1 |
+
+### Comparing (`crates/oxide-sites`)
+
+- `cargo run --release -p oxide-sites` opens the sites of `sites.txt` in Edge and in Oxide at 1280 × 800, takes pictures at 0, 1600 and 4000 px and writes `target/sites/index.html` with Edge on the left. Names as arguments take some sites; `name=address` any other page. Local pages work too, which is the quickest way to try one rule.
+- `marks.txt` holds the marks, given by looking at the pictures. Pictures and pages of others stay out of the repository.
+- Edge must run `--inprivate`: with only an empty profile it signs in with the account of Windows by itself.
+- Oxide runs with `OXIDE_CAPTURE`, a profile of its own and the ad blocker off, as Edge has none.
+- "Looks Wrong Here" in a page's menu (`looks_wrong.rs`) keeps picture, page and sizes under `Oxide looks wrong` in the downloads folder. Nothing is sent.
+
+### What was wrong, by how many sites it touched
+
+| Cause | Where it is now |
+|---|---|
+| Web fonts: weights, characters missing in a font, names, WOFF2 with packed tables | `oxide-gfx/faces.rs` picks a font for each character as CSS says; `oxide-core/woff2.rs` replaces `woff2-patched` |
+| Line heights, line breaking, what is out of flow within a line | `layout/lines.rs` |
+| Flex and grid: basis, largest and least sizes, baselines, order, tracks | `layout/flex.rs` (new), `layout/grid.rs` |
+| Signs: SVG in pages, `::before` with pictures, masks, `currentcolor` | `oxide-core/svg.rs`, `style/svg.rs`, `oxide-html/svg_names.rs` |
+| Order of scripts, a picture's `load` reaching the window (this hung Reddit, Globo and Netflix), orders for pictures and scrolling that got lost | `renderer.rs`, `prelude.js` |
+| Shadow trees: slots, `::part()`, rules that got out | `shadow.rs`, `selector.rs` |
+| Nesting, dotted and dashed lines, conic gradients, text filled with a background, `filter`, `clip-path`, `backdrop-filter`, blending, turning in space | `look.rs`, `transform.rs`, `oxide-ui/lines.rs`, `gradient.rs`, `image.wgsl` |
+| Servers that give pictures only to their own pages | `oxide-net/referrer.rs` |
+| Tables: collapsed borders, shares of columns | `collapse.rs` |
+| Boxes measured by scripts before they were laid out again (CNN's menu never came to an end) | `oxide-js/measure.rs` |
+
+### Things to know
+
+- **A box a script measures** (`bring_up_to_date`) is laid out again if something in it changed. If the change was elsewhere, only while a small share of the time went into it. After 16 old answers in a row one layout is let through, and then after twice as many: loops that wait for a size come to an end.
+- **`style.setProperty`** leaves what was there when a script sets something the property doesn't know.
+- **Colours** in gradients are mixed where they are told to. Computed styles still give `rgb()` for `oklch()`, `lab()` and `color-mix()`.
+- **`-webkit-fill-available` and `stretch`** count for widths. As heights they are `auto`.
+- **`Referer`** is sent with what a page loads, by its policy. Going to another page in a tab sends none, and `document.referrer` stays empty.
+- **The user agent says Oxide.** Google, Spotify, Instagram and Facebook choose simpler pages or other style sheets by it, and Bradesco's server refuses its pictures because of the web address in it. Nothing was done about that: it is a decision, not a repair.
+
+### Putting it together with Phase 28
+
+A trial merge with `8c8ca5e` gave 15 small clashes in 10 files: `NEXT_STEPS.md`, `core/page.rs`, `js/lib.rs`, `js/measure.rs`, `js/modules.rs`, `prelude.js`, `layout/text.rs`, `net/client.rs`, `net/lib.rs` and `ui/webview.rs`. (Commit `803354f` came later and changed `measure.rs` again.) To look after:
+
+- `matrix.js` and `xml.js` belong in the snapshot, and new natives in `natives.txt`.
+- Measuring for scripts must know both the page's fonts (28-c) and this phase's font features and line heights.
+- Asking again after a silent connection, and `Referer`, must also hold for HTTP/3 and for requests made early.
+- The order of scripts must stay as it is here when they are fetched early.
+
+### Lessons
+
+- **Look at pictures before anything else.** Nearly every cause was found by cutting a page down until the fault was alone, not by reading the code.
+- **Ten seconds are part of the comparison.** Several small faults left are only things that come later than in Edge.
+- **Compare a page with itself first.** Sites change from one minute to the next, and show different things to different visitors.
+
+### Checked
+
+All of it on the last commit of the phase that changes code (`c2601f5`), on Windows:
+
+- Format, clippy without a warning, 1,287 tests, `cargo +1.91 check --workspace --all-targets`, the benches once.
+- Web platform tests: 61,537 of the 87,744 checks in the pages that are compared pass (59,354 of 85,640 before). `css/css-nesting` is new in the subset. **65 pages pass fewer or other checks than before and were recorded so.** Most passed for a wrong reason: `style.setProperty()` kept any nonsense, so a test that sets a value and reads it back passed without Oxide knowing the value, and turning in space did nothing. Others (`position-absolute-in-inline*`) count on the width of a test font while a script measures, which is estimated here; Phase 28 measures with the page's fonts. Real losses that are left: 29-K in [NEXT_STEPS.md](NEXT_STEPS.md).
+- Twelve sites were photographed again with the last code: no difference that isn't the site's own.
+
+**Speed**, beside the commit the phase began with, both built the same way:
+
+| | Layout, again | Styling |
+|---|---|---|
+| Rust docs, `Vec` (6,617 boxes) | 45.6 → 46.5 ms | 15.6 → 18.3 ms |
+| Wikipedia, Rust (1,929 boxes) | 16.0 → 17.8 ms | 10.7 → 12.6 ms |
+| Hacker News | 0.70 → 0.77 ms | 1.7 → 2.1 ms |
+| Bench page, large | 39.9 → 46.4 ms | 205 → 214 ms |
+| Bench page, small | 1.02 → 1.28 ms | 1.22 → 1.35 ms |
+
+It is still slower than before, more so on the bench pages, where measuring text costs nothing. At first it was much worse (the `Vec` page took 72 ms in the first comparison, made with a quicker kind of build): the features of a font were put together for every word. A `ComputedStyle` has grown from 1,240 to 1,328 bytes, and it is copied for every element (29-J). `Fragment`, `Item` and `Piece` in layout are moved about by the ten thousand as well: put what is rare in a `Box`.
+
+**A comparison of speed needs the same build on both sides.** Without link-time optimization the same code is about a quarter slower. To look for the cause, call `oxide_core::sampler::start_if_requested()` before a loop of `layout_document` and set `OXIDE_SAMPLE`.
+
+
 ## 7. Icon assets & icon rendering
 
 ### 7.1 Asset inventory (`assets/icon/`)
@@ -2146,7 +2225,7 @@ The middle stop `#D96B43` equals `tokens::ACCENT_COPPER`.
 - **Layout runs off the UI thread.** Anything that needs a page's `DisplayList` must cope with `layout_for` returning the previous layout, or `None` for a new page. Hit testing must use the list that is on screen.
 - **Two text systems.** The UI's and the layout worker's `TextSystem` must see the same fonts. New font sources go through `webview::register_fonts`, which both call.
 - **Scroll offsets.** Hit testing inside scroll containers must use `hit_at_scrolled` / `link_at_scrolled` with the tab's `element_scroll`; the plain `hit_at` ignores scrollers.
-- **Untrusted fonts.** Fonts are decoded in the browser process. `woff2-patched` is pure Rust with checked reads, but a panic there would abort a release build. Consider decoding in the renderer if that becomes a concern.
+- **Untrusted fonts.** Fonts are decoded in the browser process. `woff2.rs` is our own, with checked reads, but a panic there would abort a release build. Consider decoding in the renderer if that becomes a concern.
 
 **Phase 7**
 - **Frame ids are tab ids.** Anything keyed by `TabId` (layouts, scroll, selections, hosts, DevTools logs) also sees frames. Check `frames::is_frame` before treating an id as a browser tab, and route new per-page events through `FrameTree::dispatch` in `app.rs`.

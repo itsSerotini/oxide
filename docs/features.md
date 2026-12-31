@@ -23,7 +23,8 @@ The details, part by part. The short version is in the [README](../README.md), a
 - Media Queries Level 4, including range syntax and `prefers-color-scheme`.
 - `calc()`/`min()`/`max()`/`clamp()`, custom properties with `var()`, modern and legacy colour syntax up to `oklch()`, `color-mix()` and `light-dark()`.
 - Cascade with origins, `!important`, presentational hints and quirks-mode table rules; selector matching runs in parallel with `rayon`. Hover and focus changes restyle incrementally.
-- Shadow DOM style scoping: each shadow tree's `<style>` sheets apply inside it only, with `:host`, `:host()` and `::slotted()`.
+- Rules in rules (nesting), and `font-feature-settings`, `font-variant` and `text-decoration` with its styles.
+- Shadow DOM style scoping: each shadow tree's `<style>` sheets apply inside it only, with `:host`, `:host()`, `::slotted()` and `::part()`.
 
 **Layout** (`oxide-layout`)
 - Block flow with margin collapsing, floats and block formatting contexts.
@@ -41,7 +42,8 @@ The details, part by part. The short version is in the [README](../README.md), a
 - Text shaping and rasterisation through `glyphon` / cosmic-text, with a shared glyph atlas and shaping caches.
 - Images as GPU textures with mipmaps: PNG, JPEG, GIF, WebP, AVIF, ICO, BMP, SVG via `resvg`, and `data:` URLs, all decoded in the page's sandboxed process. GIF, WebP and APNG move, only while they are seen, and not with reduced motion.
 - `<picture>`, `srcset` with `sizes`, `object-fit` and `object-position`; several backgrounds on one box, with size, position, repeat, origin, clip and attachment; `mask-image`.
-- Linear, radial and repeating gradients, outer and inner `box-shadow`, per-corner `border-radius`, 2D `transform` (also `translate`, `rotate` and `scale`) and `@font-face` web fonts (WOFF2, WOFF, TrueType, OpenType).
+- Linear, radial, conic and repeating gradients, mixed in the colour space they ask for, outer and inner `box-shadow`, per-corner `border-radius`, `transform` (also `translate`, `rotate` and `scale`), also in space with `perspective`, and `@font-face` web fonts (WOFF2, WOFF, TrueType, OpenType).
+- `filter`, `backdrop-filter`, `mix-blend-mode`, `clip-path`, text shadows, text filled with a background, and dotted, dashed, double and wavy lines.
 - CSS transitions, `@keyframes` animations and `element.animate()`; `transform` and `opacity` move without a layout.
 - On-demand rendering with FIFO (vsync) presentation; an idle window draws nothing, and only what changed is painted again.
 
@@ -81,6 +83,8 @@ The details, part by part. The short version is in the [README](../README.md), a
   - Shortcuts for every command.
   - Search engines, what opens at start, the new-tab and home pages, downloads, page zoom, page fonts and languages.
   - Cookies, HTTPS, autoplay, pop-ups and clearing on exit, with exceptions for single sites.
+- "Looks Wrong Here" in a page's menu keeps a picture and the page in your downloads folder, for a report. Nothing is sent.
+- Forms say at the field what is missing, before they are sent.
 - Page zoom (`Ctrl++`, `Ctrl+-`, `Ctrl+0`, or `Ctrl` and the wheel), kept for each site.
 - Tabs that a page opens by itself are blocked and announced; you can let them through.
 - A context menu for links, images and the page itself.

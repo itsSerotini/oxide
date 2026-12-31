@@ -795,6 +795,26 @@ How it is built and what was checked: HANDOFF §6x. What is left: `NEXT_STEPS.md
 | 27-f (in part) | Oxide in `winget` | The manifests are made and checked; nothing was submitted |
 | 27-g ✅ | A script tries the whole way | `release/try.ps1`. Tried in a folder of its own, not yet in Windows Sandbox |
 
+### Phase 29 as it was done (2026-12-31) — overall internet compatibility
+
+How it is built, and the causes: HANDOFF §6z. What is left: `NEXT_STEPS.md`, 29-A to 29-K.
+
+| # | Part | Result |
+|---|---|---|
+| 29-1 ✅ | 50 sites beside Edge | `cargo run --release -p oxide-sites`; the marks are in `crates/oxide-sites/marks.txt`. Sites that only showed a check to both browsers were replaced |
+| 29-2 ✅ | Repairs, the most frequent causes first | Right: 5 before, 33 after. Small faults: 26, then 16. Broken: 19, then 1 (Bradesco, whose server refuses pictures because of Oxide's name) |
+| 29-3 ✅ | Pages that stop responding | Reddit, Globo and Netflix hung on a picture's `load` event that reached the window. CNN's menu waited for a size that never changed |
+| 29-4 ✅ (26-A, 26-C, 22-B) | Nesting, dotted and dashed lines, conic gradients, `background-clip: text`, `image-set()`, turning in space | And `filter`, `backdrop-filter`, `mix-blend-mode`, `clip-path`, text shadows. `css-nesting` is in the web tests' subset |
+| 29-a ✅ | Interfaces scripts stumbled over | `DOMMatrix`, `navigator.connection`, `javaEnabled()`, `removeAttribute` on styles; also XML documents |
+| 29-b ✅ | Signs in another font | Each character looks for its font as CSS says |
+| 29-c ✅ (22-A) | Pictures further down come when they are near | |
+| 29-d ✅ (21-A) | A form says what is missing | At the field, drawn by the browser |
+| 29-e ✅ (26-E) | Grid: tracks before the first line, baselines, empty tracks, `fit-content()` | |
+| 29-f ✅ (26-I) | `@media (scripting)`, `load` of `<style>` | |
+| 29-g (in part) (26-B) | Gradients mix where they are told to | Computed colours are still written as `rgb()` |
+| 29-h ✅ (24-H, 20-E) | tldraw's buttons, words on MDN | Pictures that share one file show the part the address names. That lines on tldraw show as dots wasn't looked at (24-H) |
+| 29-i ✅ | "Looks Wrong Here" | Picture and page in the downloads folder; nothing is sent |
+
 ## Milestone 4 — Performance (interleave with 2–3)
 
 Targets from `original-prompt.md`: a frame in under 8.33 ms, fast startup, low memory per tab.
