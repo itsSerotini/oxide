@@ -12,10 +12,14 @@
 //! `index.html` with all of them and their marks. The marks are given by a person who looks
 //! at the pictures: they are in `marks.txt`.
 //!
+//! `--times N` measures instead how long each browser takes until the page is there
+//! (`times.rs`), N times in each, in turn, and writes `target/sites/times.csv`.
+//!
 //! Nothing is typed, clicked or sent, and both browsers start with an empty profile.
 
 mod edge;
 mod oxide;
+mod times;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -25,14 +29,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, ensure};
 use image::{Rgba, RgbaImage, imageops};
 
-const USAGE: &str = "usage: oxide-sites [--oxide FILE] [--edge FILE] [--out FOLDER] [--jobs N] [--wait SECONDS] [--only oxide|edge] [--top] [NAME | NAME=ADDRESS]...
+const USAGE: &str = "usage: oxide-sites [--oxide FILE] [--edge FILE] [--out FOLDER] [--jobs N] [--wait SECONDS] [--only oxide|edge] [--top] [--times N] [NAME | NAME=ADDRESS]...
 
   --oxide  the program to compare (default: target/release/oxide)
   --out    where the pictures go (default: target/sites)
   --jobs   sites open at the same time (default: 3)
   --wait   seconds from opening a site to its first picture (default: 15)
   --only   takes new pictures in one of the browsers and keeps the others
-  --top    only the top of the page";
+  --top    only the top of the page
+  --times  how long until the page is there, N times in each browser (with names)";
 
 /// The size of the page, in both.
 const SIZE: (u32, u32) = (1280, 800);
@@ -65,6 +70,7 @@ fn main() -> anyhow::Result<()> {
         down: &DOWN,
     };
     let mut names = Vec::new();
+    let mut runs = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = || args.next().context(USAGE);
@@ -76,6 +82,7 @@ fn main() -> anyhow::Result<()> {
             "--wait" => opts.wait = Duration::from_secs(value()?.parse()?),
             "--only" => opts.only = Some(value()?).filter(|b| b == "oxide" || b == "edge"),
             "--top" => opts.down = &DOWN[..1],
+            "--times" => runs = Some(value()?.parse::<usize>()?.clamp(1, 20)),
             name if !name.starts_with('-') => names.push(a),
             _ => anyhow::bail!(USAGE),
         }
@@ -97,6 +104,16 @@ fn main() -> anyhow::Result<()> {
     let scratch = std::env::temp_dir().join(format!("oxide-sites-{}", std::process::id()));
 
     let with = |browser: &str| opts.only.as_deref().is_none_or(|o| o == browser);
+    if let Some(runs) = runs {
+        // (Without names it would be all of them, some of which don't like to be asked often.)
+        ensure!(!names.is_empty(), "--times wants the names of the sites");
+        if with("oxide") {
+            ensure!(opts.oxide.exists(), "{} isn't there: run `cargo build --release` first", opts.oxide.display());
+        }
+        let measured = times::measure(&opts, &chosen, runs, &scratch);
+        let _ = std::fs::remove_dir_all(&scratch);
+        return measured;
+    }
     let edge = if with("edge") { Some(edge::Edge::start(&opts.edge, scratch.join("edge"))?) } else { None };
     if with("oxide") {
         ensure!(opts.oxide.exists(), "{} isn't there: run `cargo build --release` first", opts.oxide.display());
