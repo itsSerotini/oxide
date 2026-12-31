@@ -39,7 +39,7 @@ mod memo;
 
 use lines::{Lift, balanced, keeps_spaces};
 pub use memo::Layouter;
-use memo::{Given, Memo};
+use memo::{Given, Memo, Tall};
 
 /// How long one layout may take. A page can ask for work that grows much faster than the
 /// page does, and the window lays all its pages out on one thread: past this, the boxes
@@ -134,6 +134,8 @@ fn lay_out(
         abs: Vec::new(),
         clamp: None,
         forced_h: None,
+        tall: Tall::default(),
+        tall_counts: false,
         subgrids: HashMap::new(),
         grid_areas: HashMap::new(),
         redoing: 0,
@@ -377,9 +379,12 @@ fn scrolls(overflow: Overflow) -> bool {
 }
 
 /// Whether a container may set this box's height. Tables and replaced elements have
-/// sizes of their own.
+/// sizes of their own, except for text fields.
 fn takes_height(b: &LayoutBox) -> bool {
-    !matches!(b.kind, BoxKind::Table | BoxKind::Replaced(_))
+    match &b.kind {
+        BoxKind::Replaced(r) => matches!(r, Replaced::Control { .. }),
+        kind => !matches!(kind, BoxKind::Table),
+    }
 }
 
 /// Where `justify-content` starts `n` items with `free` space left over, and the space
@@ -472,7 +477,7 @@ fn uses_height(b: &LayoutBox) -> bool {
         boxes_in(b).any(|c| c.is_out_of_flow() || (c.style.position == Position::Static && positions(c)))
     }
     let s = &b.style;
-    matches!(b.kind, BoxKind::Flex)
+    matches!(b.kind, BoxKind::Flex | BoxKind::Replaced(_))
         || s.overflow_x != Overflow::Visible
         || s.overflow_y != Overflow::Visible
         || shares_height(b)
@@ -1024,6 +1029,10 @@ struct Ctx<'t, 'm> {
     clamp: Option<u32>,
     /// The border-box height the next [`Ctx::block`] call gives its box.
     forced_h: Option<f32>,
+    /// What is known of heights while intrinsic widths are looked for (else nothing), and
+    /// whether that has counted.
+    tall: Tall,
+    tall_counts: bool,
     /// The tracks that subgrids get, by the number of their box.
     subgrids: HashMap<u32, std::rc::Rc<grid::Around>>,
     /// Where the lines are that absolutely positioned children of a grid name (top, right,
@@ -1691,7 +1700,7 @@ impl<'t> Ctx<'t, '_> {
         if let Some(w) = width_by_height(b, cb_w, cb_h) {
             return self.clamp_width(b, w, cb_w);
         }
-        let (min, max) = if fills(b) { (0.0, avail) } else { self.intrinsic(b) };
+        let (min, max) = if fills(b) { (0.0, avail) } else { self.intrinsic_in(b, Tall { around: cb_h, own: None }) };
         let w = match b.style.width {
             LPA::Content(ContentSize::Min) => min,
             LPA::Content(ContentSize::Max) => max,
@@ -2880,15 +2889,36 @@ impl<'t> Ctx<'t, '_> {
 
     // ---- intrinsic sizes ---------------------------------------------------------------
 
+    /// [`Ctx::intrinsic`] of a box in one of a known height: that decides how wide a
+    /// picture with `height: 100%` is.
+    fn intrinsic_in(&mut self, b: &'t LayoutBox, tall: Tall) -> (f32, f32) {
+        let was = std::mem::replace(&mut self.tall, tall);
+        let counts = self.tall_counts;
+        let result = self.intrinsic(b);
+        (self.tall, self.tall_counts) = (was, counts);
+        result
+    }
+
     /// (min-content, max-content) border-box widths.
     fn intrinsic(&mut self, b: &'t LayoutBox) -> (f32, f32) {
-        if let Some(v) = self.memos[b.order as usize].intrinsic {
+        let memo = &self.memos[b.order as usize];
+        if let Some(v) = memo.intrinsic
+            && memo.intrinsic_at.is_none_or(|at| at == self.tall)
+        {
+            self.tall_counts |= memo.intrinsic_at.is_some();
             return v;
         }
+        let counted = std::mem::take(&mut self.tall_counts);
         let s = &*b.style;
+        let percent = |l: LPA| l.lp().is_some_and(|l| l.percent != 0.0);
         let fixed = s.width.lp().filter(|w| w.percent == 0.0).map(|w| border_box_width(s, w, 0.0));
-        let fixed = fixed.or_else(|| width_by_height(b, 0.0, None));
+        let fixed = fixed.or_else(|| {
+            self.tall_counts |= percent(s.height);
+            width_by_height(b, 0.0, self.tall.around)
+        });
         let result = match fixed {
+            // (A picture gives way to a `max-width` in percent.)
+            Some(w) if matches!(b.kind, BoxKind::Replaced(_)) && percent(s.max_width) => (0.0, w),
             Some(w) => (w, w),
             None => {
                 let (min, max) = self.content_intrinsic(b);
@@ -2900,13 +2930,34 @@ impl<'t> Ctx<'t, '_> {
             }
         };
         let result = (self.clamp_intrinsic_width(b, result.0), self.clamp_intrinsic_width(b, result.1));
-        self.memos[b.order as usize].intrinsic = Some(result);
+        let memo = &mut self.memos[b.order as usize];
+        (memo.intrinsic, memo.intrinsic_at) = (Some(result), self.tall_counts.then_some(self.tall));
+        self.tall_counts |= counted;
         result
     }
 
     /// The min- and max-content widths of a box's contents plus its padding and border,
     /// whatever its own `width` says (a flex item's automatic minimum size needs this).
     fn content_intrinsic(&mut self, b: &'t LayoutBox) -> (f32, f32) {
+        let s = &*b.style;
+        // How high the containing block of its content is, and whether that comes from around.
+        let (tall, counted) = (self.tall, std::mem::take(&mut self.tall_counts));
+        let (height, follows) = if b.node.is_none() && s.height.is_auto() && tall.own.is_none() {
+            (tall.around, true)
+        } else {
+            let own = definite(s.height, tall.around).map(|h| clamp_height(s, border_box_height(s, h, 0.0), 0.0, tall.around));
+            let edges = border(s).v() + padding(s, 0.0).v();
+            (own.or(tall.own).map(|h| (h - edges).max(0.0)), follows_height(s, false) || tall.own.is_some())
+        };
+        self.tall = Tall { around: height, own: None };
+        let result = self.content_intrinsic_at(b, height);
+        self.tall = tall;
+        self.tall_counts = counted || self.tall_counts && follows;
+        result
+    }
+
+    /// The same with `height` for the containing block of its content.
+    fn content_intrinsic_at(&mut self, b: &'t LayoutBox, height: Option<f32>) -> (f32, f32) {
         let s = &*b.style;
         let edges = border(s).h() + s.padding.left.px + s.padding.right.px;
         if contained(b) != ContainerType::Normal {
@@ -2970,8 +3021,11 @@ impl<'t> Ctx<'t, '_> {
                         if c.is_out_of_flow() {
                             continue;
                         }
-                        let (mut cmn, mut cmx) = self.intrinsic(c);
                         let m = margins(&c.style, 0.0);
+                        if row {
+                            self.tall.own = flex::stretched_to(c, s, &m, 0.0, height);
+                        }
+                        let (mut cmn, mut cmx) = self.intrinsic(c);
                         // It never gets smaller than what it starts with. (What a share comes
                         // to isn't known here.)
                         let share = |l: LPA| l.lp().is_some_and(|l| l.percent != 0.0);

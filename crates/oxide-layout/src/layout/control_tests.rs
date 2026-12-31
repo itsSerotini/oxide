@@ -54,6 +54,17 @@ fn fields_in_percent_give_way_in_rows() {
     assert!(row("<input style='flex:1'>") > 108.0);
 }
 
+/// The hint has letters of its own, and stays in the middle of a field that is stretched.
+#[test]
+fn hints_are_in_the_middle_with_their_own_letters() {
+    let doc = oxide_html::parse("<body style='margin:0'><div style='display:flex;height:50px'><input placeholder=hint></div>");
+    let css = "input{border:0;padding:0;font:20px/20px a}input::placeholder{font-size:10px;line-height:10px;font-style:italic}";
+    let styles = compute_styles(&doc, &[&parse_stylesheet(css)], &StyleContext::default());
+    let l = layout_document(&doc, &styles, 400.0, 300.0, &mut FixedMeasurer, &|_| None).0;
+    let hint = l.items.iter().find_map(|i| if let PaintItem::Text { y, font, .. } = i { Some((*y, font.size, font.italic)) } else { None });
+    assert_eq!(hint, Some((20.0, 10.0, true)));
+}
+
 #[test]
 fn gauges_show_how_far_things_are() {
     let green = Rgba::rgb(0x107c10);

@@ -90,12 +90,20 @@ impl Ctx<'_, '_> {
             None => (text, placeholder),
         };
         let mut color = s.text_color();
+        // (The hint may have letters of its own; the caret is that of the field.)
+        let (mut shown, mut shown_base) = (font.clone(), base);
         if placeholder {
-            color = s.look.placeholder.unwrap_or(oxide_css::values::Rgba { a: s.color.a / 2, ..s.color });
+            let hint = s.look.placeholder.clone();
+            let (its, style) = hint.unwrap_or((oxide_css::values::Rgba { a: s.color.a / 2, ..s.color }, None));
+            color = its;
+            if let Some(style) = style {
+                shown = FontSpec::of(&style, self.m);
+                shown_base = self.m.baseline(&shown);
+            }
         }
         let mut widths: HashMap<char, f32> = HashMap::new();
         let m = &mut *self.m;
-        let mut char_w = |c: char| *widths.entry(c).or_insert_with(|| m.width(c.encode_utf8(&mut [0; 4]), &font));
+        let mut char_w = |c: char| *widths.entry(c).or_insert_with(|| m.width(c.encode_utf8(&mut [0; 4]), &shown));
         let lines: Vec<Line> =
             if multiline { wrap_lines(text, w, &mut |t: &str| t.chars().map(&mut char_w).sum()) } else { vec![(0, text.to_string())] };
         // Character boundaries of each line (a sum of character widths: close to the
@@ -166,10 +174,11 @@ impl Ctx<'_, '_> {
         }
 
         for (i, (_, t)) in lines.iter().enumerate() {
-            let y = top + i as f32 * lh;
+            let own = shown.line_height;
+            let y = top + if multiline { i as f32 * own } else { (lh - own) / 2.0 };
             let tw = *xs[i].last().unwrap_or(&0.0);
-            overflow |= tw > w || y + lh > origin.1 + h + 0.5;
-            if t.is_empty() || y + lh <= origin.1 || y >= origin.1 + h {
+            overflow |= tw > w || y + own > origin.1 + h + 0.5;
+            if t.is_empty() || y + own <= origin.1 || y >= origin.1 + h {
                 continue;
             }
             frag.inside().items.push(Item::Text {
@@ -177,9 +186,9 @@ impl Ctx<'_, '_> {
                 y,
                 width: tw.min(w),
                 text: t.clone(),
-                font: font.clone(),
+                font: shown.clone(),
                 color,
-                baseline: base,
+                baseline: shown_base,
                 deco: Deco::NONE,
                 look: None,
                 link: Hit { link: b.link, node: b.node },

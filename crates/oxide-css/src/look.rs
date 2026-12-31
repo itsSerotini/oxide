@@ -23,8 +23,9 @@ pub struct Look {
     pub clip: Option<[Option<f32>; 4]>,
     pub filter: Option<Arc<[Filter]>>,
     pub scrollbar: Scrollbar,
-    /// What `::placeholder` says of a field's hint.
-    pub placeholder: Option<Rgba>,
+    /// What `::placeholder` says of a field's hint: its colour, and all of its style if its
+    /// letters are others than the field's.
+    pub placeholder: Option<(Rgba, Option<Arc<crate::ComputedStyle>>)>,
     /// What `::marker` says of a list item's sign: its colour, or that there is none.
     pub marker: Option<ColorValue>,
     pub no_marker: bool,

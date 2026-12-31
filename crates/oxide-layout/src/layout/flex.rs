@@ -28,6 +28,17 @@ fn align_of(c: &LayoutBox, s: &ComputedStyle) -> Alignment {
     }
 }
 
+/// How high the only line of a row with this style makes an item, if that is known.
+pub(super) fn stretched_to(c: &LayoutBox, s: &ComputedStyle, mg: &Margins, content_w: f32, height: Option<f32>) -> Option<f32> {
+    let h = height.filter(|_| s.flex_wrap == FlexWrap::Nowrap && stretches(c, s, mg))?;
+    Some(clamp_height(&c.style, h - mg.t - mg.b, content_w, height))
+}
+
+/// Whether an item of a row is made as high as its line.
+fn stretches(c: &LayoutBox, s: &ComputedStyle, mg: &Margins) -> bool {
+    matches!(align_of(c, s), Alignment::Normal | Alignment::Stretch) && c.style.height.is_auto() && !mg.auto_t && !mg.auto_b
+}
+
 /// `justify-content` along the direction the items run in.
 fn along(justify: Alignment, reverse: bool) -> Alignment {
     match justify {
@@ -113,15 +124,14 @@ impl<'t> Ctx<'t, '_> {
         let (col_gap, row_gap) = (gap(s.column_gap).resolve(content_w), gap(s.row_gap).resolve(spec_h.unwrap_or(0.0)));
         let wrap = s.flex_wrap != FlexWrap::Nowrap;
         let flip = s.flex_wrap == FlexWrap::WrapReverse;
-        let stretches = |c: &LayoutBox, mg: &Margins| {
-            matches!(align_of(c, s), Alignment::Normal | Alignment::Stretch) && c.style.height.is_auto() && !mg.auto_t && !mg.auto_b
-        };
+        let stretches = |c: &LayoutBox, mg: &Margins| stretches(c, s, mg);
 
         let mut mgs: Vec<Margins> = Vec::with_capacity(items.len());
         let mut flexible: Vec<Flexible> = Vec::with_capacity(items.len());
         for &c in &items {
             let mg = margins(&c.style, content_w);
-            let (imin, imax) = self.intrinsic(c);
+            let known = stretched_to(c, s, &mg, content_w, spec_h);
+            let (imin, imax) = self.intrinsic_in(c, Tall { around: spec_h, own: known });
             let by_height = width_by_height(c, content_w, spec_h);
             let base = match self.width_of(c, c.style.flex_basis, content_w) {
                 Some(w) => w,
@@ -129,10 +139,7 @@ impl<'t> Ctx<'t, '_> {
                     Some(w) => border_box_width(&c.style, w, content_w),
                     // By its `aspect-ratio`, from the height it has or will be stretched to.
                     None => by_height
-                        .or_else(|| {
-                            let h = spec_h.filter(|_| !wrap && stretches(c, &mg))?;
-                            width_by_ratio(c, clamp_height(&c.style, h - mg.t - mg.b, content_w, spec_h), content_w)
-                        })
+                        .or_else(|| width_by_ratio(c, known?, content_w))
                         .unwrap_or(if super::fills(c) { (content_w - mg.l - mg.r).max(0.0) } else { imax }),
                 },
             };
@@ -381,6 +388,23 @@ mod tests {
     use crate::layout::tests::boxes;
 
     const ITEMS: &str = "body { margin: 0; font-size: 10px; line-height: 10px } i { display: block; width: 20px; height: 10px }";
+
+    #[test]
+    fn pictures_as_high_as_their_container_make_it_as_wide_as_they_are() {
+        let css = "body{margin:0;font:10px/20px a}a{display:inline-flex}.f{display:flex}svg{height:100%}.m{max-width:100%}";
+        let svg = |more: &str| format!("<svg {more} viewBox='0 0 40 10'></svg>");
+        let html = format!(
+            "<div class=f><a id=a style='height:20px;align-items:center'>{}</a></div><div class=f style='height:20px'><a id=b>{}</a>\
+             </div><div class=f style='height:30px;padding:5px'><a id=c style='display:block'>{}</a></div>\
+             <a id=d style='height:10px'><span class=f><svg viewBox='0 0 40 10' id=e></svg></span></a>",
+            svg("class=m"),
+            svg("class=m"),
+            svg(""),
+        );
+        let b = boxes(&html, css, 400.0);
+        assert_eq!((b["a"].w, b["b"].w, b["c"].w), (80.0, 80.0, 120.0));
+        assert_eq!((b["d"].w, b["e"].w, b["e"].h), (40.0, 40.0, 10.0));
+    }
 
     #[test]
     fn a_container_of_pictures_stands_on_the_line_as_its_first_one_does() {

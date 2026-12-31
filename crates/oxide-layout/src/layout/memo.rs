@@ -28,6 +28,14 @@ use crate::{DisplayList, TextMeasurer};
 /// How many fragments a box keeps: containers try more than one size on the boxes in them.
 const KEPT: usize = 3;
 
+/// What is known of heights while widths are looked for: that of the containing block
+/// (percentages count from it), and the one the box itself is going to be stretched to.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Tall {
+    pub around: Option<f32>,
+    pub own: Option<f32>,
+}
+
 /// What [`Ctx::block`] is told about a box, except for its surroundings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Given {
@@ -66,6 +74,8 @@ struct Kept {
 #[derive(Debug, Default)]
 pub(super) struct Memo {
     pub intrinsic: Option<(f32, f32)>,
+    /// Which height they were found with, if that counted.
+    pub intrinsic_at: Option<Tall>,
     pub pieces: Option<Arc<Vec<Piece>>>,
     kept: Vec<Kept>,
 }

@@ -3326,10 +3326,14 @@ fn cascade_element(
         let hint = m.part[0].selector.pseudo_element == Some(PseudoElement::Placeholder);
         let rules = Matched { rules: m.part, inline: Vec::new(), hints: Vec::new() };
         let s = cascade_one(&rules, &own, false, root_font_size, ctx, room);
-        let look = Arc::make_mut(&mut own.look);
         if hint {
-            look.placeholder = Some(Rgba { a: (f32::from(s.color.a) * s.opacity).round() as u8, ..s.color });
+            let color = Rgba { a: (f32::from(s.color.a) * s.opacity).round() as u8, ..s.color };
+            let letters = |s: &ComputedStyle| (s.font_size, s.font_weight, s.font_style, s.letter_spacing);
+            let other = letters(&s) != letters(&own) || s.font_family != own.font_family;
+            let placeholder = Some((color, other.then(|| Arc::new(s))));
+            Arc::make_mut(&mut own.look).placeholder = placeholder;
         } else {
+            let look = Arc::make_mut(&mut own.look);
             look.marker = (s.color != own.color).then_some(ColorValue::Rgba(s.color));
             look.no_marker = s.display == Display::None || s.content.as_ref().is_some_and(|c| c.is_empty());
         }
