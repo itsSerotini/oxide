@@ -238,6 +238,7 @@ impl Browser {
     pub fn close_others(&mut self, id: TabId) {
         let here = self.is_essential(id).then_some(self.active_workspace);
         let Some(w) = self.home_of(id).or(here) else { return };
+        self.remember(w, None, |t| t.id != id);
         let w = &mut self.workspaces[w];
         w.tabs.retain(|t| t.id == id);
         w.active = Some(id);
@@ -290,6 +291,7 @@ impl Browser {
         let w = self.workspace();
         let at = w.tabs.iter().position(|t| t.group == Some(id)).unwrap_or(0);
         let near = (self.active_workspace, at);
+        self.remember(self.active_workspace, None, |t| t.group == Some(id));
         self.workspace_mut().tabs.retain(|t| t.group != Some(id));
         self.settle(Some(near));
     }
@@ -340,6 +342,9 @@ impl Browser {
     /// it with their groups (`keep`).
     pub fn remove_workspace(&mut self, i: usize, keep: bool) {
         let Some(to) = self.neighbour(i) else { return };
+        if !keep {
+            self.remember(i, Some(i), |_| true);
+        }
         let gone = self.workspaces.remove(i);
         let to = to - usize::from(to > i);
         let shown = self.active_workspace == i;

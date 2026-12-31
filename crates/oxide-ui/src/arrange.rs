@@ -45,6 +45,7 @@ pub enum Do {
     Sleep(TabId),
     Close(TabId),
     CloseOthers(TabId),
+    Reopen,
     NewGroup(TabId),
     ToGroup(TabId, GroupId),
     LeaveGroup(TabId),
@@ -196,6 +197,9 @@ impl Menu {
                         }
                         rows.push(row("Move to Workspace", Icon::Layers, Do::Part(Part::Workspaces)));
                         rows.push(row(if pinned { "Unpin and Close Tab" } else { "Close Tab" }, Icon::X, Do::Close(t)));
+                        if b.can_reopen() {
+                            rows.push(row("Reopen Closed Tab", Icon::History, Do::Reopen));
+                        }
                         if ws.tabs.iter().any(|o| o.id != t) {
                             rows.push(row("Close Other Tabs", Icon::X, Do::CloseOthers(t)));
                         }
@@ -741,6 +745,7 @@ pub fn apply(shell: &mut Shell, what: Do) {
             }
         }
         Do::Duplicate(t) => b.duplicate(t),
+        Do::Reopen => drop(b.reopen_closed()),
         Do::Sleep(t) => b.put_to_sleep(t),
         Do::Close(t) => {
             b.set_pinned(t, false);

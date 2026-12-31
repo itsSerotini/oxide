@@ -146,6 +146,7 @@ impl Browser {
             frame_moves: Vec::new(),
             has_steps: false,
             changes: Vec::new(),
+            closed: Vec::new(),
             unresponsive: Default::default(),
         };
         let restore = |b: &mut Browser, s: &SessionTab, groups: &[GroupId]| -> Option<Tab> {
@@ -235,17 +236,21 @@ impl Browser {
     /// Forgets that the user was at these addresses.
     pub fn forget_visits(&mut self, urls: Vec<String>) {
         self.history.retain(|h| !urls.contains(&h.url));
+        self.forget_closed_at(&urls);
         self.changes.push(ProfileChange::Forget(urls));
     }
 
     /// Forgets the visits of a day. (What else is in memory of it goes once the profile says
     /// what is left.)
     pub fn forget_day(&mut self, day: String) {
+        // (Which addresses those are only the profile knows: all that was closed goes.)
+        self.forget_closed();
         self.changes.push(ProfileChange::ForgetDay(day));
     }
 
     pub fn clear_history(&mut self) {
         self.history.clear();
+        self.forget_closed();
         self.changes.push(ProfileChange::ClearHistory { since: None });
     }
 

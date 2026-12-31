@@ -67,6 +67,8 @@ pub enum Word {
 pub enum What {
     SiteData,
     Cache,
+    /// The history: what a window keeps of it to bring closed tabs back goes too.
+    History,
 }
 
 /// What is to happen to a download in the window that has it.
@@ -427,6 +429,7 @@ impl Profile {
             Word::Cleared(What::SiteData, t) => ("site data", Some(since_ms(*t).max(0).to_string())),
             Word::ClearedSite(site) => ("a site's data", Some(site.clone())),
             Word::Cleared(What::Cache, t) => ("cache", Some(since_ms(*t).max(0).to_string())),
+            Word::Cleared(What::History, t) => ("history", Some(since_ms(*t).max(0).to_string())),
         };
         self.conn.execute("INSERT INTO inbox (win, what, url) VALUES (?1, ?2, ?3)", params![to, what, url])?;
         let id = self.conn.last_insert_rowid();
@@ -472,10 +475,15 @@ impl Profile {
                     "close" => Some(Word::Close),
                     "download" => Order::read(&url?).map(Word::Download),
                     "a site's data" => url.map(Word::ClearedSite),
-                    "site data" | "cache" => {
+                    "site data" | "cache" | "history" => {
                         let n: u64 = url?.parse().ok()?;
                         let since = SystemTime::UNIX_EPOCH.checked_add(Duration::from_millis(n)).filter(|_| n > 0);
-                        Some(Word::Cleared(if what == "cache" { What::Cache } else { What::SiteData }, since))
+                        let what = match what.as_str() {
+                            "cache" => What::Cache,
+                            "history" => What::History,
+                            _ => What::SiteData,
+                        };
+                        Some(Word::Cleared(what, since))
                     }
                     _ => None,
                 })

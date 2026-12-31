@@ -806,6 +806,7 @@ impl Shell {
                     self.browser.close_tab(id);
                 }
             }
+            Command::ReopenTab => drop(self.browser.reopen_closed()),
             Command::Reload => {
                 if let Some(id) = active {
                     self.browser.reload(id);

@@ -10,6 +10,7 @@ pub mod arrange;
 mod asks;
 pub mod bookmark_file;
 pub mod bookmarks;
+mod closed;
 pub mod code;
 pub mod default_browser;
 pub mod devtools;
@@ -394,6 +395,8 @@ pub struct Browser {
     has_steps: bool,
     /// History and bookmark changes for the profile store.
     changes: Vec<session::ProfileChange>,
+    /// What was closed, the last one last (`closed.rs`).
+    closed: Vec<closed::Closed>,
     /// Tabs whose renderer stopped answering, with the navigation it was running.
     unresponsive: HashMap<TabId, u64>,
     /// How long a tab in the background keeps its page (`None`: always).
@@ -490,6 +493,7 @@ impl Browser {
             frame_moves: Vec::new(),
             has_steps: false,
             changes: Vec::new(),
+            closed: Vec::new(),
             unresponsive: HashMap::new(),
             sleep_after: Some(HIBERNATE_AFTER),
         };
@@ -1024,21 +1028,29 @@ impl Browser {
         self.request_load(id);
     }
 
-    /// Closes a tab of any workspace.
-    /// Closes a tab of any workspace.
+    /// Closes a tab of any workspace that goes by itself: one a page closes, or one that was only
+    /// for a file. It isn't kept to be brought back.
     pub fn close_tab_any(&mut self, id: TabId) {
         let Some(i) = self.workspaces.iter().position(|w| w.tabs.iter().any(|t| t.id == id)) else { return };
         let shown = std::mem::replace(&mut self.active_workspace, i);
         let ws = self.workspace();
         let back = ws.tabs.iter().find(|t| t.id == id).and_then(|t| t.opener).filter(|_| ws.active == Some(id));
-        self.close_tab(id);
+        self.drop_tab(id);
         if let Some(o) = back.filter(|&o| self.is_essential(o) || self.workspace().tabs.iter().any(|t| t.id == o)) {
             self.workspace_mut().active = Some(o);
         }
         self.active_workspace = shown;
     }
 
+    /// Closes a tab, as the user does: it can be brought back.
     pub fn close_tab(&mut self, id: TabId) {
+        if let Some(home) = self.workspaces.iter().position(|w| w.tabs.iter().any(|t| t.id == id)) {
+            self.remember(home, None, |t| t.id == id);
+        }
+        self.drop_tab(id);
+    }
+
+    fn drop_tab(&mut self, id: TabId) {
         if self.is_essential(id) {
             // Essentials never close; closing just deselects them.
             let ws = self.workspace_mut();

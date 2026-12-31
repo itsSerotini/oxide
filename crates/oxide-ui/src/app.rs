@@ -1248,6 +1248,7 @@ impl WindowState {
                     match (what, since) {
                         (What::SiteData, t) => self.loader.site_data_was_cleared(*t),
                         (What::Cache, _) => self.loader.net().cache_was_cleared(),
+                        (What::History, _) => self.shell.browser.forget_closed(),
                     }
                 }
                 Word::ClearedSite(site) => self.loader.site_was_cleared(site),
@@ -1477,6 +1478,8 @@ impl WindowState {
     fn clear_browsing_data(&mut self, choice: crate::clear_data::ClearData, last: bool) {
         let since = choice.range.since(std::time::SystemTime::now());
         if choice.history {
+            // Nothing of it may come back with a closed tab.
+            self.shell.browser.forget_closed();
             self.loader.downloads().forget_since(since);
             match self.profile.as_mut() {
                 Some(profile) => {
@@ -1527,7 +1530,8 @@ impl WindowState {
         // Other windows have some of it in memory.
         if let Some(p) = self.profile.as_mut() {
             use oxide_core::windows::What;
-            for (what, _) in [(What::Cache, choice.cache), (What::SiteData, choice.cookies)].into_iter().filter(|w| w.1) {
+            let cleared = [(What::Cache, choice.cache), (What::SiteData, choice.cookies), (What::History, choice.history)];
+            for (what, _) in cleared.into_iter().filter(|w| w.1) {
                 if let Err(e) = p.tell_cleared(what, since) {
                     tracing::warn!(error = %e, "couldn't tell other windows what was cleared");
                 }

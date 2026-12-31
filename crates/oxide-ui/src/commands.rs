@@ -6,6 +6,8 @@ use crate::icons::Icon;
 pub enum Command {
     NewTab,
     CloseTab,
+    /// The tab, group or workspace closed last comes back.
+    ReopenTab,
     Reload,
     Back,
     Forward,
@@ -68,6 +70,7 @@ impl Command {
     pub const PALETTE: &[Command] = &[
         Command::NewTab,
         Command::CloseTab,
+        Command::ReopenTab,
         Command::Reload,
         Command::DuplicateTab,
         Command::SleepTab,
@@ -118,6 +121,7 @@ impl Command {
     pub const ALL: &[Command] = &[
         Command::NewTab,
         Command::CloseTab,
+        Command::ReopenTab,
         Command::NewWindow,
         Command::NewPrivateWindow,
         Command::CloseAllWindows,
@@ -184,6 +188,7 @@ impl Command {
         match self {
             Command::NewTab => "new-tab",
             Command::CloseTab => "close-tab",
+            Command::ReopenTab => "reopen-tab",
             Command::Reload => "reload",
             Command::Back => "back",
             Command::Forward => "forward",
@@ -254,6 +259,7 @@ impl Command {
             Command::NewWindow => "Ctrl+N",
             Command::NewPrivateWindow => "Ctrl+Shift+N",
             Command::CloseTab => "Ctrl+W",
+            Command::ReopenTab => "Ctrl+Shift+T",
             Command::Reload => "Ctrl+R F5",
             Command::Back => "Alt+Left",
             Command::Forward => "Alt+Right",
@@ -300,6 +306,7 @@ impl Command {
         let title = match self {
             Command::NewTab => "New Tab",
             Command::CloseTab => "Close Tab",
+            Command::ReopenTab => "Reopen Closed Tab",
             Command::Reload => "Reload Page",
             Command::Back => "Go Back",
             Command::Forward => "Go Forward",
@@ -359,6 +366,7 @@ impl Command {
         match self {
             Command::NewTab => Icon::Plus,
             Command::CloseTab => Icon::X,
+            Command::ReopenTab => Icon::History,
             Command::Reload => Icon::RotateCw,
             Command::Back => Icon::ArrowLeft,
             Command::Forward => Icon::ArrowRight,
