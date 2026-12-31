@@ -1552,13 +1552,22 @@ impl WindowState {
                     let mut changes = self.shell.browser.take_profile_changes();
                     // As the browser ends it goes at once; else a few at a time, on a thread
                     // of its own, and the window goes on.
-                    let later = if last { None } else { profile.order_clearing(since).ok() };
-                    if later.is_none() {
+                    if last {
                         changes.push(oxide_core::ProfileChange::ClearHistory { since });
                     }
                     if let Err(e) = profile.apply(&changes) {
                         tracing::warn!(error = %e, "couldn't clear history");
+                        // (A visit kept for later would get the time it is saved at, and stay.)
+                        changes.retain(|c| !matches!(c, oxide_core::ProfileChange::Visit(_)));
                         self.shell.browser.keep_profile_changes(changes);
+                    }
+                    // (After the visits that were pending are written: they are of before.)
+                    let later = if last { None } else { profile.order_clearing(since).ok() };
+                    if !last && later.is_none() {
+                        let all = oxide_core::ProfileChange::ClearHistory { since };
+                        if profile.apply(std::slice::from_ref(&all)).is_err() {
+                            self.shell.browser.keep_profile_changes(vec![all]);
+                        }
                     }
                     self.shell.browser.history = profile.history().unwrap_or_default();
                     self.shell.browser.bookmarks = profile.bookmarks().unwrap_or_else(|_| self.shell.browser.bookmarks.clone());
@@ -1610,12 +1619,8 @@ impl WindowState {
         // Other windows have some of it in memory.
         if let Some(p) = self.profile.as_mut() {
             use oxide_core::windows::What;
-            // (The thread that clears the rest says so when it has.)
-            let cleared = [
-                (What::Cache, choice.cache && !cache_later),
-                (What::SiteData, choice.cookies),
-                (What::History, choice.history && history_later.is_none()),
-            ];
+            // (Of the cache, the thread that empties it says so.)
+            let cleared = [(What::Cache, choice.cache && !cache_later), (What::SiteData, choice.cookies), (What::History, choice.history)];
             for (what, _) in cleared.into_iter().filter(|w| w.1) {
                 if let Err(e) = p.tell_cleared(what, since) {
                     tracing::warn!(error = %e, "couldn't tell other windows what was cleared");
@@ -1628,9 +1633,10 @@ impl WindowState {
 
     /// Goes on with what a browser that ended had not cleared yet.
     fn go_on_clearing(&mut self) {
-        let Some((from, until)) = self.profile.as_ref().and_then(Profile::unfinished_clearing) else { return };
-        let since = u64::try_from(from).ok().map(|ms| std::time::UNIX_EPOCH + Duration::from_millis(ms));
-        self.clear_apart(Some((from, until)), false, since);
+        for (from, until) in self.profile.as_ref().map(Profile::unfinished_clearings).unwrap_or_default() {
+            let since = u64::try_from(from).ok().map(|ms| std::time::UNIX_EPOCH + Duration::from_millis(ms));
+            self.clear_apart(Some((from, until)), false, since);
+        }
     }
 
     /// Empties what takes long to empty on a thread of its own: the history from and to the
@@ -1645,21 +1651,16 @@ impl WindowState {
         let thread = self.profile.as_ref().and_then(|p| {
             let clear_cache = clear_cache.clone();
             p.apart(move |p| {
-                let mut told = Vec::new();
                 if cache {
                     clear_cache();
-                    told.push(What::Cache);
-                }
-                if let Some((from, until)) = history {
-                    match p.clear_history_in_steps(from, until) {
-                        Ok(()) => told.push(What::History),
-                        Err(e) => tracing::warn!(error = %e, "couldn't clear the history; it goes on at the next start"),
-                    }
-                }
-                for what in told {
-                    if let Err(e) = p.tell_cleared(what, since) {
+                    if let Err(e) = p.tell_cleared(What::Cache, since) {
                         tracing::warn!(error = %e, "couldn't tell other windows what was cleared");
                     }
+                }
+                if let Some((from, until)) = history
+                    && let Err(e) = p.clear_history_in_steps(from, until)
+                {
+                    tracing::warn!(error = %e, "couldn't clear the history; it goes on at the next start");
                 }
             })
         });
@@ -1669,6 +1670,7 @@ impl WindowState {
             None => {
                 if cache {
                     clear_cache();
+                    let _ = self.profile.as_mut().map(|p| p.tell_cleared(What::Cache, since));
                 }
                 if let (Some((from, until)), Some(p)) = (history, self.profile.as_mut())
                     && let Err(e) = p.clear_history_in_steps(from, until)

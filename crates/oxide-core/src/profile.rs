@@ -250,9 +250,9 @@ const PRAGMAS: &str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; P
 const CLEAR_STEP: usize = 1000;
 const CLEAR_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
 
-fn noted(conn: &Connection) -> Option<(i64, i64)> {
-    let of = |what: &str| conn.query_row("SELECT n FROM stamps WHERE what = ?1", [what], |r| r.get(0)).ok();
-    Some((of("clear since")?, of("clear until")?))
+/// The row of `stamps` that notes an order to clear.
+fn note_of(since: i64, until: i64) -> String {
+    format!("clear {since} {until}")
 }
 
 /// Unix ms of the start of what is to be forgotten.
@@ -394,28 +394,33 @@ impl Profile {
             .ok()
     }
 
-    /// Writes down that the history from `since` to `until` (Unix ms) is to go, so that a
-    /// browser that ends before it is gone goes on with it next time.
-    pub fn note_clearing(&mut self, since: i64, until: i64) -> Result<(), ProfileError> {
-        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        for (what, n, one_of) in [("clear since", since, "MIN"), ("clear until", until, "MAX")] {
-            let sql = format!("INSERT INTO stamps (what, n) VALUES (?1, ?2) ON CONFLICT(what) DO UPDATE SET n = {one_of}(n, ?2)");
-            tx.execute(&sql, params![what, n])?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    /// Like [`Self::note_clearing`], for what the user clears now: from `since` to this moment.
+    /// Writes down that the history from `since` to this moment is to go, so that a browser
+    /// that ends before it is gone goes on with it next time. Each order is noted by itself:
+    /// put together with another, it would take what is between them, too.
     pub fn order_clearing(&mut self, since: Option<SystemTime>) -> Result<(i64, i64), ProfileError> {
         let (since, until) = (since_ms(since), now_ms());
-        self.note_clearing(since, until)?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // (What is dated after this moment, by a clock that was wrong, goes at once: the
+        // steps only reach to the moment of the order, or they would take what comes later.)
+        forget_visits(&tx, "at > ?1", &until)?;
+        tx.execute("DELETE FROM history WHERE last_visit > ?1", [until])?;
+        tx.execute("INSERT OR IGNORE INTO stamps (what, n) VALUES (?1, 0)", [note_of(since, until)])?;
+        tx.commit()?;
         Ok((since, until))
     }
 
-    /// What was to go and may not all be gone.
-    pub fn unfinished_clearing(&self) -> Option<(i64, i64)> {
-        noted(&self.conn)
+    /// The orders whose visits may not all be gone: from when to when.
+    pub fn unfinished_clearings(&self) -> Vec<(i64, i64)> {
+        let read = || -> rusqlite::Result<Vec<String>> {
+            let mut stmt = self.conn.prepare("SELECT what FROM stamps WHERE what LIKE 'clear %'")?;
+            stmt.query_map([], |r| r.get(0))?.collect()
+        };
+        let notes = read().unwrap_or_default();
+        let range = |note: &String| {
+            let mut n = note.split(' ').skip(1).map(|n| n.parse().ok());
+            Some((n.next()??, n.next()??))
+        };
+        notes.iter().filter_map(range).collect()
     }
 
     /// Deletes the visits from `since` to `until`, a few at a time: other windows write to the
@@ -426,7 +431,8 @@ impl Profile {
     }
 
     fn clear_in(&mut self, since: i64, until: i64, step: usize) -> Result<(), ProfileError> {
-        let which = format!("rowid IN (SELECT rowid FROM visits WHERE at >= ?1 AND at <= {until} ORDER BY at, rowid LIMIT {step})");
+        let which =
+            format!("rowid IN (SELECT rowid FROM visits WHERE at >= ?1 AND at <= {until} ORDER BY at DESC, rowid DESC LIMIT {step})");
         loop {
             let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let any: bool =
@@ -453,10 +459,7 @@ impl Profile {
             std::thread::sleep(CLEAR_PAUSE);
         }
         let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        // (Not if more was ordered meanwhile: whoever does that takes it off.)
-        if noted(&tx) == Some((since, until)) {
-            tx.execute("DELETE FROM stamps WHERE what IN ('clear since', 'clear until')", [])?;
-        }
+        tx.execute("DELETE FROM stamps WHERE what = ?1", [note_of(since, until)])?;
         stamp(&tx, News::History)?;
         tx.commit()?;
         schema::settle(&self.conn);
@@ -1087,15 +1090,19 @@ mod tests {
         }
         p.conn.execute("INSERT INTO visits (url, at) VALUES ('https://kept.example/', 5000)", []).unwrap();
         p.conn.execute("INSERT INTO history (url, title, visits, last_visit) VALUES ('https://kept.example/', '', 1, 5000)", []).unwrap();
-        p.note_clearing(i64::MIN, 4000).unwrap();
+        // One of a clock that was ahead, and two orders, of which only the second is done.
+        p.conn.execute("INSERT INTO visits (url, at) VALUES ('https://secretword.example/later', ?1)", [now_ms() + 100_000]).unwrap();
+        p.conn.execute("INSERT INTO stamps (what, n) VALUES (?1, 0)", [note_of(i64::MIN, 4000)]).unwrap();
+        let ordered = p.order_clearing(Some(SystemTime::now())).unwrap();
+        p.second().unwrap().clear_history_in_steps(ordered.0, ordered.1).unwrap();
         // (A browser that ended here finds it again.)
         drop(p);
         let p = Profile::open(&dir).unwrap();
-        let (since, until) = p.unfinished_clearing().unwrap();
+        let [(since, until)] = p.unfinished_clearings()[..] else { panic!("{:?}", p.unfinished_clearings()) };
         let mut worker = p.second().unwrap();
         worker.clear_in(since, until, 3).unwrap();
         assert_eq!(p.history().unwrap().iter().map(|h| h.url.as_str()).collect::<Vec<_>>(), ["https://kept.example/"]);
-        assert_eq!(p.unfinished_clearing(), None);
+        assert!(p.unfinished_clearings().is_empty());
         drop((worker, p));
         for file in std::fs::read_dir(&dir).unwrap().flatten().filter(|f| f.path().is_file()) {
             let bytes = std::fs::read(file.path()).unwrap();
