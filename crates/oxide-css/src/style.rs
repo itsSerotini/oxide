@@ -714,8 +714,22 @@ impl ComputedStyle {
 
     /// What its `filter` does, if that is anything.
     pub fn filtered(&self) -> Option<look::Filtered> {
-        let all = look::Filtered::of(self.look.filter.as_ref()?, self.color);
+        if self.look.filter.is_none() && self.look.blend == look::Blend::Normal {
+            return None;
+        }
+        let all = look::Filtered::of(self.look.filter.as_deref().unwrap_or_default(), self.color);
+        let all = look::Filtered { blend: self.look.blend, ..all };
         (all != look::Filtered::NOTHING).then_some(all)
+    }
+
+    /// What `backdrop-filter` does to what is behind it.
+    pub fn behind(&self) -> Option<look::Filtered> {
+        Some(look::Filtered::of(self.look.backdrop_filter.as_ref()?, self.color))
+    }
+
+    /// Whether what is out of the flow in it is placed in it for one of those.
+    pub fn holds_by_filter(&self) -> bool {
+        self.look.filter.is_some() && self.filtered().is_some() || self.look.backdrop_filter.is_some()
     }
 
     /// Whether any of those says something.
@@ -1075,6 +1089,9 @@ fn copy_look(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> Option
         "clip-path" => copy!(look: clip_path),
         "clip" => copy!(look: clip),
         "filter" => copy!(look: filter),
+        "backdrop-filter" => copy!(look: backdrop_filter),
+        "mix-blend-mode" => copy!(look: blend),
+        "isolation" => copy!(look: isolated),
         "scrollbar-width" => copy!(look: scrollbar),
         "backface-visibility" => copy!(look: backface_hidden),
         "transform-style" => copy!(look: keeps_space),
@@ -1936,6 +1953,16 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "clip-path" => set_look!(s.look.clip_path, look::clip_path(v, ctx)),
         "clip" => set_look!(s.look.clip, look::clip(v, ctx)),
         "filter" => set_look!(s.look.filter, look::filter(v, ctx)),
+        "backdrop-filter" => set_look!(s.look.backdrop_filter, look::filter(v, ctx)),
+        "mix-blend-mode" => set_look!(s.look.blend, kw_enum(v, look::Blend::parse)),
+        "isolation" => set_look!(
+            s.look.isolated,
+            match keyword(v).as_deref() {
+                Some("isolate") => Some(true),
+                Some("auto") => Some(false),
+                _ => None,
+            }
+        ),
         "scrollbar-width" => set_look!(s.look.scrollbar, kw_enum(v, look::Scrollbar::parse)),
         "backface-visibility" => set_look!(
             s.look.backface_hidden,
@@ -4136,12 +4163,13 @@ fn unprefix(name: &str) -> &str {
 }
 
 /// What browsers know with `-webkit-` before it as well, and what begins with that.
-const PREFIXED: [&str; 28] = [
+const PREFIXED: [&str; 29] = [
     "align-content",
     "align-items",
     "align-self",
     "animation",
     "appearance",
+    "backdrop-filter",
     "backface-visibility",
     "background-clip",
     "background-origin",
@@ -5003,7 +5031,8 @@ mod supports_tests {
         assert!(super::supports("clip-path", "inset(0 0 0 0)"));
         assert!(super::supports("-webkit-filter", "blur(2px)"));
         assert!(!super::supports("clip-path", "nonsense"));
-        assert!(!super::supports("backdrop-filter", "blur(2px)"));
+        assert!(super::supports("-webkit-backdrop-filter", "blur(2px)"));
+        assert!(super::supports("mix-blend-mode", "multiply") && !super::supports("mix-blend-mode", "mix"));
         assert!(!super::supports("no-such-property", "1px"));
     }
 }

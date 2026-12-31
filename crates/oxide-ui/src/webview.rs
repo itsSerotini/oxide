@@ -990,6 +990,16 @@ pub fn paint(
                 let area = if layer.fixed && origin.get().is_none() { frame } else { Rect::new(x, y, area.w, area.h) };
                 paint_background(ui, page, (cut, *radius), area, layer, *opacity, *scale);
             }
+            PaintItem::Behind { rect, radius, filter: f, opacity } => {
+                let (x, y) = to_screen(rect.x, rect.y);
+                let fade = f.fade.map(|m| {
+                    let [across, down, more] = m.line;
+                    let line = [across * rect.w, down * rect.h, more + across * rect.x + down * rect.y];
+                    oxide_gfx::Fade { line, stops: m.stops }
+                });
+                let filter = oxide_gfx::Filter { matrix: f.matrix, blur: f.blur, fade };
+                ui.behind(Rect::new(x, y, rect.w, rect.h), *radius, filter, opacity * f.opacity);
+            }
             PaintItem::Inset { rect, radius, blur, color: c, around: (inner, corners) } => {
                 let (x, y) = to_screen(inner.x, inner.y);
                 let inner = Rect::new(x, y, inner.w, inner.h);
@@ -1327,7 +1337,32 @@ fn seen_through(f: &Filtered, from: (f32, f32)) -> Shown {
         opacity: f.opacity,
         shadow: f.shadow.map(|(x, y, blur, c)| (x, y, blur, color(c))),
         only: false,
+        mix: mix(f.blend),
     }
+}
+
+fn mix(how: oxide_css::look::Blend) -> Option<oxide_gfx::Blend> {
+    use oxide_css::look::Blend as B;
+    use oxide_gfx::Blend as G;
+    Some(match how {
+        B::Normal => return None,
+        B::Multiply => G::Multiply,
+        B::Screen => G::Screen,
+        B::Overlay => G::Overlay,
+        B::Darken => G::Darken,
+        B::Lighten => G::Lighten,
+        B::ColorDodge => G::ColorDodge,
+        B::ColorBurn => G::ColorBurn,
+        B::HardLight => G::HardLight,
+        B::SoftLight => G::SoftLight,
+        B::Difference => G::Difference,
+        B::Exclusion => G::Exclusion,
+        B::Hue => G::Hue,
+        B::Saturation => G::Saturation,
+        B::Color => G::Color,
+        B::Luminosity => G::Luminosity,
+        B::PlusLighter => G::PlusLighter,
+    })
 }
 
 /// A shadow of text at (x, y).
@@ -1346,7 +1381,7 @@ fn glow(ui: &mut Ui, style: &oxide_gfx::TextStyle, text: &str, (x, y): (f32, f32
     // Its blur is twice the standard deviation.
     let shadow = Some((g.x, g.y, g.blur / 2.0, c));
     let plain = oxide_gfx::Filter { matrix: oxide_gfx::Filter::PLAIN, blur: 0.0, fade: None };
-    ui.begin_apart(Affine::IDENTITY, Some(Shown { filter: plain, opacity: 1.0, shadow, only: true }));
+    ui.begin_apart(Affine::IDENTITY, Some(Shown { filter: plain, opacity: 1.0, shadow, only: true, mix: None }));
     ui.text_at(style, text, x, y, Color::rgba(1.0, 1.0, 1.0, 1.0));
     ui.end_turn(key);
 }
@@ -1523,6 +1558,7 @@ fn draw(img: &DecodedImage, rect: Rect) -> ImageDraw {
         mask: None,
         filter: None,
         turn: None,
+        behind: None,
     }
 }
 
@@ -1700,6 +1736,7 @@ fn paint_background(ui: &mut Ui, page: &Page, cut: (Rect, Radii), area: Rect, la
                 mask,
                 filter: None,
                 turn: None,
+                behind: None,
             }
         }
         _ => return,

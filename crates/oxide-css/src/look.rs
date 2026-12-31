@@ -12,6 +12,13 @@ use crate::values::{self, ColorValue, LengthContext, LengthPercentage as LP, Rgb
 keyword_enum!(LineStyle { Solid = "solid", Double = "double", Dotted = "dotted", Dashed = "dashed", Wavy = "wavy" } default Solid);
 keyword_enum!(Scrollbar { Auto = "auto", Thin = "thin", None = "none" } default Auto);
 
+keyword_enum!(Blend {
+    Normal = "normal", Multiply = "multiply", Screen = "screen", Overlay = "overlay", Darken = "darken",
+    Lighten = "lighten", ColorDodge = "color-dodge", ColorBurn = "color-burn", HardLight = "hard-light",
+    SoftLight = "soft-light", Difference = "difference", Exclusion = "exclusion", Hue = "hue",
+    Saturation = "saturation", Color = "color", Luminosity = "luminosity", PlusLighter = "plus-lighter",
+} default Normal);
+
 /// What isn't inherited.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Look {
@@ -22,6 +29,12 @@ pub struct Look {
     /// `clip: rect()`, for absolutely positioned boxes: top, right, bottom, left.
     pub clip: Option<[Option<f32>; 4]>,
     pub filter: Option<Arc<[Filter]>>,
+    /// What is behind it is seen through these.
+    pub backdrop_filter: Option<Arc<[Filter]>>,
+    /// How its colours are mixed with those behind it.
+    pub blend: Blend,
+    /// `isolation: isolate`.
+    pub isolated: bool,
     pub scrollbar: Scrollbar,
     /// What `::placeholder` says of a field's hint: its colour, and all of its style if its
     /// letters are others than the field's.
@@ -93,6 +106,7 @@ pub struct Filtered {
     pub shadow: Option<(f32, f32, f32, Rgba)>,
     /// A mask over it.
     pub fade: Option<Fade>,
+    pub blend: Blend,
 }
 
 /// A mask that is a gradient along a line: how much is seen of what is under it.
@@ -154,7 +168,7 @@ impl Fade {
 }
 
 impl Filtered {
-    pub const NOTHING: Filtered = Filtered { matrix: PLAIN, opacity: 1.0, blur: 0.0, shadow: None, fade: None };
+    pub const NOTHING: Filtered = Filtered { matrix: PLAIN, opacity: 1.0, blur: 0.0, shadow: None, fade: None, blend: Blend::Normal };
 
     /// All of `list`; `current`: the element's colour.
     pub fn of(list: &[Filter], current: Rgba) -> Filtered {

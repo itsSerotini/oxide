@@ -116,7 +116,8 @@ fn faded(t: f32, at: vec4<f32>, seen: vec4<f32>) -> f32 {
 }
 
 // The texture blurred by `sigma` of its pixels. (What is much blurred is painted small.)
-fn blurred(uv: vec2<f32>, sigma: f32) -> vec4<f32> {
+// `endless`: around it is what is at its edges, and it is read from mipmap `lod`.
+fn blurred(uv: vec2<f32>, sigma: f32, endless: bool, lod: f32) -> vec4<f32> {
     let one = 1.0 / vec2<f32>(textureDimensions(tex));
     let step = max(0.7 * sigma, 0.5);
     var sum = vec4<f32>(0.0);
@@ -125,10 +126,15 @@ fn blurred(uv: vec2<f32>, sigma: f32) -> vec4<f32> {
         for (var i = -4; i <= 4; i++) {
             let d = vec2<f32>(f32(i), f32(j)) * step;
             let w = exp(-dot(d, d) / (2.0 * sigma * sigma));
-            let at = uv + d * one;
+            var at = uv + d * one;
+            if (endless) {
+                // Turned around at the edges, and never half of the pixel on the other side.
+                let half = min(0.5 * exp2(ceil(lod)) * one, vec2<f32>(0.5));
+                at = clamp(1.0 - abs(1.0 - abs(at)), half, 1.0 - half);
+            }
             // Nothing is around it.
             if (all(at >= vec2<f32>(0.0)) && all(at <= vec2<f32>(1.0))) {
-                sum += textureSampleLevel(tex, samp, at, 0.0) * w;
+                sum += textureSampleLevel(tex, samp, at, lod) * w;
             }
             weights += w;
         }
@@ -136,8 +142,7 @@ fn blurred(uv: vec2<f32>, sigma: f32) -> vec4<f32> {
     return sum / weights;
 }
 
-@fragment
-fn fs_main(in: VOut) -> @location(0) vec4<f32> {
+fn painted(in: VOut) -> vec4<f32> {
     // `pos` is the middle of the pixel, exactly: places passed on from the corners would be
     // a little off, another way each time something scrolls.
     if (in.pos.x < in.clip.x || in.pos.y < in.clip.y || in.pos.x >= in.clip.z || in.pos.y >= in.clip.w) {
@@ -157,11 +162,11 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
         let sigma = in.params.z;
         var c: vec4<f32>;
         if (sigma > 0.05) {
-            c = blurred(in.uv, sigma);
+            c = blurred(in.uv, sigma, in.params.y > 3.5, select(0.0, in.params.w, in.params.y > 3.5));
         } else {
             c = textureSampleLevel(tex, samp, in.uv, 0.0);
         }
-        if (in.params.y > 2.5) {
+        if (in.params.y > 2.5 && in.params.y < 3.5) {
             let a = c.a * in.tint.a * in.params.x * cov;
             return vec4<f32>(in.tint.rgb * a, a);
         }
@@ -178,4 +183,84 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
     }
     // Texels are premultiplied.
     return texel * (in.params.x * cov);
+}
+
+@fragment
+fn fs_main(in: VOut) -> @location(0) vec4<f32> {
+    return painted(in);
+}
+
+// What is behind something that is mixed with it, pixel by pixel.
+@group(2) @binding(0) var below: texture_2d<f32>;
+
+fn lum(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.3, 0.59, 0.11));
+}
+
+fn with_lum(c: vec3<f32>, l: f32) -> vec3<f32> {
+    let d = c + vec3<f32>(l - lum(c));
+    let least = min(d.x, min(d.y, d.z));
+    let most = max(d.x, max(d.y, d.z));
+    var o = d;
+    if (least < 0.0) {
+        o = vec3<f32>(l) + (o - l) * l / max(l - least, 1e-5);
+    }
+    if (most > 1.0) {
+        o = vec3<f32>(l) + (o - l) * (1.0 - l) / max(most - l, 1e-5);
+    }
+    return o;
+}
+
+fn sat(c: vec3<f32>) -> f32 {
+    return max(c.x, max(c.y, c.z)) - min(c.x, min(c.y, c.z));
+}
+
+fn with_sat(c: vec3<f32>, s: f32) -> vec3<f32> {
+    let least = min(c.x, min(c.y, c.z));
+    return (c - least) * s / max(sat(c), 1e-5);
+}
+
+// `b` behind, `s` in front: the numbers are those of `Blend`.
+fn mixed(how: i32, b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
+    let one = vec3<f32>(1.0);
+    switch how {
+        case 1: { return b * s; }
+        case 2: { return b + s - b * s; }
+        case 3: { return select(one - 2.0 * (one - b) * (one - s), 2.0 * b * s, b <= vec3<f32>(0.5)); }
+        case 4: { return min(b, s); }
+        case 5: { return max(b, s); }
+        case 6: {
+            let c = select(min(one, b / max(one - s, vec3<f32>(1e-5))), one, s >= one);
+            return select(c, vec3<f32>(0.0), b <= vec3<f32>(0.0));
+        }
+        case 7: {
+            let c = select(one - min(one, (one - b) / max(s, vec3<f32>(1e-5))), vec3<f32>(0.0), s <= vec3<f32>(0.0));
+            return select(c, one, b >= one);
+        }
+        case 8: { return select(one - 2.0 * (one - b) * (one - s), 2.0 * b * s, s <= vec3<f32>(0.5)); }
+        case 9: {
+            let d = select(sqrt(b), ((16.0 * b - 12.0) * b + 4.0) * b, b <= vec3<f32>(0.25));
+            return select(b + (2.0 * s - one) * (d - b), b - (one - 2.0 * s) * b * (one - b), s <= vec3<f32>(0.5));
+        }
+        case 10: { return abs(b - s); }
+        case 11: { return b + s - 2.0 * b * s; }
+        case 12: { return with_lum(with_sat(s, sat(b)), lum(b)); }
+        case 13: { return with_lum(with_sat(b, sat(s)), lum(b)); }
+        case 14: { return with_lum(s, lum(b)); }
+        case 15: { return with_lum(b, lum(s)); }
+        default: { return s; }
+    }
+}
+
+@fragment
+fn fs_mixed(in: VOut) -> @location(0) vec4<f32> {
+    let s = painted(in);
+    let b = textureLoad(below, vec2<i32>(in.pos.xy), 0);
+    let how = i32(in.params.w + 0.5);
+    if (how == 16) {
+        return min(s + b, vec4<f32>(1.0));
+    }
+    let both = mixed(how, b.rgb / max(b.a, 1.0 / 1024.0), s.rgb / max(s.a, 1.0 / 1024.0));
+    let rgb = s.rgb * (1.0 - b.a) + b.rgb * (1.0 - s.a) + s.a * b.a * clamp(both, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(rgb, s.a + b.a * (1.0 - s.a));
 }

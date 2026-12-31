@@ -281,6 +281,8 @@ impl Writer<'_> {
         self.out.push(' ');
         self.out.push_str(name);
         self.out.push_str("=\"");
+        // (The library knows the word only as SVG writes it; CSS and pages also write it small.)
+        let value = if value.trim().eq_ignore_ascii_case("currentcolor") { "currentColor" } else { value };
         escape(value, true, &mut self.out);
         self.out.push('"');
     }
@@ -652,7 +654,7 @@ mod tests {
 
     #[test]
     fn inline_svgs_rasterise_once_per_markup_with_current_color() {
-        let html = r#"<body style="color: rgb(0, 0, 255)"><svg viewBox="0 0 10 10"><rect width="10" height="10" fill="currentColor"/></svg></body>"#;
+        let html = r#"<body style="color: rgb(0, 0, 255)"><svg viewBox="0 0 10 10"><rect width="10" height="10" fill="currentcolor"/></svg></body>"#;
         let doc = oxide_html::parse(html);
         let styles = oxide_css::compute_styles(&doc, &[], &oxide_css::StyleContext::default());
         let images = crate::image::tests::with_process();

@@ -138,9 +138,11 @@ impl<'t> Ctx<'t, '_> {
                 None => match c.style.width.lp() {
                     Some(w) => border_box_width(&c.style, w, content_w),
                     // By its `aspect-ratio`, from the height it has or will be stretched to.
-                    None => by_height
-                        .or_else(|| width_by_ratio(c, known?, content_w))
-                        .unwrap_or(if super::fills(c) { (content_w - mg.l - mg.r).max(0.0) } else { imax }),
+                    None => by_height.or_else(|| width_by_ratio(c, known?, content_w)).unwrap_or(if super::fills(c) {
+                        (content_w - mg.l - mg.r).max(0.0)
+                    } else {
+                        imax
+                    }),
                 },
             };
             let max = self.width_of(c, c.style.max_width, content_w).unwrap_or(f32::MAX);
@@ -408,7 +410,8 @@ mod tests {
 
     #[test]
     fn a_container_of_pictures_stands_on_the_line_as_its_first_one_does() {
-        let css = "body{margin:0;font:10px/20px a}span{display:inline-flex}a{display:flex;padding:8px}i{display:block;width:20px;height:18px}";
+        let css =
+            "body{margin:0;font:10px/20px a}span{display:inline-flex}a{display:flex;padding:8px}i{display:block;width:20px;height:18px}";
         // Text goes from 5 px below the top to 5 above the bottom, and 2 of that are below the line.
         let b = boxes("<div id=d>x<span id=s><a><i></i></a></span></div>", css, 200.0);
         assert_eq!((b["s"].y, b["s"].h, b["d"].h), (0.0, 34.0, 34.0));

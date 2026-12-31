@@ -183,7 +183,7 @@ impl Builder<'_> {
             // (Up to its containing block, which holds it like any other box.)
             let around = std::iter::successors(doc.flat_parent(n), |&p| doc.flat_parent(p));
             let styled = around.filter_map(|p| Some((p, self.styles.get(p)?)));
-            let free: Vec<_> = styled.take_while(|(_, s)| !s.is_transformed() && s.filtered().is_none()).collect();
+            let free: Vec<_> = styled.take_while(|(_, s)| !s.is_transformed() && !s.holds_by_filter()).collect();
             let item = |p: NodeId| {
                 style_of_container(self, p)
                     .is_some_and(|s| matches!(s.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid))

@@ -7,7 +7,7 @@ use glyphon::{Cache, ColorMode, Resolution, TextAtlas, TextRenderer, Viewport};
 use winit::window::Window;
 
 use crate::damage::{self, Area, Damage, Item};
-use crate::image::ImagePipeline;
+use crate::image::{Behind, ImagePipeline};
 use crate::quad::QuadPipeline;
 use crate::{Color, Quad, Rect, Scene, Scroller, TextSystem};
 
@@ -21,6 +21,10 @@ pub struct FrameStats {
     pub painted: f32,
     pub presented: bool,
 }
+
+/// Most things in a picture that are made of what is behind them: painting stops for each.
+/// The others aren't seen, or cover what they would be mixed with.
+const MAX_BEHIND: usize = 200;
 
 /// Paints scenes into textures.
 struct Painter {
@@ -217,12 +221,11 @@ impl Gfx {
             (encoder, picture) = self.painter.next(&mut self.text, scene, size, self.scale, clear, &mut stats);
             encoder.copy_texture_to_texture(picture.as_image_copy(), frame.texture.as_image_copy(), picture.size());
         } else {
-            let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
             let all = Damage::all(size).areas;
             self.painter.images.begin_frame();
             self.painter.groups(&mut self.text, scene, self.scale, &mut HashMap::new());
             encoder = self.painter.encoder();
-            self.painter.paint(&mut encoder, &mut self.text, scene, (&all, None), &view, size, self.scale, clear, &mut stats);
+            self.painter.paint(&mut encoder, &mut self.text, scene, (&all, None), &frame.texture, size, self.scale, clear, &mut stats);
         }
         let copy = std::mem::take(&mut self.capture).then(|| self.painter.copy_frame(&frame.texture, &mut encoder));
         self.painter.queue.submit(Some(encoder.finish()));
@@ -295,12 +298,12 @@ impl Painter {
             numbers.insert(g.id, number);
             // Pictures in it stay, painted again or not.
             g.scene.layers().iter().flat_map(|l| &l.images).for_each(|(_, d)| self.images.seen(d.id));
-            let Some(view) = self.images.target(&self.device, g.id, size, number) else { continue };
+            let Some(picture) = self.images.target(&self.device, g.id, size, number) else { continue };
             // On its own: what is uploaded for it goes in the same places as for others.
             let mut encoder = self.encoder();
             let all = Damage::all(size).areas;
             let stats = &mut FrameStats::default();
-            self.paint(&mut encoder, text, &g.scene, (&all, None), &view, size, scale, Color::TRANSPARENT, stats);
+            self.paint(&mut encoder, text, &g.scene, (&all, None), &picture, size, scale, Color::TRANSPARENT, stats);
             self.queue.submit(Some(encoder.finish()));
         }
     }
@@ -324,10 +327,14 @@ impl Painter {
         damage::items(scene, text, scale, self.seed, &numbers, &mut items);
         // A see-through window's areas can't be wiped by painting over them.
         let usable = kept.as_mut().filter(|k| k.scale == scale && k.clear == clear && clear.a >= 1.0 && k.fonts == text.fonts_version());
-        let damage = match &usable {
+        let mut damage = match &usable {
             Some(k) => damage::compare((&k.items, &k.scrollers), (&items, &scene.scrollers), size, scale),
             None => Damage::all(size),
         };
+        let draws = scene.layers().iter().flat_map(|l| &l.images);
+        let through = draws.filter(|(_, d)| d.behind == Some(Behind::Seen)).filter_map(|(_, d)| d.area(scale, size));
+        let through: Vec<Area> = through.take(MAX_BEHIND).collect();
+        damage.with_whole(&through, size);
         if let (Some(k), Some(m)) = (usable, damage.moved) {
             let to = k.other.take().unwrap_or_else(|| self.picture(size));
             let mut copy = |a: Area, (dx, dy): (i32, i32)| {
@@ -358,8 +365,7 @@ impl Painter {
             None => (self.picture(size), None),
         };
         if !damage.areas.is_empty() {
-            let view = picture.create_view(&wgpu::TextureViewDescriptor::default());
-            self.paint(&mut encoder, text, scene, (&damage.areas, Some(&items)), &view, size, scale, clear, stats);
+            self.paint(&mut encoder, text, scene, (&damage.areas, Some(&items)), &picture, size, scale, clear, stats);
         }
         let fonts = text.fonts_version();
         self.kept = Some(Kept { picture: picture.clone(), other, items, scrollers: scene.scrollers.clone(), scale, clear, fonts });
@@ -395,7 +401,7 @@ impl Painter {
         Some(out)
     }
 
-    /// Records the painting of `areas` of `scene` into `view`. With the scene's `items`,
+    /// Records the painting of `areas` of `scene` into `picture`. With the scene's `items`,
     /// those elsewhere are left out.
     #[allow(clippy::too_many_arguments)]
     fn paint(
@@ -404,7 +410,7 @@ impl Painter {
         text: &mut TextSystem,
         scene: &Scene,
         (areas, items): (&[Area], Option<&[Item]>),
-        view: &wgpu::TextureView,
+        picture: &wgpu::Texture,
         size: (u32, u32),
         scale: f32,
         clear: Color,
@@ -421,9 +427,15 @@ impl Painter {
         enum Step {
             Quads(std::ops::Range<u32>),
             Image(u64, u32),
+            /// What is behind it, this blurred.
+            Behind(Area, f32, u32),
+            /// Mixed with what is behind it.
+            Mixed(Area, u64, u32),
             Text(usize),
         }
         let mut steps = Vec::new();
+        // (Not every window's picture can be read.)
+        let mut readable = if picture.usage().contains(wgpu::TextureUsages::COPY_SRC) { MAX_BEHIND } else { 0 };
         let mut images = Vec::new();
         let mut texts = Vec::new();
         self.scratch.clear();
@@ -439,7 +451,22 @@ impl Painter {
                     if wanted() {
                         let end = self.scratch.len() as u32;
                         steps.push(Step::Quads(start..end));
-                        steps.push(Step::Image(d.id, images.len() as u32));
+                        let index = images.len() as u32;
+                        match (d.behind, d.area(scale, size)) {
+                            (None, _) => steps.push(Step::Image(d.id, index)),
+                            (Some(_), Some(_)) if readable == 0 => match d.behind {
+                                Some(Behind::Mixed(_)) => steps.push(Step::Image(d.id, index)),
+                                _ => {}
+                            },
+                            (Some(how), Some(area)) => {
+                                readable -= 1;
+                                steps.push(match how {
+                                    Behind::Seen => Step::Behind(area, d.filter.map_or(0.0, |f| f.blur * scale), index),
+                                    Behind::Mixed(_) => Step::Mixed(area.grown(size), d.id, index),
+                                });
+                            }
+                            (Some(_), None) => {}
+                        }
                         images.push(d);
                         start = end;
                     }
@@ -468,24 +495,34 @@ impl Painter {
             steps.push(Step::Quads(start..self.scratch.len() as u32));
         }
         self.quads.upload(&self.device, &self.queue, &self.scratch, size, scale);
-        self.images.prepare((&self.device, &self.queue), images.into_iter(), scale, self.quads.globals());
+        self.images.prepare((&self.device, &self.queue), images.into_iter(), (scale, size), self.quads.globals());
         drop(prepare);
 
         let _encode = tracing::trace_span!("gfx.encode").entered();
+        let view = &picture.create_view(&wgpu::TextureViewDescriptor::default());
+        let begin = |encoder: &mut wgpu::CommandEncoder, load, a: &Area| {
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("oxide main pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+                .forget_lifetime();
+            if !whole {
+                pass.set_scissor_rect(a.x0, a.y0, a.x1 - a.x0, a.y1 - a.y0);
+            }
+            pass
+        };
         let load = if whole { wgpu::LoadOp::Clear(clear.to_wgpu()) } else { wgpu::LoadOp::Load };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("oxide main pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+        let mut pass = begin(encoder, load, areas.first().unwrap_or(&Area::all(size)));
         for a in areas {
             if !whole {
                 pass.set_scissor_rect(a.x0, a.y0, a.x1 - a.x0, a.y1 - a.y0);
@@ -495,6 +532,24 @@ impl Painter {
                 match step {
                     Step::Quads(range) => self.quads.draw(&mut pass, range.clone()),
                     Step::Image(id, index) => self.images.draw(&mut pass, self.quads.globals(), *id, *index),
+                    Step::Behind(..) | Step::Mixed(..) => {
+                        // It is read, so nothing can be painted there for as long.
+                        let (part, seen) = match step {
+                            Step::Behind(of, blur, _) => (of.within(a).map(|_| *of), Some(*blur)),
+                            Step::Mixed(of, ..) => (of.within(a), None),
+                            _ => continue,
+                        };
+                        let Some(part) = part else { continue };
+                        drop(pass);
+                        let globals = self.quads.globals();
+                        let copy = self.images.copy(&self.device, encoder, (picture, &part), seen, globals);
+                        pass = begin(encoder, wgpu::LoadOp::Load, a);
+                        match step {
+                            Step::Behind(_, _, index) => self.images.draw_behind(&mut pass, globals, copy, *index),
+                            Step::Mixed(_, id, index) => self.images.draw_mixed(&mut pass, globals, copy, (*id, *index)),
+                            _ => {}
+                        }
+                    }
                     Step::Text(i) => {
                         if let Err(err) = self.text_renderers[*i].render(&self.atlas, &self.viewport, &mut pass) {
                             tracing::warn!(?err, "text render failed");
@@ -621,7 +676,20 @@ mod tests {
             2 => What::Quad(Quad::rect(rect, c).radius(corner).border(1.0 + r.below(3) as f32 * 0.5, c2)),
             3 => What::Quad(Quad::rect(rect, c).radius(corner).gradient_v(c2)),
             4 => What::Quad(Quad::shadow(rect, corner, 1.0 + r.below(20) as f32, c)),
+            // What is behind it, blurred or in other colours.
+            5 if r.below(3) == 0 => {
+                let mut matrix = crate::Filter::PLAIN;
+                matrix.swap(0, r.below(3) as usize);
+                let blur = [0.0, 3.0, 12.0][r.below(3) as usize];
+                What::Image(ImageDraw {
+                    behind: Some(Behind::Seen),
+                    filter: Some(crate::Filter { matrix, blur, fade: None }),
+                    radii: [[0.0, 9.0][r.below(2) as usize]; 4],
+                    ..picture(0, 1, |_, _| [0; 4], Rect::new(0.0, 0.0, w, h))
+                })
+            }
             5 => What::Image(ImageDraw {
+                behind: None,
                 id: 1 + r.below(3) as u64,
                 version: 0,
                 width: 2,
@@ -714,6 +782,7 @@ mod tests {
             mask: None,
             filter: None,
             turn: None,
+            behind: None,
         }
     }
 
@@ -869,6 +938,52 @@ mod tests {
         // Soft edges reach over the box.
         let [middle, beside, far] = seen(crate::Filter { blur: 2.0, ..plain });
         assert!(middle[1] < 40 && (60..240).contains(&beside[1]) && far[1] > 250, "{middle:?} {beside:?} {far:?}");
+    }
+
+    #[test]
+    fn what_is_behind_is_blurred_and_mixed() {
+        let _one = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut gfx) = pollster::block_on(Offscreen::new(64, 64, 1.0, true)) else { return };
+        let (red, half) = (Color::rgba(1.0, 0.0, 0.0, 1.0), Color::rgba(0.5, 0.5, 0.5, 1.0));
+        let plain = crate::Filter { matrix: crate::Filter::PLAIN, blur: 0.0, fade: None };
+        // Red on the left, white on the right, and a box over the middle.
+        let mut scene = Scene::default();
+        scene.layer(0).under.push(Quad::rect(Rect::new(0.0, 0.0, 32.0, 64.0), red));
+        let seen = |filter| ImageDraw {
+            behind: Some(Behind::Seen),
+            filter: Some(filter),
+            ..picture(5, 1, |_, _| [0; 4], Rect::new(16.0, 16.0, 32.0, 32.0))
+        };
+        scene.layer(0).images.push((1, seen(crate::Filter { blur: 5.0, ..plain })));
+        let at = paint(&mut gfx, &scene);
+        assert_eq!((at(30, 8), at(33, 8)), ([255, 0, 0, 255], [255; 4]), "around it nothing changes");
+        assert!((90..165).contains(&at(32, 32)[1]) && at(18, 32)[1] < 30 && at(46, 32)[1] > 225, "{:?}", at(32, 32));
+        let mut matrix = [[0.0; 4]; 3];
+        matrix[2][0] = 1.0;
+        scene.layer(0).images[0].1 = seen(crate::Filter { matrix, ..plain });
+        assert_eq!(paint(&mut gfx, &scene)(20, 32), [0, 0, 255, 255]);
+        // Grey over red and white, mixed.
+        let mut mixed = |how| {
+            scene.clear();
+            scene.layer(0).under.push(Quad::rect(Rect::new(0.0, 0.0, 32.0, 64.0), red));
+            grouped(&mut scene, 1 << 60, [1.0, 0.0, 0.0, 1.0], (16.0, 16.0), |s| {
+                s.layer(0).under.push(Quad::rect(Rect::new(0.0, 0.0, 32.0, 32.0), half));
+            });
+            let (mark, d) = &mut scene.layer(0).images[0];
+            (*mark, d.filter, d.behind) = (1, Some(plain), Some(Behind::Mixed(how)));
+            let at = paint(&mut gfx, &scene);
+            assert_eq!((at(8, 24), at(56, 24)), ([255, 0, 0, 255], [255; 4]));
+            let near = |[r, g, b, _]: [u8; 4]| [r, g, b].map(|v| ((v as f32 / 51.0).round() * 51.0) as u8);
+            (near(at(24, 24)), near(at(40, 24)))
+        };
+        use crate::Blend;
+        let grey = [153; 3];
+        assert_eq!(mixed(Blend::Multiply), ([153, 0, 0], grey));
+        assert_eq!(mixed(Blend::Screen), ([255, 153, 153], [255; 3]));
+        assert_eq!(mixed(Blend::Darken), ([153, 0, 0], grey));
+        assert_eq!(mixed(Blend::PlusLighter), ([255, 153, 153], [255; 3]));
+        // As bright as what is behind it, without its colour.
+        assert_eq!(mixed(Blend::Color), ([51; 3], [255; 3]));
     }
 
     #[test]

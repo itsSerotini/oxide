@@ -231,6 +231,7 @@ impl<'t> Ctx<'t, '_> {
             || f.transform.is_some()
             || f.shape.is_some()
             || f.filter.is_some()
+            || f.behind.is_some()
             || b.is_float()
             || b.style.break_inside_avoid
             || has_columns(b)

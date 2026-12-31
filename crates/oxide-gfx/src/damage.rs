@@ -78,6 +78,17 @@ impl Area {
         (a.x0 < a.x1 && a.y0 < a.y1).then_some(a)
     }
 
+    /// What of it is within `o`.
+    pub fn within(&self, o: &Area) -> Option<Area> {
+        let a = Area { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) };
+        (a.x0 < a.x1 && a.y0 < a.y1).then_some(a)
+    }
+
+    /// A pixel more on each side of it, in a picture of `size`.
+    pub fn grown(&self, (w, h): (u32, u32)) -> Area {
+        Area { x0: self.x0.saturating_sub(1), y0: self.y0.saturating_sub(1), x1: (self.x1 + 1).min(w), y1: (self.y1 + 1).min(h) }
+    }
+
     pub fn pixels(&self) -> u64 {
         (self.x1 - self.x0) as u64 * (self.y1 - self.y0) as u64
     }
@@ -210,6 +221,11 @@ pub(crate) fn items(scene: &Scene, text: &mut TextSystem, scale: f32, seed: u64,
                     rest.floats(&d.cut.radii);
                 }
                 rest.floats(&[d.opacity]);
+                match d.behind {
+                    None => {}
+                    Some(crate::Behind::Seen) => rest.add(1 << 32),
+                    Some(crate::Behind::Mixed(b)) => rest.add(1 << 33 | b as u64),
+                }
                 rest.floats(&d.mask.map_or([-1.0; 4], Color::to_array));
                 if let Some(f) = &d.filter {
                     f.matrix.iter().for_each(|r| rest.floats(r));
@@ -310,6 +326,29 @@ impl Damage {
         }
         let b = self.areas.swap_remove(best.1);
         self.areas[best.0] = self.areas[best.0].with(&b);
+    }
+
+    /// What is seen through something is painted again whole where part of it is: a blur
+    /// needs all that is behind it. `through`: where such things are.
+    pub fn with_whole(&mut self, through: &[Area], size: (u32, u32)) {
+        // (Moved, it may be cut off elsewhere, and its edges are part of a blur.)
+        let moved = self.moved.as_ref().map(|m| m.to);
+        through.iter().filter(|t| moved.is_some_and(|m| t.within(&m).is_some())).for_each(|t| self.add(t.units(), size));
+        for _ in 0..16 {
+            let mut grown = false;
+            for a in &mut self.areas {
+                for t in through {
+                    if t.within(a).is_some_and(|part| part != *t) {
+                        (*a, grown) = (a.with(t), true);
+                    }
+                }
+            }
+            if !grown {
+                return;
+            }
+            self.join();
+        }
+        *self = Damage::all(size);
     }
 
     fn pixels(&self) -> u64 {

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::damage::Area;
 use crate::{Color, Cut, Rect};
 
 /// One image draw, in logical pixels.
@@ -36,6 +37,39 @@ pub struct ImageDraw {
     pub filter: Option<Filter>,
     /// It is the picture of a [`Group`](crate::Group) with this id, turned.
     pub turn: Option<Turn>,
+    /// What it has to do with what was painted before it.
+    pub behind: Option<Behind>,
+}
+
+/// What a draw does with what is behind it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Behind {
+    /// It is that itself: what is in `rect` so far, seen through `filter`.
+    Seen,
+    /// Its colours are mixed with those there, like this.
+    Mixed(Blend),
+}
+
+/// `mix-blend-mode`, numbered as the shader does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Blend {
+    Multiply = 1,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    PlusLighter,
 }
 
 /// What changes the picture of a group.
@@ -133,10 +167,56 @@ impl ImageDraw {
         if by > SHRUNK && by.is_finite() { by.log2().min(16.0) } else { 0.0 }
     }
 
+    /// For one that is what is behind it: which pixels of a picture of `size` that are.
+    pub(crate) fn area(&self, scale: f32, size: (u32, u32)) -> Option<Area> {
+        let r = self.bounds().intersect(&self.clip);
+        let edge = |v: f32, most: u32| (v * scale).clamp(0.0, most as f32) as u32;
+        let up = |v: f32, most: u32| (v * scale - 0.01).ceil().clamp(0.0, most as f32) as u32;
+        let a = Area { x0: edge(r.x, size.0), y0: edge(r.y, size.1), x1: up(r.right(), size.0), y1: up(r.bottom(), size.1) };
+        (a.x0 < a.x1 && a.y0 < a.y1).then_some(a)
+    }
+
     /// Whether all its pixels are there, and it isn't larger than a texture can be.
     fn is_whole(&self, side: u32) -> bool {
         let bytes = self.width as u64 * self.height as u64 * 4;
         bytes > 0 && self.width.max(self.height) <= side && self.pixels.len() as u64 >= bytes
+    }
+}
+
+/// Which smaller copy a blur of so many pixels is read from.
+fn coarser(blur: f32) -> f32 {
+    (blur * 0.6).max(1.0).log2().min((COPY_LEVELS - 1) as f32)
+}
+
+/// What is behind `d`.
+fn behind(d: &ImageDraw, scale: f32, size: (u32, u32)) -> Instance {
+    let Some(a) = d.area(scale, size) else { return Instance::default() };
+    let f = d.filter.unwrap_or(Filter { matrix: Filter::PLAIN, blur: 0.0, fade: None });
+    let (w, h) = ((a.x1 - a.x0) as f32, (a.y1 - a.y0) as f32);
+    let r = d.rect;
+    let uv = [
+        (r.x * scale - a.x0 as f32) / w,
+        (r.y * scale - a.y0 as f32) / h,
+        (r.right() * scale - a.x0 as f32) / w,
+        (r.bottom() * scale - a.y0 as f32) / h,
+    ];
+    // (A mask goes by shares of `rect`.)
+    let fade = f.fade.map(|m| {
+        let (across, down) = (m.line[0] / (uv[2] - uv[0]), m.line[1] / (uv[3] - uv[1]));
+        Fade { line: [across, down, m.line[2] - across * uv[0] - down * uv[1]], ..m }
+    });
+    Instance {
+        rect: [r.x, r.y, r.w, r.h],
+        uv,
+        clip: [d.clip.x, d.clip.y, d.clip.right(), d.clip.bottom()],
+        params: [d.opacity, 4.0, f.blur * scale, coarser(f.blur * scale)],
+        round: [d.round.x, d.round.y, d.round.w, d.round.h],
+        radii: d.radii,
+        turn: [1.0, 0.0, 0.0, 1.0],
+        cut: d.cut.floats(),
+        colors: f.matrix,
+        fade: Fade::floats(fade),
+        ..Instance::default()
     }
 }
 
@@ -173,7 +253,21 @@ pub(crate) struct ImagePipeline {
     format: wgpu::TextureFormat,
     /// How much coarser than wanted groups are painted, so that there is room for all.
     pub coarse: f32,
+    mixed: wgpu::RenderPipeline,
+    /// Like `halve`, in the format of pictures.
+    halve_picture: wgpu::RenderPipeline,
+    /// Copies of what is behind something, by size, and the frame they were last used in.
+    copies: HashMap<(u32, u32), (Below, u64)>,
 }
+
+/// A copy of what is behind something.
+struct Below {
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+/// How many sizes there are of a copy that is blurred.
+const COPY_LEVELS: u32 = 6;
 
 const ATTRS: [wgpu::VertexAttribute; 16] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4, 12 => Float32x4, 13 => Float32x4, 14 => Float32x4, 15 => Float32x4];
 
@@ -209,60 +303,69 @@ impl ImagePipeline {
             bind_group_layouts: &[Some(globals_layout), Some(&tex_layout)],
             ..Default::default()
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("oxide image pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Instance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &ATTRS,
-                })],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            cache: None,
-            multiview_mask: None,
+        let mixed_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("oxide mixing pipeline layout"),
+            bind_group_layouts: &[Some(globals_layout), Some(&tex_layout), Some(&tex_layout)],
+            ..Default::default()
         });
+        let painting = |label, layout: &wgpu::PipelineLayout, entry, blend| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Instance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &ATTRS,
+                    })],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                cache: None,
+                multiview_mask: None,
+            })
+        };
+        let pipeline = painting("oxide image pipeline", &layout, "fs_main", wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+        // (It says itself what is there then.)
+        let mixed = painting("oxide mixing pipeline", &mixed_layout, "fs_mixed", wgpu::BlendState::REPLACE);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("oxide mipmap shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("mip.wgsl").into()),
         });
-        let halve = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("oxide mipmap pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(FORMAT.into())],
-                compilation_options: Default::default(),
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            cache: None,
-            multiview_mask: None,
-        });
+        let halving = |format: wgpu::TextureFormat| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("oxide mipmap pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(format.into())],
+                    compilation_options: Default::default(),
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                cache: None,
+                multiview_mask: None,
+            })
+        };
+        let (halve, halve_picture) = (halving(FORMAT), halving(format));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("oxide image sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -286,6 +389,9 @@ impl ImagePipeline {
             frame: 0,
             format,
             coarse: 1.0,
+            mixed,
+            halve_picture,
+            copies: HashMap::new(),
         }
     }
 
@@ -308,15 +414,16 @@ impl ImagePipeline {
     /// Another frame begins.
     pub fn begin_frame(&mut self) {
         self.frame += 1;
+        self.copies.retain(|_, (_, used)| *used + 1 >= self.frame);
     }
 
     /// Where to paint the picture of group `id`, unless there is one of this size and
     /// version.
-    pub fn target(&mut self, device: &wgpu::Device, id: u64, size: (u32, u32), version: u64) -> Option<wgpu::TextureView> {
+    pub fn target(&mut self, device: &wgpu::Device, id: u64, size: (u32, u32), version: u64) -> Option<wgpu::Texture> {
         let frame = self.frame;
         if let Some(t) = self.textures.get_mut(&id).filter(|t| t.size == size) {
             t.last_used = frame;
-            return (std::mem::replace(&mut t.version, version) != version).then(|| t.texture.create_view(&Default::default()));
+            return (std::mem::replace(&mut t.version, version) != version).then(|| t.texture.clone());
         }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("oxide group"),
@@ -325,13 +432,12 @@ impl ImagePipeline {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: self.format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let view = texture.create_view(&Default::default());
-        let bind_group = self.bind(device, &view);
-        self.textures.insert(id, GpuTexture { bind_group, texture, size, levels: 1, version, last_used: frame });
-        Some(view)
+        let bind_group = self.bind(device, &texture.create_view(&Default::default()));
+        self.textures.insert(id, GpuTexture { bind_group, texture: texture.clone(), size, levels: 1, version, last_used: frame });
+        Some(texture)
     }
 
     /// Uploads instance data and any textures not yet on the GPU.
@@ -339,13 +445,17 @@ impl ImagePipeline {
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         draws: impl Iterator<Item = &'a ImageDraw>,
-        scale: f32,
+        (scale, size): (f32, (u32, u32)),
         globals: &wgpu::BindGroup,
     ) -> usize {
         let side = device.limits().max_texture_dimension_2d;
         let most = device.limits().max_buffer_size as usize / std::mem::size_of::<Instance>();
         let mut inst = Vec::new();
         for d in draws {
+            if d.behind == Some(Behind::Seen) {
+                inst.push(behind(d, scale, size));
+                continue;
+            }
             if let Some(turn) = d.turn {
                 inst.push(self.turned(d, turn, scale, side));
                 continue;
@@ -424,7 +534,10 @@ impl ImagePipeline {
             clip: [d.clip.x, d.clip.y, d.clip.right(), d.clip.bottom()],
             // (2 and 3 are an image and a mask through a filter.)
             params: match d.filter {
-                Some(f) => [d.opacity, if d.mask.is_some() { 3.0 } else { 2.0 }, f.blur * by, 0.0],
+                Some(f) => {
+                    let mix = if let Some(Behind::Mixed(b)) = d.behind { f32::from(b as u8) } else { 0.0 };
+                    [d.opacity, if d.mask.is_some() { 3.0 } else { 2.0 }, f.blur * by, mix]
+                }
                 None => [d.opacity, if d.mask.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0],
             },
             tint: d.mask.map_or([0.0; 4], Color::to_array),
@@ -434,6 +547,72 @@ impl ImagePipeline {
             cut: d.cut.floats(),
             ..Instance::default()
         }
+    }
+
+    /// Copies `area` of `from`, for what is painted over it: one that is to be blurred
+    /// in several sizes, for [`Self::draw_behind`]; else to the same place of one as large as
+    /// `from`, for [`Self::draw_mixed`]. Returns which copy it is.
+    pub fn copy(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        (from, area): (&wgpu::Texture, &Area),
+        seen: Option<f32>,
+        globals: &wgpu::BindGroup,
+    ) -> (u32, u32) {
+        let cut = (area.x1 - area.x0, area.y1 - area.y0);
+        let size = if seen.is_some() { cut } else { (from.width(), from.height()) };
+        if !self.copies.contains_key(&size) {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("oxide behind"),
+                size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                mip_level_count: (size.0.max(size.1).ilog2() + 1).min(COPY_LEVELS),
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let bind_group = self.bind(device, &texture.create_view(&Default::default()));
+            self.copies.insert(size, (Below { texture, bind_group }, self.frame));
+        }
+        let Some((copy, used)) = self.copies.get_mut(&size) else { return size };
+        *used = self.frame;
+        let texture = copy.texture.clone();
+        let at = |texture, x, y| wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x, y, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        };
+        let to = if seen.is_some() { (0, 0) } else { (area.x0, area.y0) };
+        let extent = wgpu::Extent3d { width: cut.0, height: cut.1, depth_or_array_layers: 1 };
+        encoder.copy_texture_to_texture(at(from, area.x0, area.y0), at(&texture, to.0, to.1), extent);
+        if let Some(blur) = seen {
+            self.halve_with(&self.halve_picture, device, encoder, &texture, coarser(blur).ceil() as u32 + 1, globals);
+        }
+        size
+    }
+
+    /// Draws instance `index`, which is what is behind it.
+    pub fn draw_behind(&self, pass: &mut wgpu::RenderPass<'_>, globals: &wgpu::BindGroup, copy: (u32, u32), index: u32) {
+        let Some((c, _)) = self.copies.get(&copy).filter(|_| index < self.count) else { return };
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, globals, &[]);
+        pass.set_bind_group(1, &c.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.instances.slice(..));
+        pass.draw(0..4, index..index + 1);
+    }
+
+    /// Draws instance `index` for image `id`, mixed with what is behind it.
+    pub fn draw_mixed(&self, pass: &mut wgpu::RenderPass<'_>, globals: &wgpu::BindGroup, copy: (u32, u32), (id, index): (u64, u32)) {
+        let (Some((c, _)), Some(t)) = (self.copies.get(&copy).filter(|_| index < self.count), self.textures.get(&id)) else { return };
+        pass.set_pipeline(&self.mixed);
+        pass.set_bind_group(0, globals, &[]);
+        pass.set_bind_group(1, &t.bind_group, &[]);
+        pass.set_bind_group(2, &c.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.instances.slice(..));
+        pass.draw(0..4, index..index + 1);
     }
 
     /// Drops what the last frame didn't show.
@@ -488,10 +667,24 @@ impl ImagePipeline {
             return;
         }
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("oxide mipmaps") });
+        self.halve_with(&self.halve, device, &mut encoder, texture, u32::MAX, globals);
+        queue.submit([encoder.finish()]);
+    }
+
+    /// The first `levels` of them (with the picture itself).
+    fn halve_with(
+        &self,
+        pipeline: &wgpu::RenderPipeline,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        levels: u32,
+        globals: &wgpu::BindGroup,
+    ) {
         let view = |level| {
             texture.create_view(&wgpu::TextureViewDescriptor { base_mip_level: level, mip_level_count: Some(1), ..Default::default() })
         };
-        for level in 1..texture.mip_level_count() {
+        for level in 1..texture.mip_level_count().min(levels) {
             let from = self.bind(device, &view(level - 1));
             let to = view(level);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -504,12 +697,11 @@ impl ImagePipeline {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.halve);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, globals, &[]);
             pass.set_bind_group(1, &from, &[]);
             pass.draw(0..3, 0..1);
         }
-        queue.submit([encoder.finish()]);
     }
 
     fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {

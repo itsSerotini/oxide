@@ -125,6 +125,11 @@ impl Xf {
                 *rect = self.rect(*rect);
                 *radius = radius.map(|r| r * s);
             }
+            PaintItem::Behind { rect, radius, filter, .. } => {
+                *rect = self.rect(*rect);
+                *radius = radius.map(|r| r * s);
+                Arc::make_mut(filter).blur *= s;
+            }
             PaintItem::Border { rect, paint } => {
                 *rect = self.rect(*rect);
                 paint.widths = paint.widths.map(|w| w * s);
@@ -585,6 +590,8 @@ pub struct Fragment {
     pub shape: Option<Cutting>,
     /// It is painted apart, and shown through this.
     pub filter: Option<Arc<Filtered>>,
+    /// What is behind it is seen through this.
+    pub behind: Option<Arc<Filtered>>,
     /// The gradient that masks it, and its colour.
     pub fade: Option<(Arc<oxide_css::paint::Gradient>, Rgba)>,
     /// It is turned away from the user, and isn't seen then.
@@ -804,6 +811,13 @@ pub enum PaintItem {
         /// How large its own px are.
         scale: (f32, f32),
     },
+    /// What is painted so far, seen through a filter.
+    Behind {
+        rect: Rect,
+        radius: Radii,
+        filter: Arc<Filtered>,
+        opacity: f32,
+    },
     /// An inner box shadow: `around` is painted, but for a blurred hole at `rect`.
     Inset {
         rect: Rect,
@@ -845,7 +859,9 @@ impl PaintItem {
             }
             PaintItem::Rect { color, .. } | PaintItem::Shadow { color, .. } | PaintItem::Inset { color, .. } => *color = fade(*color, by),
             PaintItem::Border { paint, .. } => paint.colors = paint.colors.map(|c| fade(c, by)),
-            PaintItem::Image { opacity, .. } | PaintItem::BackgroundImage { opacity, .. } => *opacity *= by,
+            PaintItem::Image { opacity, .. } | PaintItem::BackgroundImage { opacity, .. } | PaintItem::Behind { opacity, .. } => {
+                *opacity *= by
+            }
             _ => {}
         }
     }
@@ -859,6 +875,7 @@ impl PaintItem {
             | PaintItem::Border { rect, .. }
             | PaintItem::Placeholder { rect }
             | PaintItem::Image { rect, .. }
+            | PaintItem::Behind { rect, .. }
             | PaintItem::Inset { around: (rect, _), .. }
             | PaintItem::BackgroundImage { rect, .. } => Some(*rect),
             _ => None,
@@ -872,6 +889,7 @@ impl PaintItem {
             | PaintItem::Border { rect, .. }
             | PaintItem::Placeholder { rect }
             | PaintItem::Image { rect, .. }
+            | PaintItem::Behind { rect, .. }
             | PaintItem::Inset { around: (rect, _), .. }
             | PaintItem::BackgroundImage { rect, .. } => Some((rect.y, rect.bottom())),
             PaintItem::Shadow { rect, blur, .. } => Some((rect.y - blur, rect.bottom() + blur)),
@@ -1299,6 +1317,13 @@ impl<'f> Flattener<'f> {
                 e.space = space;
             }
         }
+        let mask = f.fade.as_ref().and_then(|(g, c)| Fade::of(g, *c, (r.x, r.y), (r.w, r.h)));
+        // (Under all of it, and not a part of what is painted apart. Where something turned
+        // is seen through, what is behind it stays as it is.)
+        if let Some(behind) = f.behind.as_ref().filter(|_| painted && !f.transform.is_some_and(|_| turned)) {
+            let filter = if mask.is_some() { Arc::new(Filtered { fade: mask, ..(**behind).clone() }) } else { behind.clone() };
+            self.out.items.push(PaintItem::Behind { rect: r, radius: f.radius, filter, opacity });
+        }
         let mut turn = None;
         if turned {
             let to = f.transform.map_or(Affine::IDENTITY, |(t, origin)| about(&t, origin, r));
@@ -1311,7 +1336,7 @@ impl<'f> Flattener<'f> {
             {
                 e.turn = Some(i);
             }
-            let fade = f.fade.as_ref().and_then(|(g, c)| Fade::of(g, *c, (r.x, r.y), (r.w, r.h)));
+            let fade = mask;
             if fade.is_some() {
                 let own = f.filter.as_ref().map_or(Filtered::NOTHING, |f| (**f).clone());
                 self.out.filters.insert(i, Arc::new(Filtered { fade, ..own }));

@@ -93,7 +93,7 @@ mod tests {
             ("(display: nope)", false),
             ("not (display: nope)", true),
             ("not not (display: grid)", false),
-            ("(display: grid) and (not (backdrop-filter: blur(1px)))", true),
+            ("(display: grid) and (not (backdrop-filter: blurred(1px)))", true),
             ("(display: grid) and (color: red) and (float: middle)", false),
             ("(display: nope) or (color: red !important)", true),
             ("((display: nope) or (color: red)) and (top: 0)", true),

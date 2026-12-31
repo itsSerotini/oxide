@@ -241,6 +241,8 @@ pub struct Shown {
     /// Behind it: how far, how blurred, and which colour. `only`: without it.
     pub shadow: Option<(f32, f32, f32, Color)>,
     pub only: bool,
+    /// How it is mixed with what is behind it.
+    pub mix: Option<oxide_gfx::Blend>,
 }
 
 /// What [`Ui::interrupt`] ended: the turned parts and what cut each off, and what cut off
@@ -484,6 +486,7 @@ impl<'a> Ui<'a> {
             mask: None,
             filter: t.shown.map(|s| oxide_gfx::Filter { blur: own_blur, fade, ..s.filter }),
             turn,
+            behind: t.shown.and_then(|s| s.mix).map(oxide_gfx::Behind::Mixed),
         };
         let seen = d.bounds().intersect(&d.clip);
         if !(r.w > 0.0 && r.h > 0.0 && seen.w > 0.0 && seen.h > 0.0) {
@@ -497,7 +500,7 @@ impl<'a> Ui<'a> {
             let [a, b, c2, e] = [t.to.a, t.to.b, t.to.c, t.to.d];
             let rect = d.rect.translate(a * dx + c2 * dy, b * dx + e * dy);
             let filter = Some(oxide_gfx::Filter { matrix: oxide_gfx::Filter::PLAIN, blur, fade });
-            layer.images.push((mark, oxide_gfx::ImageDraw { rect, round: rect, mask: Some(c), filter, ..d.clone() }));
+            layer.images.push((mark, oxide_gfx::ImageDraw { rect, round: rect, mask: Some(c), filter, behind: None, ..d.clone() }));
         }
         if !t.shown.is_some_and(|s| s.only) {
             layer.images.push((mark, d));
@@ -689,6 +692,29 @@ impl<'a> Ui<'a> {
 
     /// Queues an image after the quads drawn so far on this layer, clipped to the
     /// current clip.
+    /// Shows what is in `rect` so far through a filter.
+    pub fn behind(&mut self, rect: Rect, radii: [f32; 4], mut filter: oxide_gfx::Filter, opacity: f32) {
+        filter.blur *= self.zoom;
+        self.image(oxide_gfx::ImageDraw {
+            id: 0,
+            version: 0,
+            width: 0,
+            height: 0,
+            pixels: [].into(),
+            rect,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            clip: Rect::EVERYTHING,
+            round: rect,
+            radii,
+            cut: Cut::NONE,
+            opacity,
+            mask: None,
+            filter: Some(filter),
+            turn: None,
+            behind: Some(oxide_gfx::Behind::Seen),
+        });
+    }
+
     pub fn image(&mut self, mut d: oxide_gfx::ImageDraw) {
         d.clip = self.clip.intersect(&d.clip);
         d.cut = self.cut;

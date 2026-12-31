@@ -345,7 +345,10 @@ fn width_by_height(b: &LayoutBox, cb_w: f32, cb_h: Option<f32>) -> Option<f32> {
         let percent = |l: &LP| l.percent != 0.0;
         let own = match s.height.lp().filter(|_| s.width.is_auto()) {
             Some(share) if percent(&share) => border_box_height(s, share.resolve(cb_h?), cb_w),
-            None if s.width.is_auto() && height > 0.0 && (s.max_height.as_ref().is_some_and(percent) || s.min_height.lp().is_some_and(|l| percent(&l))) => {
+            None if s.width.is_auto()
+                && height > 0.0
+                && (s.max_height.as_ref().is_some_and(percent) || s.min_height.lp().is_some_and(|l| percent(&l))) =>
+            {
                 let own = height + bd.v() + pd.v();
                 if (clamp_height(s, own, cb_w, Some(cb_h?)) - own).abs() < 0.5 {
                     return None;
@@ -678,6 +681,7 @@ fn box_paint(f: &mut Fragment, s: &ComputedStyle, w: f32, pd: [f32; 4]) {
     f.away = s.look.is_hidden();
     f.no_bars = s.look.scrollbar == oxide_css::look::Scrollbar::None;
     f.filter = s.filtered().map(Arc::new);
+    f.behind = s.behind().map(Arc::new);
     f.fade = s.faded().map(|g| (g.clone(), s.color));
     f.shape = match (&s.look.clip_path, s.look.clip) {
         (Some(shape), _) => Some(display::Cutting::Shape(shape.clone())),
@@ -1272,7 +1276,7 @@ impl<'t> Ctx<'t, '_> {
         let spec_h = spec_h.or(by_ratio);
 
         // What is transformed, or moved by the painter, is a containing block too.
-        let transformed = s.is_transformed() || s.composited.is_some_and(|c| c.moves) || s.filtered().is_some() || s.faded().is_some();
+        let transformed = s.is_transformed() || s.composited.is_some_and(|c| c.moves) || s.holds_by_filter() || s.faded().is_some();
         let positioned = s.position != Position::Static || transformed;
         if positioned {
             self.abs.push(AbsFrame { pending: Vec::new(), fixed: transformed });
@@ -1443,7 +1447,8 @@ impl<'t> Ctx<'t, '_> {
         if s.display == Display::ListItem {
             self.marker(b, &mut frag, off);
         }
-        if s.composited.is_some() || s.look.clip_path.is_some() {
+        let mixed = s.look.blend != oxide_css::look::Blend::Normal || s.look.isolated;
+        if s.composited.is_some() || s.look.clip_path.is_some() || mixed {
             (frag.positioned, frag.stacks) = (true, true);
         }
         if positioned {
@@ -3278,6 +3283,25 @@ mod tests {
             _ => None,
         });
         assert_eq!(grad.map(|(r, rad)| (r.w, rad)), Some((200.0, [2.0, 4.0, 6.0, 8.0])));
+    }
+
+    #[test]
+    fn what_is_behind_comes_first_and_what_is_mixed_is_apart() {
+        let list = lay(
+            r#"<body style="margin:0"><div style="height:20px; background:#010000"></div>
+               <div style="position:fixed; top:0; width:100px; height:30px; background:#020000; border-radius:4px; backdrop-filter:blur(8px)"></div>
+               <div style="height:20px; background:#030000; mix-blend-mode:multiply"></div>"#,
+            "",
+            200.0,
+        );
+        let seen = list.items.iter().filter_map(|i| match i {
+            PaintItem::Behind { rect, radius, filter, opacity } => Some(format!("{} {} {} {opacity}", rect.w, radius[0], filter.blur)),
+            PaintItem::Rect { color, .. } => Some(format!("#{}", color.r)),
+            _ => None,
+        });
+        assert_eq!(seen.collect::<Vec<_>>(), ["#1", "100 4 8 1", "#2", "#3"]);
+        let mixed: Vec<_> = list.filters.values().map(|f| f.blend).collect();
+        assert_eq!(mixed, [oxide_css::look::Blend::Multiply]);
     }
 
     #[test]
