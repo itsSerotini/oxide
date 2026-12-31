@@ -449,7 +449,11 @@ impl<'a> Builder<'a> {
             }
             Some(kind @ (BoxKind::Table | BoxKind::TableRow)) => {
                 let kids = in_cells(self.block_level_children(children, &style, false), &style);
-                LayoutBox { node: Some(n), attrs: self.attrs(n, &style), style, kind, children: kids, link, order: 0 }
+                let mut b = LayoutBox { node: Some(n), attrs: self.attrs(n, &style), style, kind, children: kids, link, order: 0 };
+                if b.style.border_collapse && matches!(b.kind, BoxKind::Table) {
+                    crate::collapse::collapse(&mut b);
+                }
+                b
             }
             None if is_row_group(style.display) => {
                 let kids = in_cells(self.block_level_children(children, &style, false), &style);
@@ -914,7 +918,11 @@ impl<'a> Builder<'a> {
                 s.display = Display::Table;
                 let children = in_cells(std::mem::take(&mut table.0), &s);
                 let (style, kind) = (Arc::new(s), BoxKind::Table);
-                out.push(LayoutBox { node: None, attrs: Attrs::NONE, style, kind, children, link: None, order: 0 });
+                let mut b = LayoutBox { node: None, attrs: Attrs::NONE, style, kind, children, link: None, order: 0 };
+                if b.style.border_collapse {
+                    crate::collapse::collapse(&mut b);
+                }
+                out.push(b);
             }
             run.append(&mut table.1);
         };

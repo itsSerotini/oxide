@@ -46,8 +46,6 @@ use memo::{Given, Memo, Tall};
 /// that are left stay empty.
 const MAX_TIME: Duration = Duration::from_secs(if cfg!(debug_assertions) { 60 } else { 10 });
 
-/// Columns a table can have; cells past them share the last one.
-const MAX_COLUMNS: usize = 10_000;
 
 /// Words longer than this many characters are split in parts before they are fitted
 /// into lines.
@@ -2660,35 +2658,13 @@ impl<'t> Ctx<'t, '_> {
         (rows, captions)
     }
 
-    /// Places cells on the table grid: each takes the first column not covered by a
-    /// `rowspan` from a row above. Returns the slots and the column count.
+    /// Places cells on the table grid. Returns the slots and the column count.
     fn table_slots(&self, rows: &[(&'t LayoutBox, Vec<&'t LayoutBox>)]) -> (Vec<Slot<'t>>, usize) {
-        let nrows = rows.len();
-        // The first row below the cells above, for each column.
-        let mut free_from: Vec<usize> = Vec::new();
-        let mut slots = Vec::new();
-        let mut ncols = 0;
-        for (r, (_, cells)) in rows.iter().enumerate() {
-            let mut col = 0;
-            for &cell in cells {
-                while free_from.get(col).is_some_and(|&row| row > r) {
-                    col += 1;
-                }
-                col = col.min(MAX_COLUMNS - 1);
-                let colspan = cell.attrs.colspan.min(MAX_COLUMNS - col);
-                let rowspan = match cell.attrs.rowspan {
-                    0 => nrows - r,
-                    n => n.min(nrows - r),
-                }
-                .max(1);
-                free_from.resize(free_from.len().max(col + colspan), 0);
-                free_from[col..col + colspan].iter_mut().for_each(|row| *row = (*row).max(r + rowspan));
-                slots.push(Slot { cell, row: r, col, colspan, rowspan });
-                col += colspan;
-                ncols = ncols.max(col);
-            }
-        }
-        (slots, ncols)
+        let spans: Vec<Vec<_>> = rows.iter().map(|(_, c)| c.iter().map(|c| (c.attrs.colspan, c.attrs.rowspan)).collect()).collect();
+        let (places, ncols) = crate::collapse::places(&spans);
+        let cells = rows.iter().flat_map(|(_, cells)| cells.iter().copied());
+        let slot = |(cell, p): (_, crate::collapse::Place)| Slot { cell, row: p.row, col: p.col, colspan: p.cols, rowspan: p.rows };
+        (cells.zip(places).map(slot).collect(), ncols)
     }
 
     /// Column min/max widths (border-box, without spacing), and what they are told to be.
@@ -2851,7 +2827,7 @@ impl<'t> Ctx<'t, '_> {
     fn table(&mut self, b: &'t LayoutBox, cb_w: f32, avail_w: f32, width_fixed: bool, off: (f32, f32), frag: &mut Fragment) -> (f32, f32) {
         let s = &*b.style;
         let (rows, captions) = Self::table_rows(b);
-        // Collapsed borders: no spacing, and neighbouring cells share one border.
+        // Collapsed borders: no spacing. (Whose they are is known already.)
         let collapse = s.border_collapse;
         let spacing = if collapse { 0.0 } else { s.border_spacing };
         let (slots, ncols) = self.table_slots(&rows);
@@ -2910,15 +2886,6 @@ impl<'t> Ctx<'t, '_> {
             if let Some(h) = definite(sl.cell.style.height, None) {
                 f.rect.h = f.rect.h.max(border_box_height(&sl.cell.style, h, content_w));
             }
-            if collapse && let Some(bd) = &mut f.border {
-                // The cell above / to the left already drew the shared border.
-                if sl.row > 0 {
-                    bd.widths[0] = 0.0;
-                }
-                if sl.col > 0 {
-                    bd.widths[3] = 0.0;
-                }
-            }
             cell_frags.push(f);
         }
         // Row heights: single-row cells first, then spanning cells extend their last row.
@@ -2938,10 +2905,15 @@ impl<'t> Ctx<'t, '_> {
             }
         }
         let mut row_y = Vec::with_capacity(rows.len());
+        // The backgrounds of groups, for their rows.
+        let groups = b.children.iter().map(|g| (g, g.style.background())).filter(|g| g.1.a > 0);
+        let behind: HashMap<_, _> = groups.flat_map(|(g, bg)| g.children.iter().map(move |r| (std::ptr::from_ref(r), bg))).collect();
         for (r, (row, _)) in rows.iter().enumerate() {
             row_y.push(y);
-            if !std::ptr::eq(*row, b) {
-                let bg = row.style.background();
+            // What is behind the cells: that of the group they are in, then that of the row.
+            let row = Some(*row).filter(|row| !std::ptr::eq(*row, b));
+            let group = row.and_then(|row| behind.get(&std::ptr::from_ref(row)));
+            for bg in group.copied().into_iter().chain(row.map(|b| b.style.background())) {
                 if bg.a > 0 {
                     frag.inside().items.push(Item::Rect {
                         rect: Rect::new(off.0 + spacing, off.1 + y, content_w - 2.0 * spacing, row_h[r]),
@@ -4182,6 +4154,39 @@ mod tests {
         assert_eq!(widths("width:100%", &format!("{}{}", share(25, 1), share(75, 2))).iter().map(|r| r.0).collect::<Vec<_>>(), [100.0, 300.0]);
         assert_eq!(widths("", &format!("<td style='background:#010000'>aa{}", share(80, 2))).iter().map(|r| r.0).collect::<Vec<_>>(), [10.0, 40.0]);
         assert_eq!(widths("", &format!("<td style='background:#010000'>aa{}", share(100, 2))).iter().map(|r| r.0).collect::<Vec<_>>(), [10.0, 390.0]);
+    }
+
+    #[test]
+    fn row_groups_have_a_background() {
+        let r = by_red(&lay(
+            "<!doctype html><table><thead style='background:#010000'><tr><td>aa<tbody><tr style='background:#020000'><td>aa</table>",
+            &format!("{RESET}table{{border-spacing:0}}td{{padding:0}}"),
+            400.0,
+        ));
+        assert_eq!([(r[&1].y, r[&1].h), (r[&2].y, r[&2].h)], [(0.0, 20.0), (20.0, 20.0)]);
+    }
+
+    #[test]
+    fn collapsed_borders_are_shared() {
+        let css = format!("{RESET}table{{border-collapse:collapse}}td{{padding:0;width:20px;height:10px;box-sizing:content-box}}i{{display:block;width:20px;height:10px}}");
+        let red = |n: u8| format!("<i style='background:#0{n}0000'></i>");
+        let page = |css2: &str, html: String| by_red(&lay(&format!("<!doctype html><table>{html}</table>"), &format!("{css}{css2}"), 400.0));
+        let cells = format!("<tr><td>{}<td>{}<tr class=b><td>{}<td>{}", red(1), red(2), red(3), red(4));
+        let at = |css2: &str| {
+            let r = page(css2, cells.clone());
+            [1, 2, 3, 4].map(|n| (r[&n].x, r[&n].y))
+        };
+        assert_eq!(at(""), [(0.0, 0.0), (20.0, 0.0), (0.0, 10.0), (20.0, 10.0)]);
+        assert_eq!(at("td{border:1px solid}"), [(1.0, 1.0), (22.0, 1.0), (1.0, 12.0), (22.0, 12.0)], "one line between two");
+        // Wikipedia's lines between the parts of a table are those of single rows.
+        assert_eq!(at(".b td{border-top:3px solid}"), [(0.0, 0.0), (20.0, 0.0), (0.0, 13.0), (20.0, 13.0)]);
+        assert_eq!(at(".b{border-top:3px solid}td{border-bottom:1px solid}"), [(0.0, 0.0), (20.0, 0.0), (0.0, 13.0), (20.0, 13.0)], "the wider one");
+        assert_eq!(at("table{border:2px solid}td{border:1px solid}"), [(2.0, 2.0), (23.0, 2.0), (2.0, 13.0), (23.0, 13.0)]);
+        assert_eq!(at("tbody{border:2px solid}"), [(2.0, 2.0), (22.0, 2.0), (2.0, 12.0), (22.0, 12.0)]);
+        assert_eq!(at("table{border:2px solid}td{border-style:hidden}"), [(0.0, 0.0), (20.0, 0.0), (0.0, 10.0), (20.0, 10.0)]);
+        // A row without all its cells: the table keeps its line there.
+        let r = page("table{border:2px solid}", format!("<tr><td>{}<td>{}<tr><td>{}", red(1), red(2), red(3)));
+        assert_eq!([1, 2, 3].map(|n| (r[&n].x, r[&n].y)), [(2.0, 2.0), (22.0, 2.0), (2.0, 12.0)]);
     }
 
     #[test]
