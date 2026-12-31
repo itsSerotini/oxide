@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use oxide_core::updates::State;
 use oxide_gfx::{Quad, Rect};
 
 use crate::commands::Command;
@@ -14,10 +15,13 @@ use crate::settings::{Def, Kind, Settings, find, keys, number, site_named};
 use crate::shell::Action;
 use crate::text_field::{Options, text_field};
 use crate::tokens::{Palette, ThemeMode};
-use crate::ui::{Align, id};
+use crate::ui::{Align, CursorKind, Id, id};
 use crate::widgets;
 
 use super::{Ask, Page, SettingsAction, Standing, What};
+
+/// Where Oxide tells of itself.
+pub(super) const WEBSITE: &str = "https://oxide.techtini.dev";
 
 impl Page<'_, '_> {
     /// Buttons side by side. Returns the one that was clicked.
@@ -42,6 +46,55 @@ impl Page<'_, '_> {
             }
         }
         picked
+    }
+
+    // ---- what this is -------------------------------------------------------------------------
+
+    pub(super) fn info(&mut self) {
+        let tk = self.ui.theme.tokens;
+        self.heading("Oxide");
+        self.row("Version", oxide_core::updates::VERSION, (0.0, 0.0), None);
+
+        let (head, more, buttons) = crate::updates::report(self.versions.as_ref(), self.asked);
+        // A build that doesn't look can't be told to.
+        let can = !matches!(self.versions, None | Some((State::Off(_), _)));
+        let label = "Check for updates";
+        let w = widgets::button_width(self.ui, label);
+        let r = self.row(&head, &more, (w, tk.space.s8), None);
+        self.st.told = r.y >= self.frame.y && r.bottom() <= self.frame.bottom();
+        if widgets::button(self.ui, id("settings.updates.check"), r, label, false, can) {
+            self.actions.push(Action::Run(Command::CheckForUpdates));
+        }
+        if !buttons.is_empty() {
+            let labels: Vec<(&str, bool)> = buttons.iter().map(|b| (b.0, true)).collect();
+            if let Some(i) = self.button_row("updates", &labels) {
+                self.actions.push(Action::Update(buttons[i].1));
+            }
+        }
+
+        let style = tk.type_.body;
+        let w = self.ui.measure(&style, WEBSITE).width.ceil();
+        let r = self.row("Website", "", (w, tk.space.s8), None);
+        if self.link(id("settings.website"), r, WEBSITE) {
+            self.actions.push(Action::Go { url: WEBSITE.into(), new_tab: true });
+        }
+    }
+
+    /// An address to go to, as text. Returns whether it was chosen.
+    fn link(&mut self, id: Id, r: Rect, text: &str) -> bool {
+        let tk = self.ui.theme.tokens;
+        let p = *self.ui.theme.p();
+        let resp = self.ui.interact(id, r, true);
+        if resp.hovered {
+            self.ui.cursor = CursorKind::Pointer;
+        }
+        self.ui.label(&tk.type_.body, text, r, p.accent, Align::Start, Some(self.bg));
+        let line = r.center().y + tk.type_.body.line_height * 0.5 - tk.size.hairline;
+        self.ui.hairline_h(r.x, line.round(), r.w, p.accent.fade(0.4 + 0.6 * resp.hover_t));
+        if resp.focused {
+            self.ui.focus_ring(r, tk.radius.sm);
+        }
+        resp.clicked
     }
 
     // ---- themes -------------------------------------------------------------------------------

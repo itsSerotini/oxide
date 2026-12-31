@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 use oxide_core::TabId;
 use oxide_core::default_browser::Standing;
+use oxide_core::updates::{How, State};
 use oxide_gfx::{Color, Rect};
 use oxide_net::filter::Status;
 
@@ -109,12 +110,17 @@ pub struct SettingsPage {
     seek: Option<&'static str>,
     sought: Option<(f32, usize)>,
     drawn: bool,
+    /// How it is with new versions was in view when the page was last drawn.
+    told: bool,
     /// The page was just opened: the search field gets the keyboard.
     pub start: bool,
     /// Whether links of other programs open in Oxide, once that is known.
     pub standing: Option<Standing>,
     /// It is being looked up, or is as new as it need be.
     pub looked: bool,
+    /// What new versions are said to be, in place of what is so: a build under test never looks.
+    #[cfg(test)]
+    shown: Option<(State, How)>,
     /// Why the system's page didn't open.
     pub unopened: Option<String>,
 }
@@ -145,6 +151,11 @@ impl SettingsPage {
         if let Some(s) = Section::ALL.into_iter().find(|s| s.slug() == slug) {
             self.show(s);
         }
+    }
+
+    /// Whether what is on screen says how it is with new versions.
+    pub(crate) fn says_versions(&self) -> bool {
+        self.drawn && self.told
     }
 
     /// Whether the next keys are a shortcut to be.
@@ -257,6 +268,12 @@ struct Page<'a, 'u> {
     st: &'a mut SettingsPage,
     actions: &'a mut Vec<Action>,
     lists: Option<Status>,
+    /// How it is with new versions. `None`: this window doesn't look.
+    versions: Option<(State, How)>,
+    /// The user asked for one.
+    asked: bool,
+    /// Where the page is seen.
+    frame: Rect,
     tip: &'a mut Option<(String, Option<Command>, Rect)>,
     x: f32,
     y: f32,
@@ -279,6 +296,8 @@ const PLACES: &[(&str, &str, Section, &str)] = &[
     ("Clear browsing data", "clear delete history cookies cache", Section::Privacy, "Clear browsing data now"),
     ("Delete what one site keeps", "clear delete site data cookies storage databases", Section::Privacy, "Delete what one site keeps"),
     ("All your passwords", "password find show edit import export csv main master login", Section::Passwords, "All your passwords"),
+    ("Check for updates", "update upgrade new newer version latest release look", Section::Info, "Version"),
+    ("Website and installed version", "info about oxide website web page address number", Section::Info, "Version"),
 ];
 
 /// Settings a search shows at most.
@@ -295,7 +314,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, (tab, url): (TabId, &str), frame: Re
         st.open_address(url);
     }
     st.urls.retain(|t, _| shell.browser.tab_any(*t).is_some());
-    st.drawn = true;
+    (st.drawn, st.told) = (true, false);
     st.wheel.clear();
     (st.seek, st.sought) = (st.goal.map(|g| g.0), None);
     let (revision, before) = (shell.settings.revision(), (st.section, st.query.clone()));
@@ -310,8 +329,26 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, (tab, url): (TabId, &str), frame: Re
     let top = frame.y + tk.space.s8 - scroll;
 
     let lists = shell.shield.filters.as_ref().map(|f| f.status());
+    let versions = shell.update.updates.as_ref().map(|u| (u.state(), u.wishes().how));
+    #[cfg(test)]
+    let versions = st.shown.clone().or(versions);
+    let asked = shell.update.asked;
     let (nav_x, nav_y, x) = (left, if wide { frame.y + tk.space.s8 } else { top }, if wide { left + nav_w + gap } else { left });
-    let mut page = Page { ui, s: &mut shell.settings, st: &mut st, actions, lists, tip: &mut shell.tip, x, y: top, w, bg: p.bg_canvas };
+    let mut page = Page {
+        ui,
+        s: &mut shell.settings,
+        st: &mut st,
+        actions,
+        lists,
+        versions,
+        asked,
+        frame,
+        tip: &mut shell.tip,
+        x,
+        y: top,
+        w,
+        bg: p.bg_canvas,
+    };
 
     let search = Rect::new(nav_x, nav_y, if wide { nav_w } else { w }, tk.size.omnibox);
     let q = page.st.query.clone();
@@ -453,6 +490,7 @@ impl Page<'_, '_> {
             Section::Passwords => self.passwords(),
             Section::Blocker => self.lists_status(),
             Section::Data => self.data(),
+            Section::Info => self.info(),
             _ => {}
         }
     }

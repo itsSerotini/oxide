@@ -24,10 +24,11 @@ pub enum Section {
     Blocker,
     Downloads,
     Data,
+    Info,
 }
 
 impl Section {
-    pub const ALL: [Section; 11] = [
+    pub const ALL: [Section; 12] = [
         Section::General,
         Section::Look,
         Section::Layout,
@@ -39,6 +40,7 @@ impl Section {
         Section::Blocker,
         Section::Downloads,
         Section::Data,
+        Section::Info,
     ];
 
     pub fn title(self) -> &'static str {
@@ -54,6 +56,7 @@ impl Section {
             Section::Blocker => "Ad blocker",
             Section::Downloads => "Downloads",
             Section::Data => "Export and reset",
+            Section::Info => "Info",
         }
     }
 
@@ -70,6 +73,7 @@ impl Section {
             Section::Blocker => Icon::Shield,
             Section::Downloads => Icon::Download,
             Section::Data => Icon::Copy,
+            Section::Info => Icon::Info,
         }
     }
 
@@ -87,6 +91,7 @@ impl Section {
             Section::Blocker => "blocker",
             Section::Downloads => "downloads",
             Section::Data => "data",
+            Section::Info => "info",
         }
     }
 }

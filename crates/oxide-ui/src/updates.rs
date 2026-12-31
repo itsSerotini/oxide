@@ -41,6 +41,8 @@ pub struct UpdateBar {
     /// Why it couldn't be installed.
     pub problem: Option<String>,
     pub note: Option<Note>,
+    /// The settings page was saying it in the frame before.
+    on_page: bool,
 }
 
 impl std::fmt::Debug for UpdateBar {
@@ -51,6 +53,24 @@ impl std::fmt::Debug for UpdateBar {
 
 /// What the bar says, and its buttons, the main one first.
 type Words = (String, String, Vec<(&'static str, UpdateAction)>);
+
+/// What the settings page says of new versions (`oxide://settings/info`), and what can be done
+/// about it there besides looking again. `None`: this window doesn't look (a private one).
+pub(crate) fn report(state: Option<&(State, How)>, asked: bool) -> Words {
+    let this = format!("You have version {}.", oxide_core::updates::VERSION);
+    let nothing = |head: &str, more: &str| (head.to_string(), more.to_string(), Vec::new());
+    match state {
+        None => nothing("No new versions here", "A private window doesn't look for them. Open this page in a normal window."),
+        Some((State::Idle, _)) if !asked => nothing("Not checked yet", &this),
+        Some((state, how)) => {
+            let bar = UpdateBar { asked: true, ..UpdateBar::default() };
+            let (head, more, mut buttons) = words(&bar, state, *how).unwrap_or_else(|| nothing("Not checked yet", &this));
+            // (There is nothing to close on a page.)
+            buttons.retain(|b| b.1 != UpdateAction::Later);
+            (head, more, buttons)
+        }
+    }
+}
 
 /// `None`: nothing to tell.
 fn words(bar: &UpdateBar, state: &State, how: How) -> Option<Words> {
@@ -109,6 +129,18 @@ fn words(bar: &UpdateBar, state: &State, how: How) -> Option<Words> {
 }
 
 pub fn draw(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Action>) {
+    // Where the settings page says it all, only what it doesn't say is told here.
+    if shell.settings_page.says_versions() && shell.update.problem.is_none() && shell.update.note.is_none() {
+        shell.update.on_page = true;
+        return;
+    }
+    // An answer that was read there isn't told once more. (Looked at only now: a look that was
+    // just asked for has not begun yet, and the answer before it is still there.)
+    let read = std::mem::take(&mut shell.update.on_page);
+    let state = shell.update.updates.as_ref().map(Updates::state);
+    if read && matches!(state, Some(State::Current | State::Off(_) | State::Failed(_))) {
+        shell.update.asked = false;
+    }
     let Some((state, how)) = shell.update.updates.as_ref().map(|u| (u.state(), u.wishes().how)) else { return };
     let Some((head, more, buttons)) = words(&shell.update, &state, how) else { return };
     let tk = ui.theme.tokens;
@@ -182,6 +214,27 @@ mod tests {
         assert_eq!(main(&bar, &ready, How::Auto), Some(A::News(V)));
         bar.note = Some(Note::TakenBack(V));
         assert_eq!(main(&bar, &ready, How::Auto), Some(A::Later));
+    }
+
+    #[test]
+    fn the_settings_page_has_an_answer_for_every_state() {
+        use UpdateAction as A;
+        let say = |s: State, asked: bool| report(Some(&(s, How::Auto)), asked);
+        assert_eq!(report(None, true).0, "No new versions here");
+        assert_eq!(say(State::Idle, false).0, "Not checked yet");
+        assert_eq!(say(State::Idle, true).0, "Looking for a new version…");
+        assert_eq!(say(State::Looking, false).0, "Looking for a new version…");
+        assert_eq!(say(State::Current, false).0, "Oxide is up to date");
+        assert!(say(State::Off("why."), false).1.starts_with("why."));
+        assert_eq!(say(State::Failed("no network".into()), false).1, "no network");
+        assert!(say(State::Getting(V, 5), false).0.ends_with("5%"));
+        assert!(!say(State::Elsewhere, false).0.is_empty());
+        let can = |s: State| say(s, false).2.iter().map(|b| b.1).collect::<Vec<_>>();
+        assert_eq!(can(State::Found(V)), [A::Get]);
+        assert_eq!(can(State::Refused(V)), [A::Get]);
+        assert_eq!(can(State::Costly(V)), [A::Get]);
+        assert_eq!(can(State::Ready(V, false)), [A::Restart]);
+        assert_eq!(can(State::Current), []);
     }
 
     /// The setup program has colours and choices of its own, which are to be the same.

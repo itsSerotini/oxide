@@ -344,3 +344,76 @@ fn go_there_scrolls_to_what_it_names() {
         assert!(b.shell.settings_page.goal.is_none(), "it doesn't pull the page back");
     }
 }
+
+/// The website opens in a tab of its own, and the keyboard gets to it.
+#[test]
+fn the_website_is_a_link_to_a_new_tab() {
+    let mut b = Bench::new(Section::Info);
+    let go = Action::Go { url: "https://oxide.techtini.dev".into(), new_tab: true };
+    assert!(b.press(id("settings.website")).contains(&go));
+    b.shell.settings_page.open_address("oxide://settings/general");
+    b.shell.settings_page.open_address("oxide://settings/info");
+    assert_eq!(b.shell.settings_page.section, Section::Info);
+}
+
+/// Where Oxide doesn't look for new versions, there is nothing to press.
+#[test]
+fn a_build_that_does_not_look_is_not_told_to() {
+    let button = id("settings.updates.check");
+    let mut b = Bench::new(Section::Info);
+    assert!(!b.state.focus_order.contains(&button), "a private window");
+    b.shell.settings_page.shown = Some((State::Off("Only an installed Oxide looks for new versions."), How::Auto));
+    b.frame();
+    b.frame();
+    assert!(!b.state.focus_order.contains(&button), "not installed");
+}
+
+/// The button asks, and what answers is shown with what can be done about it.
+#[test]
+fn a_look_for_new_versions_is_asked_for_and_answered() {
+    let button = id("settings.updates.check");
+    let mut b = Bench::new(Section::Info);
+    b.shell.settings_page.shown = Some((State::Idle, How::Ask));
+    b.frame();
+    assert!(b.press(button).contains(&Action::Run(Command::CheckForUpdates)));
+    let found = State::Found(oxide_setup::release::Version(9, 0, 0));
+    b.shell.settings_page.shown = Some((found, How::Ask));
+    b.frame();
+    let get = Action::Update(crate::updates::UpdateAction::Get);
+    assert!(b.press(id(("settings.button", "updates", 0usize))).contains(&get));
+    b.shell.settings_page.find("check for updates");
+    b.frame();
+    assert!(b.state.focus_order.contains(&id(("settings.place", "Check for updates"))));
+}
+
+/// The bar doesn't say a second time what the page says, and says what the page doesn't.
+#[test]
+fn the_bar_is_quiet_where_the_page_answers() {
+    let close = id(("update", 0usize));
+    let mut b = Bench::new(Section::Info);
+    b.shell.update.updates = Some(oxide_core::updates::Updates::new());
+    b.shell.update.asked = true;
+    b.shell.settings_page.shown = Some((State::Looking, How::Auto));
+    b.frame();
+    assert!(!b.state.focus_order.contains(&close));
+    b.shell.update.problem = Some("Files are still downloading.".into());
+    b.frame();
+    assert!(b.state.focus_order.contains(&close));
+    b.shell.update.problem = None;
+    // Scrolled out of view, the page says nothing.
+    b.size = (640.0, 300.0);
+    b.frame();
+    b.shell.update.asked = true;
+    b.frame();
+    assert!(b.state.focus_order.contains(&close), "out of view");
+    b.size = (1200.0, 4000.0);
+    b.frame();
+    assert!(!b.state.focus_order.contains(&close));
+    // What was read there isn't said again, and what is asked for after that is.
+    b.shell.settings_page.show(Section::General);
+    b.frame();
+    assert!(!b.shell.update.asked && !b.state.focus_order.contains(&close), "read on the page");
+    b.shell.update.asked = true;
+    b.frame();
+    assert!(b.state.focus_order.contains(&close), "elsewhere it speaks");
+}

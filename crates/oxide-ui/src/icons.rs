@@ -47,6 +47,7 @@ pub enum Icon {
     EyeOff,
     Key,
     Bell,
+    Info,
     WinMinimize,
     WinMaximize,
     WinRestore,
@@ -97,6 +98,7 @@ impl Icon {
         Icon::EyeOff,
         Icon::Key,
         Icon::Bell,
+        Icon::Info,
     ];
 
     pub fn name(self) -> &'static str {
@@ -142,6 +144,7 @@ impl Icon {
             Icon::EyeOff => "eye-off",
             Icon::Key => "key",
             Icon::Bell => "bell",
+            Icon::Info => "info",
             Icon::CornerDownLeft => "corner-down-left",
             Icon::WinMinimize => "win-minimize",
             Icon::WinMaximize => "win-maximize",
@@ -235,6 +238,11 @@ fn strokes(icon: Icon) -> Vec<(Point, Point)> {
         Icon::ArrowRight => {
             p.line(&[(5.0, 12.0), (19.0, 12.0)]);
             p.line(&[(12.0, 5.0), (19.0, 12.0), (12.0, 19.0)]);
+        }
+        Icon::Info => {
+            p.circle(12.0, 12.0, 9.0);
+            p.line(&[(12.0, 11.0), (12.0, 16.5)]);
+            p.line(&[(12.0, 7.5), (12.0, 7.6)]);
         }
         Icon::RotateCw => {
             p.arc(12.0, 12.0, 8.0, -60.0, 240.0);

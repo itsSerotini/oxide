@@ -86,6 +86,7 @@ The details, part by part. The short version is in the [README](../README.md), a
   - Shortcuts for every command.
   - Search engines, what opens at start, the new-tab and home pages, downloads, page zoom, page fonts and languages.
   - Cookies, HTTPS, autoplay, pop-ups and clearing on exit, with exceptions for single sites.
+  - *Info*: the installed version, Oxide's website, and *Check for updates* with the answer beside it (a build that doesn't update itself says why).
 - "Looks Wrong Here" in a page's menu keeps a picture and the page in your downloads folder, for a report. Nothing is sent.
 - Forms say at the field what is missing, before they are sent.
 - Page zoom (`Ctrl++`, `Ctrl+-`, `Ctrl+0`, or `Ctrl` and the wheel), kept for each site.
