@@ -1905,3 +1905,25 @@ fn slots_say_what_they_are_given_and_hear_of_it() {
     run(&mut r, "one.shadowRoot.querySelector('div').dispatchEvent(new Event('ping', { bubbles: true, composed: true }));");
     assert_eq!(r.eval("log.splice(0).join()").unwrap(), "div div,host one,body one");
 }
+
+#[test]
+fn document_fonts_takes_the_faces_a_text_would_use() {
+    let mut r = rt("<style>\
+        @font-face { font-family: B; src: url(1.woff2); font-weight: 400 } \
+        @font-face { font-family: B; src: url(2.woff2); font-weight: 600 900 } \
+        @font-face { font-family: B; src: url(3.woff2); font-style: italic } \
+        @font-face { font-family: B; src: url(4.woff2); unicode-range: U+4?? } \
+        @font-face { font-family: C; src: url(5.woff2) }</style>");
+    run(&mut r, "var got = (f, t) => document.fonts._matching(f, t).map((f) => /\\d/.exec(f._src)[0]).join();");
+    expect(
+        &mut r,
+        &[
+            ("got('1em B')", "1"),
+            ("got('bold 1em B')", "2"),
+            ("got('500 10px B, C')", "1,5"),
+            ("got('italic bold 10px/1.5 \"B\"')", "3"),
+            ("got('1em B', '\u{44f}a')", "1,4"),
+            ("got('1em D') + document.fonts.check('1em D')", "true"),
+        ],
+    );
+}

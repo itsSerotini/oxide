@@ -923,7 +923,7 @@ impl Runtime {
     /// seeing the newer document, while observers see this layout. `pictures`: see
     /// [`Runtime::image_loaded`].
     pub fn set_geometry(&mut self, revision: u64, pictures: u64, geometry: std::sync::Arc<oxide_layout::Geometry>, page: (f32, f32)) {
-        natives::with(|st| {
+        let moved = natives::with(|st| {
             let nodes = st.nodes_in(revision);
             let sizes = geometry.containers.iter().copied().collect();
             st.laid = geometry::Laid::new(geometry, page, nodes);
@@ -933,9 +933,13 @@ impl Runtime {
             if st.measuring.forced().is_none() {
                 st.containers_are(sizes);
             }
-            st.limit_scrolls(revision);
+            st.limit_scrolls(revision)
         });
         self.call_global("__oxide_geometry", &[]);
+        // (Scripts find out like this that a font has come: the text in a hidden box got narrower.)
+        for node in moved {
+            self.call_global("__oxide_elementScrolled", &[Value::from(node.0)]);
+        }
     }
 
     /// The user scrolled an element (or the browser kept a script's position to its

@@ -206,16 +206,24 @@ impl State {
     }
 
     /// The browser's layout of `revision` came: positions set before it keep to its limits.
-    pub fn limit_scrolls(&mut self, revision: u64) {
+    /// Returns what that moved.
+    pub fn limit_scrolls(&mut self, revision: u64) -> Vec<NodeId> {
         let laid = &self.laid;
+        let mut moved = Vec::new();
         self.element_scroll.retain(|id, s| {
             if s.revision <= revision {
                 let max = laid.scroller(*id).map_or((0.0, 0.0), |i| laid.geometry.spaces[i].max);
-                s.at = (s.at.0.min(max.0), s.at.1.min(max.1));
+                let at = (s.at.0.min(max.0), s.at.1.min(max.1));
+                if at != s.at {
+                    moved.push(*id);
+                }
+                s.at = at;
             }
             s.at != (0.0, 0.0)
         });
         self.moved();
+        moved.sort_unstable_by_key(|n| n.0);
+        moved
     }
 
     /// Whether a script has made `id` impossible to hit since the last layout.

@@ -35,8 +35,14 @@ pub struct FontStore {
 }
 
 impl FontStore {
+    /// Adds a font. They are kept in the order the page declares them in, not in the one they
+    /// come in: of two for the same text the later one counts.
     pub fn push(&self, font: WebFont) {
-        self.fonts.lock().push(Arc::new(font));
+        let wanted = self.wanted.lock();
+        let mut fonts = self.fonts.lock();
+        fonts.push(Arc::new(font));
+        fonts.sort_by_key(|f| wanted.declared.iter().position(|d| *d == f.face).unwrap_or(usize::MAX));
+        drop((fonts, wanted));
         self.version.fetch_add(1, Ordering::Release);
     }
 
@@ -477,6 +483,21 @@ mod tests {
         assert!(weight_distance((500, 500), 400) < weight_distance((300, 300), 400));
         assert!(weight_distance((300, 300), 400) < weight_distance((600, 600), 400));
         assert_eq!(weight_distance((100, 900), 640), 0);
+    }
+
+    #[test]
+    fn fonts_stay_in_the_order_they_are_declared_in() {
+        let sheet = oxide_css::parse_stylesheet(
+            "@font-face { font-family: T; src: url(italic) } @font-face { font-family: T; src: url(upright) } body { font-family: T }",
+        );
+        let doc = oxide_html::parse("<body>Hello");
+        let styles = oxide_css::compute_styles(&doc, &[&sheet], &oxide_css::StyleContext::default());
+        let store = FontStore::default();
+        let faces = store.wanted.lock().next_of(&doc, &styles, &Arc::new(vec![sheet]));
+        for face in faces.into_iter().rev() {
+            store.push(WebFont { face, data: Default::default() });
+        }
+        assert_eq!(store.all().iter().map(|f| &*f.face.url).collect::<Vec<_>>(), ["italic", "upright"]);
     }
 
     /// A minimal sfnt with two tables, wrapped as WOFF (one table compressed).

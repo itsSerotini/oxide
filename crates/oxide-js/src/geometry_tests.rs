@@ -395,3 +395,18 @@ fn new_elements_are_as_large_as_they_say_until_they_are_laid_out() {
     expect(&mut r, "add(document.body, 'height: 2px; width: 2px; display: none').offsetHeight", "0");
     expect(&mut r, "add($('none'), 'height: 2px; width: 2px').offsetHeight", "0");
 }
+
+/// How scripts find out that a font has come: the text in a hidden box is narrower then.
+#[test]
+fn boxes_that_shrink_move_what_was_scrolled_to_their_end() {
+    let mut r = page(
+        "#box { width: 100px; height: 50px; overflow: scroll } #in { width: 300px; height: 10px }",
+        "<div id=box><div id=in></div></div>",
+    );
+    r.eval("window.got = []; $('box').addEventListener('scroll', () => got.push($('box').scrollLeft)); $('box').scrollLeft = 1000; $('box').scrollLeft").unwrap();
+    wait(&mut r, 50);
+    r.eval("got.length = 0; $('in').style.width = '250px'").unwrap();
+    lay(&mut r);
+    wait(&mut r, 100);
+    expect(&mut r, "got.join()", "150");
+}

@@ -828,6 +828,13 @@ impl Bfc {
         (l, r.max(l))
     }
 
+    /// Where the first float ends that takes room beside `y..y+h`: what doesn't fit beside
+    /// the floats goes there.
+    fn next_end(&self, y: f32, h: f32) -> Option<f32> {
+        let beside = self.floats.iter().filter(|f| f.rect.y < y + h.max(1.0) && f.rect.bottom() > y);
+        beside.map(|f| f.rect.bottom()).min_by(f32::total_cmp)
+    }
+
     fn place(&mut self, w: f32, h: f32, left: bool, y_min: f32, x0: f32, x1: f32) -> (f32, f32) {
         let mut y = y_min;
         self.top = self.top.min(y);
@@ -1576,9 +1583,20 @@ impl<'t> Ctx<'t, '_> {
             y += gap;
             first = false;
             let absorb = Self::can_absorb_top(child, content_w);
-            // A box with its own formatting context must not overlap floats: narrow it.
-            let (band_x, band_w) =
-                if establishes_bfc(child) { bfc.line_space(origin.1 + y, 1.0, origin.0, content_w) } else { (0.0, content_w) };
+            // A box with its own formatting context must not overlap floats: narrow it, or
+            // go below them.
+            let own = establishes_bfc(child);
+            let (mut band_x, mut band_w) = if own { bfc.line_space(origin.1 + y, 1.0, origin.0, content_w) } else { (0.0, content_w) };
+            if band_w < content_w && !child.style.width.is_auto() {
+                let w = self.shrink_to_fit(child, 0.0, (content_w, content_h)) + mg.l + mg.r;
+                while w > band_w + 0.01
+                    && band_w < content_w
+                    && let Some(end) = bfc.next_end(origin.1 + y, 1.0)
+                {
+                    y = end - origin.1;
+                    (band_x, band_w) = bfc.line_space(end, 1.0, origin.0, content_w);
+                }
+            }
             let mut forced = (band_w < content_w && child.style.width.is_auto() && !matches!(child.kind, BoxKind::Table))
                 .then(|| (band_w - mg.l - mg.r).max(0.0));
             // A button is as wide as its contents, whatever its `display` (HTML, "button layout").
@@ -2089,7 +2107,7 @@ impl<'t> Ctx<'t, '_> {
         let mut around: Vec<Around<'t>> = Vec::new();
         // An overflowing line of a clipping box ends in an ellipsis.
         let ellipsis = s.text_ellipsis && (b.node.is_none() || s.overflow_x != Overflow::Visible);
-        while i < n {
+        'lines: while i < n {
             // Skip collapsible spaces at the start of a line.
             while i < n && matches!(&pieces[i], Piece::Space { style, .. } if !keeps_spaces(style)) {
                 i += 1;
@@ -2136,6 +2154,18 @@ impl<'t> Ctx<'t, '_> {
                         f.rect.w + mg.l + mg.r
                     }
                 };
+                // What doesn't fit beside floats, not even alone, goes below them.
+                if space < content_w
+                    && w + pw > avail + 0.01
+                    && last_break.is_none()
+                    && !matches!(pieces[i], Piece::Space { .. })
+                    && let Some(end) = bfc.next_end(origin.1 + y, strut.line_height)
+                    && end - origin.1 > y
+                {
+                    y = end - origin.1;
+                    i = line.first().map_or(i, |l| l.0);
+                    continue 'lines;
+                }
                 // `overflow-wrap`: a word too long for a line of its own is split where it
                 // stops fitting.
                 if !begun
@@ -2188,7 +2218,11 @@ impl<'t> Ctx<'t, '_> {
                 // Atomic inlines are soft wrap opportunities on both sides (UAX #14 class ID).
                 let is_atomic = matches!(pieces[i], Piece::Atomic { .. });
                 if is_atomic && wraps && begun {
-                    last_break = Some(line.len());
+                    // (The margin and padding of elements that begin before it stay with it.)
+                    let starts = line.iter().rev().take_while(|(p, _)| matches!(pieces[*p], Piece::Start { .. })).count();
+                    if starts < line.len() {
+                        last_break = Some(line.len() - starts);
+                    }
                 }
                 if w + pw > balanced.unwrap_or(avail).min(avail) + 0.01
                     && begun
@@ -3774,6 +3808,25 @@ mod tests {
         let t = texts(&d);
         // 150px wide paragraph minus 100px float leaves 50px: one word per line… "aaaa bbbb" is 45px → fits.
         assert_eq!(t[0].1, 100.0);
+    }
+
+    #[test]
+    fn what_does_not_fit_beside_a_float_goes_below_it() {
+        let css = "body{margin:0} div{width:100px} .f{float:left;width:80px;height:30px} .b{display:inline-block;width:50px;height:10px;background:red} .o{overflow:hidden;width:60px;height:10px;background:red}";
+        let at = |html: &str| {
+            let d = lay(&format!("<div><i class=f></i>{html}</div>"), css, 300.0);
+            d.items.iter().find_map(|i| if let PaintItem::Rect { rect, .. } = i { Some((rect.x, rect.y >= 25.0)) } else { None }).unwrap()
+        };
+        assert_eq!(at("<b class=b></b>"), (0.0, true));
+        assert_eq!(at("<span style='margin-left:20px'><b class=b></b></span>"), (20.0, true));
+        assert_eq!(at("<span style='margin-left:20px'><b class=b style='width:90px'></b></span>"), (20.0, true));
+        assert_eq!(at("<b class=b style='width:20px'></b>"), (80.0, false));
+        assert_eq!(at("<b class=b style='width:120px'></b>"), (0.0, true));
+        assert_eq!(at("<p class=o style='margin:0'></p>"), (0.0, true));
+        assert_eq!(at("<p class=o style='margin:0;width:20px'></p>"), (80.0, false));
+        // Text too.
+        assert_eq!(at("<b style='background:red'>aaaaaaaa</b>"), (0.0, true));
+        assert_eq!(at("<b style='background:red'>a aaaaaaaa</b>").1, false);
     }
 
     #[test]
