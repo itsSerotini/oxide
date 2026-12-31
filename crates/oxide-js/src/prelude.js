@@ -300,12 +300,12 @@
   // something that turns for ever, and nobody who wants to know.
   const iterationTypes = new Set(['animationiteration', 'webkitAnimationIteration', 'webkitanimationiteration']);
   let iterating = false, iterationTimer = 0;
-  function hearIterations() { if (!iterating) { iterating = true; iterationTimer = global.setTimeout(iterate, 0); } }
+  function hearIterations() { if (!iterating) { iterating = true; iterationTimer = setTimeout(iterate, 0); } }
   function iterate() {
-    global.clearTimeout(iterationTimer);
+    clearTimeout(iterationTimer);
     const [next, ...all] = O.iterations();
     // (No more often than there are frames.)
-    if (next >= 0) iterationTimer = global.setTimeout(iterate, Math.max(next, 16));
+    if (next >= 0) iterationTimer = setTimeout(iterate, Math.max(next, 16));
     for (let i = 0; i < all.length; i += 4) global.__oxide_motion(all[i], 'animationiteration', all[i + 2], all[i + 3], all[i + 1] && '::' + all[i + 1]);
   }
 
@@ -3398,6 +3398,9 @@
   global.requestIdleCallback = (fn) => addTimer(() => fn({ didTimeout: false, timeRemaining: () => 10 }), 1, false, [], false);
   global.cancelIdleCallback = global.clearTimeout;
   global.queueMicrotask = (fn) => { Promise.resolve().then(fn); };
+  // What this file itself calls: pages put functions of their own in the place of these, some of
+  // them made of messages to a port, which wait for a timer here (Facebook, Instagram).
+  const { setTimeout, clearTimeout, requestAnimationFrame } = global;
 
   // ---------------------------------------------------------------- location & history
   const parts = () => O.urlParts(O.href(), '');
@@ -5915,7 +5918,7 @@
 
   const forms = global.__oxide_forms({
     O, H, HTMLElement, global, document, wrap, dispatch, trusted, inputType, validityOf, willValidate, listOf, doFocus, files, FileList,
-    DOMException, Event, ToggleEvent, DragEvent, DataTransfer, mouseInit, pointerAt, accessor,
+    DOMException, Event, ToggleEvent, DragEvent, DataTransfer, mouseInit, pointerAt, accessor, setTimeout,
     dialogs: {
       open: (d) => openDialog(d, true), close: closeDialog, ask: askToClose,
       // Popovers are in front of the page as modal dialogs are, but block nothing.
@@ -5925,7 +5928,7 @@
     },
   });
   delete global.__oxide_forms;
-  permits = global.__oxide_permits({ O, global, EventTarget, Event, DOMException, Blob, dispatch, trusted, eventHandler });
+  permits = global.__oxide_permits({ O, global, EventTarget, Event, DOMException, Blob, dispatch, trusted, eventHandler, setTimeout });
   delete global.__oxide_permits;
   Object.defineProperty(global, 'isSecureContext', { get: () => O.isSecure(), enumerable: true, configurable: true });
 

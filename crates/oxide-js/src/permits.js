@@ -4,7 +4,7 @@
 // and `navigator.clipboard`. The browser asks the user, and keeps to what they said whatever
 // is told here. Evaluated before the prelude, which calls it with what it needs of its own.
 globalThis.__oxide_permits = function (env) {
-  const { O, global, EventTarget, Event, DOMException, Blob, dispatch, trusted, eventHandler } = env;
+  const { O, global, EventTarget, Event, DOMException, Blob, dispatch, trusted, eventHandler, setTimeout } = env;
   const waiting = new Map(); // id -> what to do with the answer
   const notices = new Map(); // id -> Notification that is shown
   const statuses = new Set(); // weak ones, to tell of changes

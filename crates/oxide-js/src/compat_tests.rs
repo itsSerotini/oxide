@@ -50,6 +50,23 @@ fn performance_timing_and_entries() {
     assert_eq!(r.eval("PerformanceObserver.supportedEntryTypes.includes('mark')").unwrap(), "true");
 }
 
+/// Facebook and Instagram put a `setTimeout` of their own in its place that is made of messages.
+#[test]
+fn pages_may_replace_timers() {
+    let mut r = rt("<body></body>");
+    run(
+        &mut r,
+        "window.ran = []; const own = [], c = new MessageChannel(); c.port1.onmessage = () => own.shift()();
+         window.setTimeout = (f) => { own.push(f); c.port2.postMessage(0); return 1; };
+         window.clearTimeout = window.requestAnimationFrame = () => { throw new Error('not for the browser'); };
+         setTimeout(() => ran.push('timer')); const d = new MessageChannel(); d.port1.onmessage = () => ran.push('port'); d.port2.postMessage(1);",
+    );
+    for i in 1..9 {
+        r.run_timers(std::time::Instant::now() + std::time::Duration::from_millis(20 * i));
+    }
+    assert_eq!(r.eval("ran.join()").unwrap(), "timer,port");
+}
+
 #[test]
 fn element_interfaces_follow_the_platform() {
     // ShadyDOM (forced on by YouTube) patches every interface's prototype, including

@@ -5,7 +5,7 @@
 // Evaluated before the prelude, which calls it with what it needs of its own.
 globalThis.__oxide_forms = function (env) {
   const { O, H, HTMLElement, global, document, wrap, dispatch, trusted, inputType, validityOf, willValidate, listOf,
-    doFocus, files, FileList, DOMException, Event, ToggleEvent, DragEvent, DataTransfer, mouseInit, pointerAt, accessor, dialogs } = env;
+    doFocus, files, FileList, DOMException, Event, ToggleEvent, DragEvent, DataTransfer, mouseInit, pointerAt, accessor, setTimeout, dialogs } = env;
   const { isBlob, fileOf } = files;
 
   // As `oxide_html::checked::flag`.
