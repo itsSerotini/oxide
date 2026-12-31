@@ -38,8 +38,39 @@ pub enum Start {
     Again(i64),
 }
 
+/// Where a window is: the place it has when it isn't maximized, in physical pixels. `x` and
+/// `y` are those of its frame, `w` and `h` the size of what is in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub maximized: bool,
+}
+
+impl Place {
+    /// How far a further window is from the one used last.
+    const STEP: i32 = 32;
+
+    fn text(self) -> String {
+        format!("{} {} {} {} {}", self.x, self.y, self.w, self.h, u8::from(self.maximized))
+    }
+
+    /// (Anything odd that is stored counts as none.)
+    fn read(s: &str) -> Option<Self> {
+        let n: Vec<i32> = s.split(' ').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+        let &[x, y, w, h, maximized] = n.as_slice() else { return None };
+        let (place, size) = (-100_000..=100_000, 200..=20_000);
+        let fine = place.contains(&x) && place.contains(&y) && size.contains(&w) && size.contains(&h) && (0..=1).contains(&maximized);
+        fine.then_some(Self { x, y, w, h, maximized: maximized == 1 })
+    }
+}
+
 /// A window's beginning.
 pub struct Begun {
+    /// Where it was, or where one like it goes.
+    pub place: Option<Place>,
     pub browser: Browser,
     /// It has nothing from before: other windows are open and have theirs.
     pub new: bool,
@@ -217,6 +248,13 @@ fn rows(tx: &Transaction, dir: &Path, me: Option<i64>) -> Result<Vec<Row>, Profi
     Ok(all)
 }
 
+/// Where each window was.
+fn places(tx: &Transaction) -> Result<Vec<(i64, Option<Place>)>, ProfileError> {
+    let mut stmt = tx.prepare("SELECT id, place FROM windows")?;
+    let all = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.as_deref().and_then(Place::read))))?;
+    Ok(all.collect::<Result<_, _>>()?)
+}
+
 /// Forgets a window that doesn't run. Its downloads stay, for another one to take, and so do
 /// links on their way to it: who sent them sees that nobody took them.
 fn forget(tx: &Transaction, dir: &Path, id: i64) -> Result<(), ProfileError> {
@@ -269,6 +307,8 @@ impl Profile {
         let tx = self.writing()?;
         let rows = rows(&tx, &dir, None)?;
         let first = rows.is_empty();
+        // (Read before windows that are gone are forgotten.)
+        let places = places(&tx)?;
         let mut plan = match how {
             Start::Again(id) if rows.iter().any(|r| r.id == id && !r.live) => Plan { back: vec![id], gone: Vec::new() },
             Start::Again(_) => return Ok(None),
@@ -289,6 +329,18 @@ impl Profile {
             plan.back.remove(0)
         };
         let held = hold(&dir, id)?;
+        // A window that comes back has its own place, and so has the first one of a start
+        // that brings no tabs back: that of the window used last. Beside others it is a step
+        // down and to the right of theirs.
+        let of = |id: i64| places.iter().find(|p| p.0 == id).and_then(|p| p.1);
+        let last = |live: bool| rows.iter().filter(|r| r.live || !live).max_by_key(|r| r.used).and_then(|r| of(r.id));
+        let place = if !new {
+            of(id)
+        } else if rows.iter().any(|r| r.live) {
+            last(true).map(|p| Place { x: p.x.saturating_add(Place::STEP), y: p.y.saturating_add(Place::STEP), maximized: false, ..p })
+        } else {
+            last(false)
+        };
         tx.execute("UPDATE windows SET pid = ?2, used = ?3, saved = MAX(saved, ?3) WHERE id = ?1", params![id, std::process::id(), now])?;
         tx.execute("DELETE FROM inbox WHERE win = ?1 AND what = 'close'", [id])?;
         // Downloads of windows that are gone go on in this one's list.
@@ -296,7 +348,7 @@ impl Profile {
         tx.commit()?;
         self.window = Some(held);
         let browser = if new && !first { self.new_window(&rows) } else { self.load_browser(id) };
-        Ok(Some(Begun { browser, new: new && !first, more: plan.back }))
+        Ok(Some(Begun { place, browser, new: new && !first, more: plan.back }))
     }
 
     /// A window beside others: with their pinned tabs, and an empty one.
@@ -305,6 +357,15 @@ impl Profile {
         let essentials = last.and_then(|r| self.session_of(r.id).ok().flatten()).map(|s| s.essentials).unwrap_or_default();
         let session = Session { essentials, ..Session::default() };
         Browser::from_session(session, self.history().unwrap_or_default(), self.bookmarks().unwrap_or_default())
+    }
+
+    /// Notes where this window is.
+    pub fn set_place(&self, place: Place) {
+        if let Some(id) = self.me()
+            && let Err(e) = self.conn.execute("UPDATE windows SET place = ?2 WHERE id = ?1", params![id, place.text()])
+        {
+            tracing::debug!(error = %e, "couldn't note where the window is");
+        }
     }
 
     /// The user is in this window now.

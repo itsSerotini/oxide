@@ -263,6 +263,11 @@ pub fn page_link(shell: &mut Shell, clicks: &mut Clicks, from: (TabId, u64), url
 /// whose link it was (empty: their own).
 pub fn own_link(shell: &mut Shell, tab: TabId, site: String, url: &str) -> bool {
     let Some(url) = oxide_core::external::external(url) else { return false };
+    if let Some(nav) = shell.frames.get(tab).map(|f| f.nav) {
+        // (A frame of another site has nobody asked.)
+        let Some((root, site)) = around(shell, (tab, nav)) else { return false };
+        return push_link(shell, root, (tab, nav), site, url);
+    }
     let Some(nav) = shell.browser.tab_any(tab).map(|t| t.nav) else { return false };
     push_link(shell, (tab, nav), (tab, nav), site, url)
 }
@@ -325,6 +330,16 @@ pub fn message(said: SiteSaid) -> HostMsg {
 /// The question of the active tab's page. Returns whether there is one.
 pub fn draw(ui: &mut Ui, shell: &mut Shell, area: Rect, actions: &mut Vec<Action>) -> bool {
     let at = shell.browser.active_tab().map(|t| (t.id, t.nav));
+    // Everything that is drawn above a question.
+    let covered = shell.select.is_some()
+        || shell.picker.is_some()
+        || shell.page_menu.is_some()
+        || shell.bar_menu.is_some()
+        || shell.complaint.is_some()
+        || shell.downloads.open
+        || shell.shield.open
+        || shell.passwords.list.is_some()
+        || shell.palette.open;
     let mut found = None;
     for q in &mut shell.questions.open {
         if Some(q.root) == at && found.is_none() {
@@ -374,7 +389,14 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, area: Rect, actions: &mut Vec<Action
         q.shown.hide();
         q.place = r;
     }
-    let ready = q.shown.draw(ui.now);
+    // What lies over it (a page can open a list of choices) hasn't let the user see it: the
+    // time until its buttons work begins when nothing does.
+    let ready = if covered {
+        q.shown.hide();
+        false
+    } else {
+        q.shown.draw(ui.now)
+    };
     ui.quad(Quad::shadow(r.translate(0.0, 4.0), tk.radius.md, 16.0, p.shadow));
     ui.panel(r, p.bg_elevated, tk.radius.md, p.border_strong);
     ui.block(id("question.bar"), r);

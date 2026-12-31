@@ -9,7 +9,7 @@ const MAX: usize = 2048;
 
 /// What no program is ever started for, whatever is registered: what Oxide opens or fetches
 /// itself, and schemes that have been used to attack Windows.
-const NEVER: [&str; 26] = [
+const NEVER: [&str; 29] = [
     "http",
     "https",
     "ws",
@@ -36,6 +36,9 @@ const NEVER: [&str; 26] = [
     "disks",
     "search",
     "search-ms",
+    "vnd.ms.radio",
+    "iehistory",
+    "ierss",
 ];
 /// And every scheme that begins with one of these.
 const NEVER_BEGINS: [&str; 4] = ["ms-", "microsoft", "windows", "ie."];

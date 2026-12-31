@@ -507,3 +507,39 @@ fn a_first_start_is_one_and_the_next_is_none() {
     let (_q, b) = d.start();
     assert!(b.new && b.browser.workspace().tabs.len() == 1);
 }
+
+#[test]
+fn a_window_that_comes_back_has_its_place() {
+    let dir = Dir::new("place");
+    let at = |x| Place { x, y: 10, w: 900, h: 700, maximized: false };
+    let (one, b) = dir.start();
+    assert_eq!(b.place, None, "the first one ever goes where the system puts it");
+    one.set_place(at(100));
+    one.used();
+    // Beside it: a step down and to the right, and not maximized.
+    one.set_place(Place { maximized: true, ..at(100) });
+    let (two, b) = dir.start_with(Start::User { restore: false }).unwrap();
+    assert_eq!(b.place, Some(Place { x: 132, y: 42, maximized: false, ..at(100) }));
+    two.set_place(at(-1900));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    two.used();
+    drop((one, two));
+    // Both come back, each to its own place.
+    let all = dir.all();
+    let mut places: Vec<Option<Place>> = all.iter().map(|w| w.1.place).collect();
+    places.sort_by_key(|p| p.map(|p| p.x));
+    assert_eq!(places, [Some(at(-1900)), Some(Place { maximized: true, ..at(100) })]);
+    drop(all);
+    // Without the tabs of last time it still opens where the last one was.
+    let (_three, b) = dir.start_with(Start::User { restore: false }).unwrap();
+    assert!(b.place.is_some());
+}
+
+#[test]
+fn a_place_that_makes_no_sense_counts_as_none() {
+    let place = Place { x: -5, y: 0, w: 200, h: 20_000, maximized: true };
+    assert_eq!(Place::read(&place.text()), Some(place));
+    for odd in ["", "1 2 3 4", "0 0 100 700 0", "0 0 900 700 2", "999999 0 900 700 0", "0 0 900 700 0 0", "a b c d e"] {
+        assert_eq!(Place::read(odd), None, "{odd}");
+    }
+}

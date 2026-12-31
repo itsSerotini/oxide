@@ -515,6 +515,15 @@ impl Shell {
     }
 
     /// The navigation and page shown in a tab or frame.
+    /// Opens a tab for what was typed where Oxide was started from; what another program
+    /// opens is asked about instead.
+    pub fn open_typed(&mut self, url: &str) {
+        match self.browser.active_tab().map(|t| t.id) {
+            Some(tab) if oxide_core::external::external(url).is_some() => drop(crate::questions::own_link(self, tab, String::new(), url)),
+            _ => drop(self.browser.open_tab(url)),
+        }
+    }
+
     pub fn page_of(&self, id: TabId) -> Option<(u64, std::sync::Arc<oxide_core::page::Page>)> {
         if let Some(f) = self.frames.get(id) {
             return f.page().map(|p| (f.nav, p.clone()));
@@ -580,6 +589,9 @@ impl Shell {
                         }
                     }
                     PaletteAction::Open(url) => match (self.palette.target, active) {
+                        (_, Some(id)) if oxide_core::external::external(&url).is_some() => {
+                            crate::questions::own_link(self, id, String::new(), &url);
+                        }
                         (Target::CurrentTab, Some(id)) => self.browser.navigate(id, &url),
                         _ => {
                             self.browser.open_tab(&url);
@@ -620,8 +632,12 @@ impl Shell {
             Action::Navigate { tab, url, new_tab } if oxide_core::external::external(&url).is_some() => {
                 // (No empty tab for it: the question is over the page the link is in.)
                 let _ = new_tab;
-                let site = self.page_of(tab).map(|(_, p)| p.site()).unwrap_or_default();
-                crate::questions::own_link(self, tab, site, &url);
+                // (Of a page that has no address of its own, `data:` for one, nobody could
+                // say whose link it is: it is nobody's.)
+                let site = self.page_of(tab).and_then(|(_, p)| p.principal.named_by().map(oxide_net::cookies::site_of));
+                if let Some(site) = site {
+                    crate::questions::own_link(self, tab, site, &url);
+                }
             }
             Action::Go { url, .. } if oxide_core::external::external(&url).is_some() => {
                 self.bar_menu = None;

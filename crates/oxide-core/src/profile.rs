@@ -143,6 +143,8 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
          UPDATE downloads SET no = rowid;
          CREATE TABLE stamps (what TEXT PRIMARY KEY, n INTEGER NOT NULL);",
     ),
+    // v10: where each window is on the screen ([`crate::windows::Place`]).
+    Migration::Sql("ALTER TABLE windows ADD COLUMN place TEXT;"),
 ];
 
 /// What a window hears of others ([`Profile::watch`]).

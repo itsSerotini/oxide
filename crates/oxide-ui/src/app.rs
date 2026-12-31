@@ -15,11 +15,11 @@ use oxide_core::Browser;
 use oxide_core::TabId;
 use oxide_core::loader::Loader;
 use oxide_core::profile::Profile;
-use oxide_core::windows::{Start, Word};
+use oxide_core::windows::{Place, Start, Word};
 use oxide_gfx::{Gfx, Point, Rect, Scene};
 use oxide_setup::start;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
@@ -147,6 +147,12 @@ struct WindowState {
     next_blink: Option<Instant>,
     /// When to look for moving pictures nobody sees any more.
     tidy_at: Option<Instant>,
+    /// Where this window is when it isn't maximized ([`Place`]); whether it has moved since it
+    /// was looked at, and whether the profile has yet to hear of it.
+    place: Option<Place>,
+    place_moved: bool,
+    place_unsaved: bool,
+    place_stored: Instant,
     /// The pages that were open, and whether some of them have closed: their pictures go
     /// once a frame was painted without them.
     open: std::collections::HashSet<oxide_core::TabId>,
@@ -305,9 +311,22 @@ impl App {
             // The user is in the window that opened this one.
             attrs = attrs.with_active(false);
         }
+        // Where it was. (A captured window is placed by who captures it.)
+        let place = begun.as_ref().and_then(|b| b.place).filter(|_| capture.is_none());
+        if let Some(p) = place {
+            attrs = attrs.with_position(PhysicalPosition::new(p.x, p.y)).with_inner_size(PhysicalSize::new(p.w as u32, p.h as u32));
+        }
         let window = Arc::new(event_loop.create_window(attrs)?);
         if capture.is_none() {
+            // (Another screen may have another scale: the size is asked for once more.)
+            if let Some(p) = place {
+                let _ = window.request_inner_size(PhysicalSize::new(p.w as u32, p.h as u32));
+            }
+            // Always last: nothing stored leaves a window where nobody sees it.
             fit::onto_screen(&window);
+            if place.is_some_and(|p| p.maximized) {
+                window.set_maximized(true);
+            }
         }
         let gfx = pollster::block_on(Gfx::new(window.clone()))?;
         let (browser, new, more) = begun.map_or_else(
@@ -327,7 +346,7 @@ impl App {
         }
         for u in self.opening.typed.drain(..) {
             let url = shell.typed(&u);
-            shell.browser.open_tab(&url);
+            shell.open_typed(&url);
         }
         if let Some(url) = self.opening.link.take() {
             shell.open_link(&url);
@@ -448,6 +467,10 @@ impl App {
             quitting: false,
             next_blink: None,
             tidy_at: None,
+            place,
+            place_moved: true,
+            place_unsaved: false,
+            place_stored: Instant::now(),
             open: Default::default(),
             closed: false,
             loader,
@@ -682,7 +705,9 @@ impl ApplicationHandler<Wake> for App {
         match event {
             WindowEvent::CloseRequested => w.close(event_loop, false),
             WindowEvent::RedrawRequested => w.frame(event_loop),
+            WindowEvent::Moved(_) => w.place_moved = true,
             WindowEvent::Resized(size) => {
+                w.place_moved = true;
                 let scale = w.window.scale_factor() as f32;
                 w.gfx.resize(size.width, size.height, scale);
                 w.shell.maximized = w.window.is_maximized();
@@ -768,6 +793,9 @@ impl ApplicationHandler<Wake> for App {
                 w.drop_files(at, files);
             }
         }
+        if let Some(w) = self.win.as_mut() {
+            w.note_place();
+        }
         let next_of = |w: &WindowState| w.next_blink.into_iter().chain(w.tidy_at).chain(w.copied.due()).min();
         let mut next = self.win.as_ref().and_then(next_of);
         // Windows may not ask a window outside the desktop to paint, so a captured one also
@@ -842,7 +870,7 @@ impl WindowState {
                 }
                 Order::Open(address) => {
                     let url = self.shell.typed(&address);
-                    self.shell.browser.open_tab(&url);
+                    self.shell.open_typed(&url);
                 }
                 Order::Scroll(y) => {
                     if let Some(t) = tab {
@@ -1194,6 +1222,7 @@ impl WindowState {
         if self.prefs.forget_past {
             self.persist(true);
         }
+        self.store_place();
         if let Some(p) = self.profile.as_ref().filter(|_| !self.quitting) {
             p.closed();
         }
@@ -1545,7 +1574,43 @@ impl WindowState {
     /// Records history/bookmark changes right away, and saves the open session at most
     /// every 2 seconds (`force`: now, e.g. on exit). Unchanged sessions aren't rewritten.
     /// Returns when to save what is left for later.
+    /// Looks where the window is, once it has moved. Not from what the events say: a window
+    /// that is maximized hears of its new place before it is known to be that.
+    fn note_place(&mut self) {
+        if !std::mem::take(&mut self.place_moved) || self.shell.private || is_unseen() {
+            return;
+        }
+        if self.window.is_minimized() == Some(true) || self.window.fullscreen().is_some() {
+            return;
+        }
+        let maximized = self.window.is_maximized();
+        // (Maximized, it keeps the place it had before.)
+        let normal = if maximized {
+            self.place
+        } else {
+            let size = self.window.inner_size();
+            let at = self.window.outer_position().ok();
+            at.map(|at| Place { x: at.x, y: at.y, w: size.width as i32, h: size.height as i32, maximized: false })
+        };
+        let new = normal.map(|p| Place { maximized, ..p });
+        if new != self.place {
+            (self.place, self.place_unsaved) = (new, true);
+        }
+    }
+
+    fn store_place(&mut self) {
+        if let (true, Some(p), Some(profile)) = (self.place_unsaved, self.place, &self.profile) {
+            profile.set_place(p);
+            self.place_unsaved = false;
+        }
+    }
+
     fn persist(&mut self, force: bool) -> Option<Instant> {
+        // (Not at every step of a window that is being dragged.)
+        if force || self.place_stored.elapsed() >= Duration::from_secs(1) {
+            self.place_stored = Instant::now();
+            self.store_place();
+        }
         if self.shell.private {
             return self.persist_marks(force);
         }
@@ -1919,7 +1984,9 @@ impl WindowState {
         };
         // A link followed inside a frame loads in that frame.
         let action = match action {
-            Action::Navigate { tab, url, new_tab: false } if oxide_core::frames::is_frame(tab) => {
+            Action::Navigate { tab, url, new_tab: false }
+                if oxide_core::frames::is_frame(tab) && oxide_core::external::external(&url).is_none() =>
+            {
                 if let Ok(u) = oxide_net::Url::parse(&url) {
                     self.shell.frames.navigate(tab, u, &mut self.loader);
                     self.clicks.followed(&self.shell, tab, tab);

@@ -847,6 +847,10 @@ pub(crate) mod tests {
             let open = said == Said::Allow && there_is_one;
             assert_eq!(done, if open { Done::Open(url) } else { Done::Nothing });
         }
+        // A frame of the page's own origin may, but not one of another site by any way.
+        b.shell.questions.retain(|_, _| false);
+        b.shell.apply(crate::shell::Action::Navigate { tab: f, url: "mailto:x@y.com".into(), new_tab: true }, std::time::Instant::now());
+        assert_eq!(link(&b), None);
         // What the user types needs no click in a page.
         b.shell.apply(crate::shell::Action::Go { url: "tel:123".into(), new_tab: false }, std::time::Instant::now());
         assert_eq!(link(&b).map(|l| l.1).as_deref(), Some("tel:123"));
