@@ -168,6 +168,8 @@ impl<'t> Ctx<'t, '_> {
         if kept.len() == KEPT {
             kept.remove(0);
         }
+        // (One is large, and most boxes have only one: a `Vec` would take room for four.)
+        kept.reserve_exact(1);
         kept.push(Kept { given, at, top, beside, floats, left, clamp: self.clamp, order: b.order, frag: frag.clone() });
     }
 }
