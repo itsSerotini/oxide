@@ -312,7 +312,7 @@ fn one_list_of_downloads_for_all_windows() {
     assert!(a.order(win, Order::Cancel(no)).unwrap().is_empty());
     assert_eq!((b.words().unwrap(), c.words().unwrap()), (vec![Word::Download(Order::Cancel(no))], vec![]));
     let since = SystemTime::UNIX_EPOCH + Duration::from_secs(5);
-    for (what, t) in [(What::Cache, None), (What::SiteData, Some(since))] {
+    for (what, t) in [(What::Cache, None), (What::SiteData, Some(since)), (What::History, None)] {
         a.tell_cleared(what, t).unwrap();
         assert_eq!((b.words().unwrap(), c.words().unwrap()), (vec![Word::Cleared(what, t)], vec![Word::Cleared(what, t)]));
     }

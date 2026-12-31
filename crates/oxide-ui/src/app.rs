@@ -1551,8 +1551,15 @@ impl WindowState {
         let profile = self.profile.as_mut()?;
         let retry = self.save_again.filter(|t| !force && Instant::now() < *t);
         let changes = if retry.is_some() { Vec::new() } else { self.shell.browser.take_profile_changes() };
+        // Other windows keep what they closed in memory: history the user deletes here is
+        // not to come back through it.
+        use oxide_core::ProfileChange;
+        let forgot = changes.iter().any(|c| matches!(c, ProfileChange::Forget(_) | ProfileChange::ForgetDay(_)));
         match profile.apply(&changes) {
             Ok(now) => {
+                if forgot && let Err(e) = profile.tell_cleared(oxide_core::windows::What::History, None) {
+                    tracing::warn!(error = %e, "couldn't tell other windows what was deleted");
+                }
                 if retry.is_none() {
                     self.save_again = None;
                 }

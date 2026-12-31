@@ -80,6 +80,8 @@ impl Browser {
             tab.id = TabId(self.bump());
             tab.title = if tab.title.is_empty() { title_for_url(tab.url()) } else { tab.title };
             first.get_or_insert(tab.id);
+            // (Its frames are gone: their steps go with the next look at them.)
+            self.has_steps |= tab.places.iter().any(|p| p.step.is_some());
             let w = &mut self.workspaces[home];
             if let Some(g) = tab.group
                 && !w.groups.iter().any(|x| x.id == g)
