@@ -1029,6 +1029,28 @@ fn links_load_stylesheets_and_say_so() {
 }
 
 #[test]
+fn a_style_keeps_what_it_had_when_a_script_sets_nonsense() {
+    let mut r = rt("<p id=p style='width: 10px; color: red'></p>");
+    run(
+        &mut r,
+        "const p = document.getElementById('p'), s = p.style;
+         s.width = 'NaNpx'; s.color = 'nonsense'; s.height = 5; s.margin = '1px 2px'; s.height = 'calc(1px + 2px)';
+         s.setProperty('--x', 'anything {goes}'); s.background = 'var(--x)'; s.font = '12px Arial';",
+    );
+    expect(
+        &mut r,
+        &[
+            ("s.width + '|' + s.color + '|' + s.height + '|' + s.margin", "10px|red|calc(1px + 2px)|1px 2px"),
+            ("s.background + '|' + s.font + '|' + s.getPropertyValue('--x')", "var(--x)|12px Arial|anything {goes}"),
+            // Read again when somebody else writes it.
+            ("p.setAttribute('style', 'top: 1px'), s.length + s.top", "11px"),
+            ("s.left = '2px', p.getAttribute('style')", "top: 1px; left: 2px;"),
+            ("s.cssText = 'right: 3px', s.bottom = '4px', p.getAttribute('style')", "right: 3px; bottom: 4px;"),
+        ],
+    );
+}
+
+#[test]
 fn a_style_element_fires_load_once_it_has_what_it_imports() {
     let mut r = rt("<style id=a onload=\"log.push('a')\">p{}</style>");
     run(&mut r, "window.log = []");
@@ -1521,6 +1543,29 @@ fn measuring_what_was_just_restyled_lays_it_out() {
     expect(&mut r, &[("seen", "500")]);
     r.set_layout_of(now, [(player, [0.0, 0.0, 501.0, 10.0])], (800.0, 600.0));
     expect(&mut r, &[("w('player')", "501")]);
+}
+
+#[test]
+fn what_changed_inside_or_beside_a_box_counts_when_it_is_measured() {
+    // CNN's menu hides its entries from the last until the rest fits: it went on forever.
+    let mut r = rt("<!doctype html><style>body{margin:0} #row{display:flex} #menu{display:flex;flex:none} i{width:100px;height:10px} #off{display:none;height:7px}</style>
+         <div id=row><div id=menu><i></i><i></i><i></i><i></i></div></div><div id=off></div><div id=last>x</div>");
+    r.set_viewport(1000.0, 600.0);
+    run(&mut r, "window.id = (i) => document.getElementById(i); window.box = (i) => id(i).getBoundingClientRect();");
+    let (menu, last) = (find_id(&r, "menu"), find_id(&r, "last"));
+    r.set_layout([(menu, [0.0, 0.0, 400.0, 10.0]), (last, [0.0, 10.0, 1000.0, 20.0])], (1000.0, 30.0));
+    let fit = "(() => { const all = [...document.querySelectorAll('i')]; let n = 0;
+         while (box('menu').width > 250 && n < 5000) { const e = all[all.length - 1 - n++ % all.length]; e.style.display = 'none'; }
+         return n + ':' + box('menu').width; })()";
+    expect(
+        &mut r,
+        &[
+            (fit, "2:200"),
+            // What was hidden until now, and what is below it.
+            ("(id('off').style.display = 'block', id('off').offsetHeight)", "7"),
+            ("(id('off').style.height = '30px', box('last').y)", "40"),
+        ],
+    );
 }
 
 #[test]

@@ -735,13 +735,19 @@
       const m = this._read();
       const name = propertyName(k);
       const value = v === null || v === undefined ? '' : String(v).trim();
-      if (value === '') { if (!m.delete(name)) return; } else m.set(name, number(value) + (String(priority || '').toLowerCase() === 'important' ? ' !important' : ''));
-      this._write(joinStyle(m));
+      if (value === '') { if (!m.delete(name)) return; } else {
+        // What isn't valid changes nothing: `width: NaNpx` leaves the width as it was.
+        if (cssProperties.has(name) && !O.cssSupports(name, value)) return;
+        const next = number(value) + (String(priority || '').toLowerCase() === 'important' ? ' !important' : '');
+        if (m.get(name) === next) return;
+        m.set(name, next);
+      }
+      this._write(joinStyle(m), true);
     }
     removeProperty(k) {
       const old = this.getPropertyValue(k);
       const m = this._read();
-      if (m.delete(propertyName(k))) this._write(joinStyle(m));
+      if (m.delete(propertyName(k))) this._write(joinStyle(m), true);
       return old;
     }
     get parentRule() { return this._rule || null; }
@@ -766,10 +772,13 @@
   // `read` gives the declarations' text, `write` replaces it (none: read-only).
   function declaration(read, write, rule) {
     const d = Object.create(CSSStyleDeclaration.prototype);
+    // Scripts set hundreds of properties in a row: the text is only read again when
+    // somebody else has changed it.
+    let text = null, parsed = null;
     Object.defineProperties(d, {
       _text: { value: read },
-      _read: { value: () => parseStyle(read()) },
-      _write: { value: write },
+      _read: { value: () => { const s = read(); if (s !== text) { parsed = parseStyle(s); text = s; } return parsed; } },
+      _write: { value: write && ((s, own) => { text = own ? s : null; write(s); }) },
       _rule: { value: rule },
     });
     return new Proxy(d, declarationProxy);
