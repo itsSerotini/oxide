@@ -15,6 +15,7 @@ pub mod cookies;
 mod download;
 pub mod filter;
 mod http3;
+mod lanes;
 pub mod preflight;
 mod referrer;
 pub mod resume;

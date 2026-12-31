@@ -190,3 +190,25 @@ fn a_script_writes_after_itself_while_the_page_loads() {
         "BODYSCRIPT,Bone two,SCRIPT,I"
     );
 }
+
+/// Consent scripts climb from `parent` to `parent` until they are at `top`.
+#[test]
+fn windows_above_a_frame_are_one_object_each() {
+    for depth in 1..=3 {
+        let mut rt = page("<body>");
+        rt.set_framed(depth);
+        let src = "let n = 0; for (let w = window; w !== top && n < 9; w = w.parent) n++;
+            [n, parent.top === top, top.parent === top, top.top === top, parent === parent.self, parent === top].join()";
+        assert_eq!(eval(&mut rt, src), format!("{depth},true,true,true,true,{}", depth == 1));
+        eval(&mut rt, "let w = parent; while (w !== top) { w.postMessage(1, '*'); w = w.parent; } top.postMessage(1, '*')");
+        let to: Vec<_> = rt
+            .take_requests()
+            .into_iter()
+            .filter_map(|r| if let HostRequest::PostMessage { target, .. } = r { Some(target) } else { None })
+            .collect();
+        let mut want = vec![MessageTarget::Parent, MessageTarget::Above(2), MessageTarget::Top];
+        // (Nothing is between the two, or they are the same.)
+        want.drain(1..4 - usize::from(depth));
+        assert_eq!(to, want);
+    }
+}

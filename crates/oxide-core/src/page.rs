@@ -50,6 +50,8 @@ pub struct Page {
     pub url: Url,
     /// The document's origin, which its URL needn't tell (see [`crate::origin`]).
     pub principal: Principal,
+    /// How many `<iframe>`s deep it is (0: it is a tab's own).
+    pub depth: u8,
     /// Its sandbox keeps its scripts from running.
     pub no_scripts: bool,
     /// Its sandbox keeps it from saving files.
@@ -97,6 +99,8 @@ pub struct Page {
 pub struct FrameLoad {
     /// The document that shows it, as its own requests are.
     pub around: Asker,
+    /// See [`Page::depth`].
+    pub depth: u8,
     /// The site that asks for it (see [`Asker::site`]).
     pub asked_by: String,
     /// Whose `about:` documents are: the origin and base URL of the page that asked.
@@ -550,6 +554,7 @@ pub async fn load_page_with(
     let creator = frame.as_ref().filter(|_| final_url.scheme() == "about").map(|f| &f.creator);
     let loaded_from = creator.map_or_else(|| final_url.clone(), |c| c.1.clone());
     let sandbox = frame.as_ref().map(|f| f.sandbox).unwrap_or_default();
+    let depth = frame.as_ref().map_or(0, |f| f.depth);
     let principal = match creator {
         _ if sandbox.opaque => Principal::opaque(),
         Some(c) => c.0.clone(),
@@ -693,6 +698,7 @@ pub async fn load_page_with(
     Ok(Page {
         url: final_url,
         principal,
+        depth,
         no_scripts: sandbox.no_scripts,
         no_downloads: sandbox.no_downloads,
         asker,

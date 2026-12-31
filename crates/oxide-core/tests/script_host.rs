@@ -714,6 +714,8 @@ fn other_origins_and_sandboxed_frames_stay_closed() {
         no('document', () => parent.document); no('location', () => parent.location.href); no('global', () => parent.token);
         no('top', () => top.document); no('frame', () => frameElement); no('realm', () => parent.__oxide_realm);
         no('constructor', () => parent.constructor.constructor('return this')().token);
+        let up = 0; for (let w = window; w !== top && up < 9; w = w.parent) up++;
+        if (up !== 1) out.push('top is ' + up + ' up');
         parent.postMessage('frame:' + (out.join(';') || 'nothing') + ':' + origin.replace(/:[0-9]+$/, ''), '*');
       </script>";
     let other = serve(vec![("/", probe.into())]);

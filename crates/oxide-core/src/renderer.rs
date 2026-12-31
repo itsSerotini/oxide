@@ -408,8 +408,8 @@ impl Renderer {
         rt.set_cookie_store(Arc::new(CookieBridge(link.clone())));
         rt.set_sheet_source(Arc::new(SheetBridge(link.clone())));
         rt.set_picture_source(Arc::new(PictureBridge(link.clone())));
-        if init.framed {
-            rt.set_framed(true);
+        if init.depth > 0 {
+            rt.set_framed(init.depth);
         }
         if let Some(name) = &init.opened {
             rt.set_opened(name);

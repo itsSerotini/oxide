@@ -237,6 +237,8 @@ pub enum MessageTarget {
     Parent,
     /// `window.top`.
     Top,
+    /// The one so many above it: `parent.parent` is the second.
+    Above(u32),
     /// The window an `<iframe>` element of this document shows.
     Child(NodeId),
     /// A tab the document has opened, by the number it gave it ([`OpenTab::window`]).
@@ -1830,11 +1832,12 @@ pub(crate) fn decode_utf8(c: &mut Call) -> Result<Value> {
 }
 
 /// The window that the first two arguments name: `parent`, `top`, `opener`, `own`, `window`
-/// with its number, or `child` with the `<iframe>` element's id.
+/// or `above` with its number, or `child` with the `<iframe>` element's id.
 fn target_arg(c: &mut Call) -> Result<Option<MessageTarget>> {
     Ok(Some(match c.str(0)?.as_str() {
         "parent" => MessageTarget::Parent,
         "top" => MessageTarget::Top,
+        "above" => MessageTarget::Above(c.number(1)?.unwrap_or(0.0) as u32),
         "opener" => MessageTarget::Opener,
         "own" => MessageTarget::Own,
         "window" => MessageTarget::Window(c.number(1)?.unwrap_or(0.0) as u32),

@@ -21,6 +21,7 @@ use crate::cookies::{Ask, Asker, CookieJar};
 use crate::download::{Download, Fetched, Keep};
 use crate::filter::Verdict;
 use crate::http3::{Answer, Failed, Http3};
+use crate::lanes::{Lanes, Queue};
 use crate::preflight::{Allowed, Asked, Preflights};
 use crate::upload::{Sending, Upload};
 use crate::{HttpsMode, NetError};
@@ -30,6 +31,8 @@ const MAX_BODY: usize = 32 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a site may take to answer over HTTPS where HTTP is the other way.
 const HTTPS_FIRST_WAIT: Duration = Duration::from_secs(6);
+/// How long a server is left alone that ended a new connection without an answer.
+const RESET_PAUSE: Duration = Duration::from_millis(250);
 /// An HTTP/2 connection that says nothing for so long while it is waited for is asked whether
 /// it is still there, and given up if that isn't answered either: some go silent on the way.
 const SILENCE: (Duration, Duration) = (Duration::from_secs(3), Duration::from_secs(5));
@@ -364,6 +367,7 @@ struct Inner {
     answered: Arc<Answered>,
     /// Connections nobody has used yet.
     ahead: Ahead,
+    lanes: Lanes,
     http3: Arc<Http3>,
     /// What is on its way to the cache before anybody needs it.
     coming: Coming,
@@ -523,6 +527,7 @@ impl NetClient {
                 fresh,
                 answered,
                 ahead,
+                lanes: Lanes::default(),
                 http3: Arc::new(Http3::new(roots)),
                 coming: Coming::default(),
                 cache: Mutex::new(match profile {
@@ -787,21 +792,38 @@ impl NetClient {
 
     /// Sends a request to `url`: over HTTP/3 if there is a connection of that kind, else over TCP.
     async fn send(&self, url: &Url, req: http::Request<Sending>) -> Result<http::Response<Answer>, NetError> {
-        let req = match self.inner.http3.send(req).await {
-            Ok(r) => return Ok(r),
-            Err(Failed::Unsent(req)) => *req,
-            Err(Failed::Lost(e)) => return Err(e),
+        let again = req.method().is_safe().then(|| req.clone());
+        let mut bad = None;
+        let req = match (self.inner.http3.send(req).await, again) {
+            // (Some servers offer HTTP/3 and then take no request that comes over it.)
+            (Ok(r), Some(again)) if matches!(r.status().as_u16(), 400 | 421) => {
+                bad = Some(r);
+                again
+            }
+            (Ok(r), _) => return Ok(r),
+            (Err(Failed::Unsent(req)), _) => *req,
+            (Err(Failed::Lost(e)), _) => return Err(e),
         };
         let asked = req.uri().clone();
-        let r = self.send_tcp(req).await.map_err(|e| classify(url, e))?;
+        let r = match (self.send_tcp(req).await, bad) {
+            (Ok(r), Some(bad)) if r.status() != bad.status() => {
+                tracing::debug!(%url, "refused over HTTP/3 only: it rests for this host");
+                self.inner.http3.refuses(&asked);
+                r
+            }
+            (_, Some(bad)) => return Ok(bad),
+            (r, None) => r.map_err(|e| classify(url, e))?,
+        };
+        self.inner.lanes.learn(url, r.version());
         if let Some((_, address)) = ends(r.extensions()) {
             self.inner.http3.learn(&asked, r.headers(), address);
         }
         Ok(r.map(Answer::Tcp))
     }
 
-    /// Sends a request over TCP. A server may end a connection it has kept just as it is used again:
-    /// what changes nothing is then asked for once more, on another one.
+    /// Sends a request over TCP. A server may end a connection it has kept just as it is used again,
+    /// and a busy one now and then resets a new one: what changes nothing is then asked for once more,
+    /// on another one.
     async fn send_tcp(
         &self,
         req: http::Request<Sending>,
@@ -827,10 +849,12 @@ impl NetClient {
         let (Some(again), Some(c)) = (again.filter(|_| has_ended(&e)), e.connect_info()) else { return Err(e) };
         let mut about = http::Extensions::new();
         c.get_extras(&mut about);
-        if !ends(&about).is_some_and(|c| self.inner.answered.has(c)) {
-            return Err(e);
+        let kept = ends(&about).is_some_and(|c| self.inner.answered.has(c));
+        tracing::debug!(url = %again.uri(), error = %e, kept, "a connection had ended: asking again");
+        if !kept {
+            // (It has too much to do, perhaps.)
+            tokio::time::sleep(RESET_PAUSE).await;
         }
-        tracing::debug!(url = %again.uri(), error = %e, "a kept connection had ended: asking again");
         // (All requests of an HTTP/2 connection end with it, and share the next one. Others may
         // find more connections that have ended.)
         if c.is_negotiated_h2() { ask(again).await } else { self.inner.fresh.request(again).await }
@@ -884,10 +908,9 @@ impl NetClient {
         let blocked = Mutex::new(None);
         // What is sent takes its time.
         let wait = self.timeout.saturating_add(req.body.as_ref().map_or(Duration::ZERO, Upload::time));
-        let mut result = match tokio::time::timeout(wait, self.fetch_inner(req, progress, is_file, parts_wanted, &blocked)).await {
-            Ok(r) => r,
-            Err(_) => Err(NetError::Timeout),
-        };
+        let queue = Queue::default();
+        let work = self.fetch_inner(req, progress, is_file, parts_wanted, &blocked, &queue);
+        let mut result = queue.limit(wait, work).await.unwrap_or(Err(NetError::Timeout));
         if let (Some(observer), Some((method, url, destination, started))) = (&self.observer, asked) {
             let ok = result.as_ref().ok().map(|r| match r {
                 Fetched::Page(r) => r,
@@ -921,6 +944,7 @@ impl NetClient {
         is_file: &(dyn Fn(&Response) -> bool + Send + Sync),
         parts_wanted: bool,
         blocked: &Mutex<Option<crate::filter::BlockedBy>>,
+        queue: &Queue,
     ) -> Result<Fetched, NetError> {
         let whole = |r: Response| if parts_wanted || is_file(&r) { Fetched::File(Download::whole(r)) } else { Fetched::Page(r) };
         let start = Instant::now();
@@ -1066,6 +1090,8 @@ impl NetClient {
                 }
             }
             let http_req = builder.body(body_bytes.clone().unwrap_or_default().send()).map_err(|e| NetError::InvalidUrl(e.to_string()))?;
+            // (Kept until the answer is here. One that is taken bit by bit holds up nobody.)
+            let _lane = self.inner.lanes.enter(&url, queue).await;
             let asked = self.send(&url, http_req);
             // A site without HTTPS may not even say so: it has less time where there is another way.
             let first = plain.is_some()
@@ -1579,7 +1605,8 @@ mod tests {
         assert_eq!(ask(at("b")).await, (true, 2), "asked again");
         assert_eq!(ask(at("c")).await, (true, 1), "the one that ended isn't used");
         assert_eq!(ask(post("d")).await, (false, 1), "what may change something is never sent twice");
-        assert_eq!(ask(at("never")).await, (false, 1), "a new connection has no such excuse");
+        assert_eq!(ask(at("never")).await, (false, 2), "a new connection has that excuse once");
+        assert_eq!(ask(post("never")).await, (false, 1));
     }
 
     /// A server whose first HTTP/2 connection goes silent: with the network cable cut, so to

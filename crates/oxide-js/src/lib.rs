@@ -658,9 +658,10 @@ impl Runtime {
         }
     }
 
-    /// The page is shown in an `<iframe>`: `parent` and `top` become other windows.
-    pub fn set_framed(&mut self, framed: bool) {
-        self.call_global("__oxide_setFramed", &[Value::from(framed)]);
+    /// The page is shown in an `<iframe>`, `depth` of them deep: `parent` and `top` become other
+    /// windows, which are one and the same for a frame of the tab's own page.
+    pub fn set_framed(&mut self, depth: u8) {
+        self.call_global("__oxide_setFramed", &[Value::from(f64::from(depth))]);
     }
 
     /// A `postMessage` from another window (see [`MessageTarget`]): `data` is JSON,

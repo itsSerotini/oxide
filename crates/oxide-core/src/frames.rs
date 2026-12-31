@@ -426,6 +426,7 @@ impl FrameTree {
         f.asked_by = place.asked_by.clone();
         let load = crate::page::FrameLoad {
             around: f.around.clone(),
+            depth: f.depth,
             asked_by: place.asked_by.clone(),
             creator: (page.principal.clone(), page.base.clone()),
             sandbox: f.sandbox,
@@ -474,6 +475,7 @@ impl FrameTree {
         let sandbox_of = |node: NodeId| Sandbox::parse(page.document.element(node).and_then(|e| e.attr("sandbox"))).within(outer);
         let load = |node: NodeId, source: &Source| crate::page::FrameLoad {
             around: page.asker.clone(),
+            depth,
             asked_by: page.asker.site.clone(),
             creator: (page.principal.clone(), page.base.clone()),
             sandbox: sandbox_of(node),
@@ -705,8 +707,20 @@ impl FrameTree {
             MessageTarget::Child(node) => self.by_element.get(&(from.0, from.1, node)).copied(),
             MessageTarget::Top => Some(self.root_of(from.0)),
             MessageTarget::Parent => Some(self.frames.get(&from.0).map_or(from.0, |f| f.parent)),
+            MessageTarget::Above(n) => Some(self.above(from.0, n).0),
             MessageTarget::Own => Some(from.0),
         }
+    }
+
+    /// The window `steps` above a frame, or the tab if there are fewer; and the element that
+    /// shows, in its document, what the frame is or is in.
+    fn above(&self, frame: TabId, steps: u32) -> (TabId, Option<NodeId>) {
+        let (mut at, mut via) = (frame, None);
+        for _ in 0..steps {
+            let Some(f) = self.frames.get(&at) else { break };
+            (at, via) = (f.parent, Some(f.node));
+        }
+        (at, via)
     }
 
     /// `sandbox`: what the renderer says the element has, which may be newer than the page
@@ -746,6 +760,7 @@ impl FrameTree {
         let media = MediaContext { width: 300.0, height: 150.0, ..page.media };
         let load = crate::page::FrameLoad {
             around: f.around.clone(),
+            depth: f.depth,
             // The document in it asks (or another), not the one around it.
             asked_by: page.asker.site.clone(),
             creator: (page.principal.clone(), page.base.clone()),
@@ -914,18 +929,14 @@ impl FrameTree {
         }
         // The receiver, and the sender as the receiver sees it.
         let (dest, source) = match target {
-            MessageTarget::Parent => match self.frames.get(&sender) {
-                Some(f) => (f.parent, MessageSource::Child(f.node)),
-                None => (sender, MessageSource::Above),
-            },
-            MessageTarget::Top => {
-                let mut cur = sender;
-                let mut via = MessageSource::Above;
-                while let Some(f) = self.frames.get(&cur) {
-                    via = MessageSource::Child(f.node);
-                    cur = f.parent;
-                }
-                (cur, via)
+            MessageTarget::Parent | MessageTarget::Top | MessageTarget::Above(_) => {
+                let steps = match target {
+                    MessageTarget::Parent => 1,
+                    MessageTarget::Above(n) => n,
+                    _ => u32::MAX,
+                };
+                let (to, via) = self.above(sender, steps);
+                (to, via.map_or(MessageSource::Above, MessageSource::Child))
             }
             MessageTarget::Child(node) => (self.by_element.get(&(sender, nav, node)).copied()?, MessageSource::Above),
             MessageTarget::Window(_) => (self.window((sender, nav), target)?, MessageSource::Opener),

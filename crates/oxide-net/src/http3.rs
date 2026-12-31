@@ -273,6 +273,15 @@ impl Http3 {
         }
     }
 
+    /// The host of `url` takes no requests this way, whatever it offers.
+    pub fn refuses(&self, url: &http::Uri) {
+        let Some(key) = key(url) else { return };
+        if let Some(h) = self.known.lock().hosts.get_mut(&key) {
+            (h.line, h.worked) = (None, false);
+            h.rests_until = Some(Instant::now() + REST.1);
+        }
+    }
+
     fn endpoint(&self, v6: bool) -> Result<quinn::Endpoint, String> {
         let mut all = self.endpoints.lock();
         if let Some(e) = all.get(&v6) {
@@ -552,8 +561,9 @@ mod tests {
                             Err(_) => return,
                         }
                     }
+                    let status = if head.starts_with(b"GET /worse") { "400 Bad Request" } else { "200 OK" };
                     let answer = format!(
-                        "HTTP/1.1 200 OK\r\nAlt-Svc: h3=\":{port}\"; ma=60\r\nCache-Control: no-store\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntcp"
+                        "HTTP/1.1 {status}\r\nAlt-Svc: h3=\":{port}\"; ma=60\r\nCache-Control: no-store\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntcp"
                     );
                     let _ = c.write_all(answer.as_bytes()).await;
                     let _ = c.shutdown().await;
@@ -604,6 +614,9 @@ mod tests {
                                     s.send_data("quic".into()).await.unwrap();
                                     s.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
                                     return;
+                                }
+                                "/bad" | "/worse" => {
+                                    s.send_response(answer(400).body(()).unwrap()).await.unwrap();
                                 }
                                 "/refused" => {
                                     s.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
@@ -670,6 +683,14 @@ mod tests {
         // What the server didn't look at goes over TCP.
         assert_eq!(text(&net, to(port, "/refused")).await.unwrap(), "tcp");
         assert_eq!(text(&net, to(port, "/")).await.unwrap(), "quic");
+        // A request that is bad either way says nothing about HTTP/3.
+        assert_eq!(net.fetch(to(port, "/worse"), &|_, _| {}).await.unwrap().status, 400);
+        assert_eq!(text(&net, to(port, "/")).await.unwrap(), "quic");
+        // One that is only bad this way does: some servers offer what they can't do.
+        assert_eq!(text(&net, to(port, "/bad")).await.unwrap(), "tcp");
+        assert_eq!(text(&net, to(port, "/")).await.unwrap(), "tcp");
+        let net = client();
+        moves_over(&net, port).await;
         net.set_policy(crate::Policy { no_http3: true, ..Default::default() });
         assert_eq!(text(&net, to(port, "/")).await.unwrap(), "tcp");
     }

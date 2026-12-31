@@ -5100,8 +5100,8 @@
     get self() { return this; }
     get frames() { return this; }
     get length() { return 0; }
-    get parent() { return remote(this).el ? global : this; } // (A tab's is itself.)
-    get top() { return remote(this).el ? global.top : isTab(remote(this)) ? this : topWindow; }
+    get parent() { return remote(this).el ? global : above[above.indexOf(this) + 1 || above.length] || this; } // (A tab's is itself.)
+    get top() { return remote(this).el ? global.top : isTab(remote(this)) ? this : above.at(-1); }
     get opener() { return remote(this).kind === 'window' ? global : null; }
     get location() { return new RemoteLocation(this); }
     set location(url) { tell(remote(this), 'go', O.resolve(String(url))); }
@@ -5171,12 +5171,14 @@
     Object.defineProperty(global, name, { get, set, enumerable: true, configurable: true });
   }
   replaceable('opener', () => openerWindow);
-  let framed = false;
-  const parentWindow = new RemoteWindow('parent');
-  const topWindow = new RemoteWindow('top');
-  global.__oxide_setFramed = (f) => { framed = !!f; };
-  replaceable('parent', () => O.parentWindow() || (framed ? parentWindow : global));
-  Object.defineProperty(global, 'top', { get() { const p = O.parentWindow(); return p ? p.top : framed ? topWindow : global; }, configurable: true });
+  // The windows this one is within, the nearest first. Each is one object, whatever it is
+  // reached by: scripts go from `parent` to `parent` until they are at `top`.
+  let above = [];
+  global.__oxide_setFramed = (depth) => {
+    above = Array.from({ length: depth }, (_, i) => new RemoteWindow(i === 0 ? 'parent' : i === depth - 1 ? 'top' : 'above', null, i + 1));
+  };
+  replaceable('parent', () => O.parentWindow() || above[0] || global);
+  Object.defineProperty(global, 'top', { get() { const p = O.parentWindow(); return p ? p.top : above.at(-1) || global; }, configurable: true });
   const iframes = () => O.elementsNamed('iframe', 0);
   realm.elementOf = (w) => wrap(iframes().find((id) => O.frameWindow(id) === w) ?? -1);
   Object.defineProperty(global, 'frameElement', { get() { const p = O.parentWindow(); return p ? windowRealm(p).elementOf(global) : null; }, configurable: true });
@@ -5233,7 +5235,7 @@
     let v = null;
     try { v = JSON.parse(data); } catch (_) {}
     const src = kind === 'child' ? contentWindowOf(wrap(which)) : kind === 'window' ? tabs.get(which) || null
-      : kind === 'opener' ? openerWindow : framed ? global.parent : global;
+      : kind === 'opener' ? openerWindow : above.length ? global.parent : global;
     dispatch(global, trusted(new MessageEvent('message', { data: v, origin, source: src })));
   };
   for (const [name, i] of [['scrollX', 0], ['scrollY', 1], ['pageXOffset', 0], ['pageYOffset', 1]]) {

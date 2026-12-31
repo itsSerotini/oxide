@@ -411,7 +411,7 @@ pub fn spawn(
         principal: page.principal.named_by().cloned(),
         base: page.loaded_from.clone(),
         no_scripts: page.no_scripts,
-        framed: crate::frames::is_frame(tab),
+        depth: page.depth,
         opened,
         state,
         local_storage: storage_key.as_ref().filter(|_| !wants.no_data).map(|k| storage.items(k)),
@@ -1674,6 +1674,7 @@ impl Broker {
         let snapshot = Arc::new(Page {
             url: url.clone(),
             principal: p.principal.clone(),
+            depth: p.depth,
             no_scripts: p.no_scripts,
             no_downloads: p.no_downloads,
             asker: p.asker.clone(),

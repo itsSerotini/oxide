@@ -207,8 +207,8 @@ pub struct PageInit {
     pub principal: Option<Url>,
     pub base: Url,
     pub no_scripts: bool,
-    /// The page is shown in an `<iframe>` (`window.parent` is another window).
-    pub framed: bool,
+    /// How many `<iframe>`s deep the page is shown (0: it is a tab's own).
+    pub depth: u8,
     /// Another page opened the tab, and calls it this.
     pub opened: Option<String>,
     /// `history.state` of the entry it is loaded into, which its own origin once set there.
