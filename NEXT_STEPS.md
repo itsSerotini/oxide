@@ -246,7 +246,7 @@ Done on 2026-12-31: [docs/history.md](docs/history.md), HANDOFF §6z. Of 50 know
 | 30-i | ✅ Real `navigator.userAgent` version (part of 29-A) |
 | 30-j | Try on a slow computer (28-G, again in 41) |
 
-**Where it stands** (HANDOFF §6aa). Done: 30-a, 30-g, 30-i. Partly: 30-1 (styles are smaller and large pages lay out about 10% faster; layout's own structures are left, and Phase 28 wasn't measured beside it) and 30-2 (late scripts no longer hold up a page and silent connections are asked again, but UOL and Terra still take 2.5 to 5 s longer than Edge). Not begun: 30-3, 30-b, 30-c, 30-d, 30-e, 30-f, 30-h, 30-j.
+**Where it stands** (HANDOFF §6aa). Done: 30-a, 30-g, 30-i. Partly: 30-1 (styles are smaller and large pages lay out about 10% faster; layout's own structures are left, and Phase 28 wasn't measured beside it) and 30-2 (late scripts no longer hold up a page and silent connections are asked again, but "within 2 s of Edge" is not shown: see the figures there). Not begun: 30-3, 30-b, 30-c, 30-d, 30-e, 30-f, 30-h, 30-j.
 
 To decide: whether to check out `5832490` once more to measure Phase 28 (30-1); what Oxide calls itself (30-h); whether window places may go into the profile's database (30-c).
 
