@@ -2251,7 +2251,7 @@ It is still slower than before, more so on the bench pages, where measuring text
 
 - A group is dragged as a whole (`Dragged`, `move_group`, `move_group_to_workspace`), never into another group or the pinned tabs.
 - By menu ("Move to New Window", "Move to Other Window": the one used last) or by letting go outside the window: over another window of the profile they go there, else into a new one (`under_pointer`: `WindowFromPoint`).
-- The tabs are written as the session of a window that doesn't run (`park`), and the other window gets the word `tabs` with its number. It reads and deletes them in the transaction that takes the word; only then they are closed here. Not taken in 1 s: the rows go and the tabs stay. A new window starts with that number.
+- The tabs are written as the session of a window that doesn't run (`park`), and the other window gets the word `tabs` with its number. It reads and deletes them in the transaction that takes the word; only then they are closed here. Not taken in 1 s: the rows go and the tabs stay. A new window starts with that number; its row is left alone for a minute until it has begun, and goes if it cannot be started.
 - Pages load again there: what was typed into them is lost. Pinned tabs and a window's only tab stay. Private windows neither send nor receive (they have no profile).
 - **Not tried by hand:** dragging between two real windows and two screens.
 

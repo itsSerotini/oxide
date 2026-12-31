@@ -320,6 +320,15 @@ impl Browser {
         self.settle(None);
     }
 
+    /// Takes away tabs that went to another window: they are not closed, and don't come back.
+    pub fn moved_away(&mut self, tabs: &[TabId]) {
+        let at = self.workspace().tabs.iter().position(|t| tabs.contains(&t.id)).unwrap_or(0);
+        let near = (self.active_workspace, at);
+        // (All at once: one at a time, the next of them would come to the front and load.)
+        self.workspace_mut().tabs.retain(|t| !tabs.contains(&t.id));
+        self.settle(Some(near));
+    }
+
     // ---- workspaces ---------------------------------------------------------------------
 
     /// Adds a workspace after the others, which has no tabs yet. Returns which one it is.

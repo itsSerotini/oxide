@@ -173,13 +173,6 @@ impl Browser {
         self.activate(first);
     }
 
-    /// Takes away tabs that went to another window: they are not closed, and don't come back.
-    pub fn moved_away(&mut self, tabs: &[TabId]) {
-        for &id in tabs {
-            self.close_tab_any(id);
-        }
-    }
-
     /// Forgets the tabs of all workspaces, and what was to be loaded for them. The pinned
     /// ones stay, and load once they are shown.
     pub fn forget_tabs(&mut self) {

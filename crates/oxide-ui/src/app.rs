@@ -134,7 +134,8 @@ fn under_pointer() -> Option<(u32, i32, i32)> {
     None
 }
 
-fn open_window(which: Another) {
+/// False if it couldn't be started.
+fn open_window(which: Another) -> bool {
     let run = || {
         let mut c = std::process::Command::new(std::env::current_exe()?);
         let name = match which {
@@ -157,9 +158,7 @@ fn open_window(which: Another) {
         }
         c.spawn().map(drop)
     };
-    if let Err(e) = run() {
-        tracing::warn!(error = %e, "couldn't open another window");
-    }
+    run().inspect_err(|e| tracing::warn!(error = %e, "couldn't open another window")).is_ok()
 }
 
 struct WindowState {
@@ -522,7 +521,9 @@ impl App {
             w.go_on_clearing();
         }
         // The other windows of last time.
-        more.into_iter().for_each(|id| open_window(Another::Again(id)));
+        more.into_iter().for_each(|id| {
+            let _ = open_window(Another::Again(id));
+        });
         Ok(())
     }
 }
@@ -1327,6 +1328,9 @@ impl WindowState {
             }
             None => return false,
         };
+        // (Tabs that were sent come first: after "close" there is nobody to keep them.)
+        let mut words = words;
+        words.sort_by_key(|w| !matches!(w, Word::Tabs(_)));
         for word in &words {
             match word {
                 Word::Open(url) => {
@@ -1353,6 +1357,8 @@ impl WindowState {
                 Word::ClearedSite(site) => self.loader.site_was_cleared(site),
                 Word::Tabs(session) => {
                     self.shell.browser.take_in((**session).clone());
+                    // (They are nowhere else by now.)
+                    self.persist(true);
                     if self.capture.is_none() {
                         if self.window.is_minimized() == Some(true) {
                             self.window.set_minimized(false);
@@ -1716,8 +1722,11 @@ impl WindowState {
             }
             let place = at.map(|(x, y)| Place { x: x - 100, y: y - 20, w: size.width as i32, h: size.height as i32, maximized: false });
             let id = profile.new_window_with(&session, place)?;
-            open_window(Another::Again(id));
-            Ok(true)
+            let started = open_window(Another::Again(id));
+            if !started {
+                profile.unpark(id)?;
+            }
+            Ok(started)
         })();
         match moved {
             Ok(true) => {
@@ -2242,8 +2251,12 @@ impl WindowState {
                 }
             }
             WindowAction::FillPassword => drop(self.open_passwords()),
-            WindowAction::New => open_window(Another::New),
-            WindowAction::NewPrivate => open_window(Another::Private),
+            WindowAction::New => {
+                let _ = open_window(Another::New);
+            }
+            WindowAction::NewPrivate => {
+                let _ = open_window(Another::Private);
+            }
             WindowAction::CloseAll => self.close_all(event_loop, false, Duration::ZERO),
             WindowAction::ToggleFullscreen => {
                 let fs = self.shell.zen.then_some(Fullscreen::Borderless(None));

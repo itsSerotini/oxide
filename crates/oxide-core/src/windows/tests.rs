@@ -551,7 +551,7 @@ fn tabs_go_to_another_window_only_once_it_has_them() {
     let rows = |p: &Profile| p.conn.query_row("SELECT COUNT(*) FROM windows", [], |r| r.get::<_, i64>(0)).unwrap();
     let sent = session("sent");
     let to = b.me().unwrap();
-    assert_eq!(a.window_of(std::process::id()).unwrap().is_some(), true);
+    assert!(a.window_of(std::process::id()).unwrap().is_some());
     assert_eq!(a.window_of(1).unwrap(), None);
     assert!(a.other_window().unwrap().is_some());
 

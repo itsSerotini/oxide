@@ -154,7 +154,12 @@ struct Row {
     used: i64,
     closed: Option<i64>,
     live: bool,
+    /// Written down a moment ago for tabs that move, and not yet begun by any process.
+    parked: bool,
 }
+
+/// How long a window written down for tabs is left alone until it has begun.
+const PARKED: i64 = 60_000;
 
 /// An address from another program, if it is one that a browser is given: of the web, and
 /// nothing of Oxide's own.
@@ -228,7 +233,7 @@ struct Plan {
 
 fn plan(rows: &[Row], restore: bool, now: i64) -> Plan {
     let any_live = rows.iter().any(|r| r.live);
-    let mut dead: Vec<Row> = rows.iter().filter(|r| !r.live).copied().collect();
+    let mut dead: Vec<Row> = rows.iter().filter(|r| !r.live && !r.parked).copied().collect();
     dead.sort_by_key(|r| std::cmp::Reverse((r.used, r.saved, r.id)));
     let end = dead.iter().map(|r| r.closed.unwrap_or(r.saved)).max().unwrap_or(0);
     let mut plan = Plan::default();
@@ -252,8 +257,10 @@ fn plan(rows: &[Row], restore: bool, now: i64) -> Plan {
 }
 
 fn rows(tx: &Transaction, dir: &Path, me: Option<i64>) -> Result<Vec<Row>, ProfileError> {
-    let mut stmt = tx.prepare("SELECT id, saved, used, closed FROM windows")?;
-    let all = stmt.query_map([], |r| Ok(Row { id: r.get(0)?, saved: r.get(1)?, used: r.get(2)?, closed: r.get(3)?, live: false }))?;
+    let mut stmt = tx.prepare("SELECT id, saved, used, closed, pid IS NULL AND used = 0 AND saved >= ?1 FROM windows")?;
+    let all = stmt.query_map([now_ms() - PARKED], |r| {
+        Ok(Row { id: r.get(0)?, saved: r.get(1)?, used: r.get(2)?, closed: r.get(3)?, live: false, parked: r.get(4)? })
+    })?;
     let mut all = all.collect::<Result<Vec<_>, _>>()?;
     all.iter_mut().for_each(|r| r.live = is_live(dir, me, r.id));
     Ok(all)
@@ -431,13 +438,17 @@ impl Profile {
     }
 
     /// Writes `session` down as that of a window which doesn't run yet, at `place`.
-    fn park(&mut self, session: &Session, place: Option<Place>) -> Result<i64, ProfileError> {
+    fn park(&mut self, session: &Session, place: Option<Place>) -> Result<(i64, Held), ProfileError> {
+        let dir = self.dir.clone();
         let tx = self.writing()?;
         tx.execute("INSERT INTO windows (saved, place) VALUES (?1, ?2)", params![now_ms(), place.map(|p| p.text())])?;
         let id = tx.last_insert_rowid();
         crate::profile::write_session(&tx, id, session)?;
+        // (Held before anyone can see it, it isn't a window that is gone, which another start
+        // could bring back or forget.)
+        let held = hold(&dir, id)?;
         tx.commit()?;
-        Ok(id)
+        Ok((id, held))
     }
 
     /// The window of this profile that runs in the process `pid`, and is not this one.
@@ -464,41 +475,49 @@ impl Profile {
 
     /// Gives tabs to the window `to`. True only if it has taken them: else they stay here.
     pub fn hand_tabs(&mut self, to: i64, session: &Session) -> Result<bool, ProfileError> {
-        self.hand_tabs_within(to, session, ANSWER)
+        // (The window stands still for as long.)
+        self.hand_tabs_within(to, session, Duration::from_secs(1))
     }
 
     pub(crate) fn hand_tabs_within(&mut self, to: i64, session: &Session, wait: Duration) -> Result<bool, ProfileError> {
-        let parcel = self.park(session, None)?;
-        // (Held, it isn't a window that is gone, which another start could bring back or forget.)
-        let _held = hold(&self.dir, parcel)?;
+        let (parcel, _held) = self.park(session, None)?;
+        let taken = self.offer(to, parcel, wait);
+        if !matches!(taken, Ok(true)) {
+            self.unpark(parcel)?;
+        }
+        taken
+    }
+
+    /// Says that `parcel` is there for `to`, and waits for it to be taken. Unless this says
+    /// so, it can't be any more.
+    fn offer(&mut self, to: i64, parcel: i64, wait: Duration) -> Result<bool, ProfileError> {
         let pid: Option<u32> = self.conn.query_row("SELECT pid FROM windows WHERE id = ?1", [to], |r| r.get(0)).unwrap_or(None);
         nudge::let_come_forward(pid);
         let id = self.say(to, &Word::Take(parcel))?;
         let until = Instant::now() + wait;
         loop {
-            let waits: bool = self.conn.query_row("SELECT EXISTS (SELECT 1 FROM inbox WHERE id = ?1)", [id], |r| r.get(0))?;
-            if !waits {
-                return Ok(true);
-            }
-            if Instant::now() >= until {
+            let waits = self.conn.query_row("SELECT EXISTS (SELECT 1 FROM inbox WHERE id = ?1)", [id], |r| r.get::<_, bool>(0));
+            if !matches!(waits, Ok(true)) || Instant::now() >= until {
                 // Whoever deletes it has it: this one now, or that window a moment ago.
-                if self.conn.execute("DELETE FROM inbox WHERE id = ?1", [id])? == 0 {
-                    return Ok(true);
-                }
-                let dir = self.dir.clone();
-                let tx = self.writing()?;
-                forget(&tx, &dir, parcel)?;
-                tx.commit()?;
-                return Ok(false);
+                return Ok(self.conn.execute("DELETE FROM inbox WHERE id = ?1", [id])? == 0);
             }
             std::thread::sleep(Duration::from_millis(15));
         }
     }
 
+    /// Takes back tabs that were written down and are not wanted there.
+    pub fn unpark(&mut self, parcel: i64) -> Result<(), ProfileError> {
+        let dir = self.dir.clone();
+        let tx = self.writing()?;
+        forget(&tx, &dir, parcel)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Writes down the window that is to have these tabs; whoever starts it with this number
     /// has them.
     pub fn new_window_with(&mut self, session: &Session, place: Option<Place>) -> Result<i64, ProfileError> {
-        self.park(session, place)
+        Ok(self.park(session, place)?.0)
     }
 
     /// Has another window do something with one of its downloads. If that window doesn't run,
