@@ -487,7 +487,7 @@ impl<'a> Builder<'a> {
     }
 
     fn replaced(&self, n: NodeId, style: &ComputedStyle) -> Option<Replaced> {
-        let e = self.doc.element(n)?;
+        let e = self.doc.element(n).filter(|e| &*e.name != "object" || !self.is_fallback(n))?;
         let px = |l: oxide_css::values::LengthPercentageAuto| l.lp().filter(|l| l.percent == 0.0).map(|l| l.px);
         let sane = |v: &f32| v.is_finite();
         let attr_px = |a: &str| e.attr(a).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()).filter(sane);
@@ -843,12 +843,24 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Whether an `<object>` shows what is in it: it has nothing to show itself, or there is
+    /// something for browsers that can't.
+    fn is_fallback(&self, n: NodeId) -> bool {
+        let shows = |c: NodeId| match &self.doc.node(c).data {
+            NodeData::Text(t) => !t.trim().is_empty(),
+            NodeData::Element(e) => &*e.name != "param",
+            _ => false,
+        };
+        self.doc.element(n).is_some_and(|e| e.attr("data").is_none()) || self.doc.children(n).any(shows)
+    }
+
     fn is_replaced(&self, n: NodeId) -> bool {
         self.doc.element(n).is_some_and(|e| {
             matches!(
                 &*e.name,
                 "img" | "svg" | "video" | "canvas" | "iframe" | "embed" | "object" | "input" | "textarea" | "select" | "progress" | "meter"
             ) && form::list_rows(self.doc, n).is_none()
+                && !(&*e.name == "object" && self.is_fallback(n))
         })
     }
 

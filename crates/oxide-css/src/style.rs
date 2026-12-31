@@ -3800,6 +3800,8 @@ fn declare<'a>(
             } else {
                 std::borrow::Cow::Borrowed(&d.value)
             };
+            // What comes out of a `var()` can turn out to be nothing for this property.
+            let filled = matches!(value, std::borrow::Cow::Owned(_));
             let lctx = LengthContext { font_size: s.font_size, ..units };
             let wide = keyword(&value).filter(|k| matches!(k.as_str(), "inherit" | "initial" | "unset" | "revert" | "revert-layer"));
             let dname = unprefix(&d.name);
@@ -3854,7 +3856,9 @@ fn declare<'a>(
                     }
                     _ => {
                         let lctx = if name == "font-size" { lctx } else { LengthContext { font_size: s.font_size, ..units } };
-                        apply(name, v, s, parent, &lctx);
+                        if !apply(name, v, s, parent, &lctx) && filled {
+                            copy_longhand(name, s, if is_inherited(name) { parent } else { initial });
+                        }
                     }
                 }
             };
@@ -3867,7 +3871,9 @@ fn declare<'a>(
                 }
                 continue;
             }
-            match expand(dname, &value, wide.as_deref()) {
+            let list = expand(dname, &value, wide.as_deref());
+            let list = list.or_else(|| if filled { expand(dname, &ident_cv("unset"), Some("unset")) } else { None });
+            match list {
                 Some(list) => {
                     if let Some(w) = &mut work {
                         **w = w.saturating_sub(list.len());
@@ -4929,6 +4935,17 @@ mod tests {
             "nothing outside is seen"
         );
         assert_eq!((p.max_width, p.min_width), (px(7.0), px(6.0)));
+    }
+
+    #[test]
+    fn what_a_variable_makes_invalid_is_unset() {
+        // The tabs of web.dev, whose variables name others without `var()`.
+        let (d, s) = styles(
+            "<div style='color:rgb(1,1,1)'><p id=a>x</p></div>",
+            "p { color: red; width: 5px; margin: 3px; --n: --other } #a { color: var(--n); width: var(--n); margin: var(--n) }",
+        );
+        let a = by_id(&d, &s, "a");
+        assert_eq!((a.color, a.width, a.margin.top), (Rgba::rgb(0x010101), LPA::Auto, LPA::Lp(LP::ZERO)));
     }
 
     #[test]

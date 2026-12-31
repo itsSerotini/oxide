@@ -4157,6 +4157,14 @@ mod tests {
     }
 
     #[test]
+    fn objects_without_data_show_what_is_in_them() {
+        // The links in Reddit's posts.
+        let d = lay("<!doctype html><p>aa <object role=none><a href=x>bb</a></object> cc <object data=x></object>", RESET, 400.0);
+        let at = |s: &str| texts(&d).iter().find(|t| t.0.trim() == s).unwrap().1;
+        assert_eq!([at("aa"), at("bb"), at("cc")], [0.0, 15.0, 25.0]);
+    }
+
+    #[test]
     fn row_groups_have_a_background() {
         let r = by_red(&lay(
             "<!doctype html><table><thead style='background:#010000'><tr><td>aa<tbody><tr style='background:#020000'><td>aa</table>",
