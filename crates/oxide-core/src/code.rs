@@ -57,9 +57,14 @@ fn name(top: &Url, text: &str, module: bool) -> String {
 }
 
 /// The code in what was kept, if that is as it was.
-fn open(kept: Vec<u8>) -> Option<Blob> {
+fn open(mut kept: Vec<u8>) -> Option<Blob> {
     let (sum, code) = kept.split_at_checked(SUM)?;
-    (sha256(&[code]) == sum).then(|| Blob(code.to_vec()))
+    if sha256(&[code]) != sum {
+        return None;
+    }
+    // (In place: there is no second copy of it.)
+    kept.drain(..SUM);
+    Some(Blob(kept))
 }
 
 fn seal(code: &[u8]) -> Vec<u8> {
