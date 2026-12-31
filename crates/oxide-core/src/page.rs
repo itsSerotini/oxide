@@ -540,6 +540,19 @@ pub async fn load_page(
 /// Like [`load_page`]; `post` sends the document request as a POST form submission,
 /// `asked_by` is the site whose page asks for it ([`Page::site`]; `None`: the user), and
 /// `frame` loads it in one.
+fn follow_links(net: &NetClient, head: &oxide_net::Response, media: &MediaContext, hinted: &mut crate::ahead::Hints) {
+    let url = &head.url;
+    let found: Vec<_> =
+        head.headers.get_all("link").iter().filter_map(|v| v.to_str().ok()).flat_map(|h| hinted.of_header(h, url, media)).collect();
+    if found.is_empty() {
+        return;
+    }
+    let principal = Principal::of(url);
+    let said = head.headers.get("referrer-policy").and_then(|v| v.to_str().ok()).and_then(Referrer::parse);
+    let asker = Asker { top: url.clone(), site: principal.site(), document: url.clone(), referrer: said.unwrap_or_default() };
+    crate::ahead::follow(net, found, principal.url(), &asker);
+}
+
 pub async fn load_page_with(
     net: &NetClient,
     url: Url,
@@ -552,6 +565,7 @@ pub async fn load_page_with(
     let start = Instant::now();
     let mut stats = PageStats::default();
 
+    let hinted = parking_lot::Mutex::new(crate::ahead::Hints::default());
     // 1. Document (0–60% of the bar).
     let p = progress.clone();
     let resp = if let Some(f) = frame.as_ref().filter(|_| url.scheme() == "about") {
@@ -581,7 +595,16 @@ pub async fn load_page_with(
             };
             p(0.05 + 0.55 * f.min(1.0));
         };
-        match net.fetch_or_open(req, &got, &crate::downloads::is_file).await? {
+        // What the answer's `Link` header names is asked for at once, while the body is still
+        // on its way. (Only of the window's own pages: a frame's asker isn't known yet.)
+        let early = frame.is_none();
+        let head = |head: &oxide_net::Response| {
+            if early && head.status.is_success() && head.is_html() {
+                follow_links(net, head, &media, &mut hinted.lock());
+            }
+            crate::downloads::is_file(head)
+        };
+        match net.fetch_or_open(req, &got, &head).await? {
             oxide_net::Fetched::Page(r) => r,
             oxide_net::Fetched::File(d) => return Err(PageError::File(crate::downloads::Handoff::new(d, asked))),
         }
@@ -651,7 +674,8 @@ pub async fn load_page_with(
     progress(0.7);
     let t = Instant::now();
     let base = sheets::base_url(&document, &loaded_from);
-    crate::ahead::follow(net, crate::ahead::hints(&document, &base, &media), principal.url(), &asker);
+    let more = hinted.into_inner().of_document(&document, &base, &media);
+    crate::ahead::follow(net, more, principal.url(), &asker);
     // Scripts are fetched beside them, and run later on the tab's script thread.
     let found = if sandbox.no_scripts { Vec::new() } else { collect_scripts(&document, &base) };
     let (mut scripts, needed, mut arriving) = fetch_scripts(net.clone(), found, principal.url().clone(), asker.clone());

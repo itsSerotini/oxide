@@ -2261,6 +2261,11 @@ It is still slower than before, more so on the bench pages, where measuring text
 - The design's first step, the document's nodes in shared pieces, was built and measured: with pieces of 64 or of 256 nodes, styling the large bench page is **21% slower** (small page 2%), and layout up to 22% with 64. The plan's limit was 1%, so it was taken out again: it would cost every page more than it saves on a change.
 - What could be tried instead: patches built from a list of changed nodes, the arena staying as it is. That list is what the design was to avoid, as one forgotten write makes a wrong picture.
 
+### Early hints (28-C)
+
+- A page's own `Link` header (`preload`, `modulepreload`, `preconnect`, `dns-prefetch`) is followed as soon as the headers are there, before the body (`ahead.rs`, `of_header`), with the document's `<link>`s to the same limits together. Not for frames.
+- **Not done:** `103 Early Hints`. Over HTTP/2 hyper gives them to nobody, and most servers send them that way; over HTTP/1.1 and HTTP/3 they could be read.
+
 ### A slow computer (30-j, a stand-in only)
 
 Two cores (`start /affinity 3`) beside all, this computer, medians in ms: a page's runtime 2.9 / 3.9, a page in its own process 18.5 / 22.0, a worker 22.0 / 24.5; a scrolled frame 0.25 / 0.28 to 0.32. Neither a slow processor nor a simple graphics card: the row goes on to 41-e.
