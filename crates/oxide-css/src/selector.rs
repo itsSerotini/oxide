@@ -1102,7 +1102,12 @@ fn part_in(doc: &Document, el: NodeId, tree: Option<NodeId>) -> Option<(NodeId, 
     let mut names = words(doc.element(el)?.attr("part")?);
     let mut at = el;
     while !names.is_empty() {
-        let host = doc.shadow_host(doc.tree_root(at))?;
+        let root = doc.tree_root(at);
+        let host = doc.shadow_host(root)?;
+        // (A component's own styles know its parts by `:host::part()`.)
+        if at == el && tree == Some(root) {
+            return Some((host, names));
+        }
         if doc.tree_root(host) == tree.unwrap_or(Document::ROOT) {
             return Some((host, names));
         }

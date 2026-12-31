@@ -4936,7 +4936,7 @@ mod tests {
         let mut doc = oxide_html::parse("<!doctype html><x-card class=c></x-card><p part=label id=out>x</p>");
         let host = doc.find_element("x-card").unwrap();
         let root = doc.attach_shadow(host);
-        doc.set_inner_html(root, "<style>#l { color: rgb(1, 1, 1); width: 1px !important } x-in::part(deep) { width: 5px }</style><b id=l part='label big'>x</b><i id=n>x</i><x-in exportparts='deep: far'></x-in>");
+        doc.set_inner_html(root, "<style>#l { color: rgb(1, 1, 1); width: 1px !important } x-in::part(deep) { width: 5px } :host::part(label) { height: 3px } .c::part(label) { height: 4px }</style><b id=l part='label big'>x</b><i id=n>x</i><x-in exportparts='deep: far'></x-in>");
         let inner = doc.descendants(root).find(|n| doc.element(*n).is_some_and(|e| &*e.name == "x-in")).unwrap();
         let deep = doc.attach_shadow(inner);
         doc.set_inner_html(deep, "<b part=deep>x</b>");
@@ -4949,6 +4949,7 @@ mod tests {
         let label = of(root, "b");
         let s = styles.get(label).unwrap();
         assert_eq!((s.color, s.width), (Rgba::rgb(0x020202), LPA::Lp(LP::px(1.0))), "what is important inside stays");
+        assert_eq!(s.height, LPA::Lp(LP::px(3.0)), "a component knows its own parts by its host only");
         assert!(styles.before(label).is_some());
         assert_ne!(styles.get(of(root, "i")).unwrap().color, Rgba::rgb(0x020202));
         assert_ne!(styles.get(of(Document::ROOT, "p")).unwrap().color, Rgba::rgb(0x020202));

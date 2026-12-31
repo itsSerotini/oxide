@@ -149,9 +149,10 @@ pub(crate) struct Pick {
 }
 
 impl Pick {
-    /// Whether it is for ordinary text (one for signs, or for another script, isn't).
+    /// Whether the lines are as high as it says: the first font that is for blanks, going by
+    /// what the page says of it (fonts of signs have none, and count).
     pub fn is_for_text(&self) -> bool {
-        self.covers(' ')
+        self.ranges.is_empty() || self.ranges.iter().any(|r| (r.0..=r.1).contains(&32))
     }
 
     fn covers(&self, c: char) -> bool {
@@ -323,6 +324,13 @@ mod tests {
         cover.ascii = (0..128).filter(|c| cover.search(*c)).fold(0, |m, c| m | 1 << c);
         let (weight, style) = (Weight::NORMAL, Style::Normal);
         Pick { name: String::new(), weight, style, fake_bold: false, lines: None, ranges: [].into(), cover: Arc::new(cover) }
+    }
+
+    #[test]
+    fn fonts_of_signs_say_how_high_their_lines_are() {
+        let signs = pick('a', 'z');
+        assert!(signs.is_for_text() && !signs.covers(' '));
+        assert!(!Pick { ranges: [(0x400, 0x4ff)].into(), ..signs }.is_for_text());
     }
 
     #[test]
