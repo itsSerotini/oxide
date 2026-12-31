@@ -52,11 +52,12 @@ impl<'a> PageMeasurer<'a> {
                 r
             }
         };
-        font_style(f, role)
+        let features = f.features.as_ref().map_or(0, |f| self.text.features(f));
+        font_style(f, role, features)
     }
 }
 
-fn font_style(f: &FontSpec, role: FontRole) -> TextStyle {
+fn font_style(f: &FontSpec, role: FontRole, features: u16) -> TextStyle {
     TextStyle {
         size: f.size.max(1.0),
         line_height: f.line_height.max(1.0),
@@ -65,6 +66,7 @@ fn font_style(f: &FontSpec, role: FontRole) -> TextStyle {
         tracking: if f.size > 0.0 { f.letter_spacing / f.size } else { 0.0 },
         wrap: None,
         italic: f.italic,
+        features,
     }
 }
 
@@ -830,7 +832,8 @@ pub fn paint(
             PaintItem::Text { x, y, width, text, font, color: c, source, baseline, look, .. } => {
                 let key = Arc::as_ptr(&font.family) as usize;
                 let role = *roles.entry(key).or_insert_with(|| ui.text.resolve_family(&font.family));
-                let style = font_style(font, role);
+                let features = font.features.as_ref().map_or(0, |f| ui.text.features(f));
+                let style = font_style(font, role, features);
                 let (sx, sy) = to_screen(*x, *y);
                 // Parts of the run are marked under its text.
                 let mark = |ui: &mut Ui, chars: std::ops::Range<usize>, color: Color| {

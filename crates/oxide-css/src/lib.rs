@@ -17,6 +17,7 @@ pub mod counters;
 pub mod cssom;
 pub mod dependence;
 pub mod easing;
+pub mod features;
 pub mod grid;
 pub mod look;
 pub mod media;

@@ -77,6 +77,8 @@ impl Subject {
             Subject::Attr(a.name.clone())
         } else if let Some(tag) = &c.tag {
             Subject::Tag(tag.clone())
+        } else if c.pseudos.iter().any(|p| matches!(p, Pseudo::Part(_))) {
+            Subject::Attr("part".into())
         } else {
             Subject::Any
         }
@@ -176,7 +178,7 @@ impl Features {
                 && let Some(how) = i.checked_sub(1).map(|j| s.combinators[j])
             {
                 reach = reach.max(match how {
-                    Combinator::Descendant | Combinator::Child => Reach::Inside,
+                    Combinator::Descendant | Combinator::Child | Combinator::Part => Reach::Inside,
                     Combinator::NextSibling | Combinator::SubsequentSibling => Reach::Siblings,
                     Combinator::Slotted => Reach::Anywhere,
                 });
@@ -268,6 +270,7 @@ impl Features {
                     self.note(Key::Tree, reach, subject, Some(has));
                     l.iter().for_each(|s| self.add(s, reach, subject, Some(has)));
                 }
+                Pseudo::Part(_) => attrs(&["exportparts"], Reach::Inside),
                 // These never change for an element that stays where it is.
                 Pseudo::Root | Pseudo::Host(None) | Pseudo::Anchor | Pseudo::Scope | Pseudo::Nest | Pseudo::Never => {}
             }
@@ -903,6 +906,11 @@ fn old_doc_or<'a>(new: &'a Document, old: &'a Document, n: NodeId) -> &'a Docume
     if n.index() < old.len() { old } else { new }
 }
 
+/// Whether `n` can be styled by rules of the trees around its own.
+fn is_part(doc: &Document, n: NodeId) -> bool {
+    doc.element(n).is_some_and(|e| e.attr("part").is_some())
+}
+
 /// A shadow tree's sheets style what is in it, its host, and what is slotted into it.
 fn mark_shadow_sheet_changes(m: &mut Marker<'_>, old: &ShadowSheets, new: &ShadowSheets) {
     if same_shadow_sheets(old, new) {
@@ -917,6 +925,8 @@ fn mark_shadow_sheet_changes(m: &mut Marker<'_>, old: &ShadowSheets, new: &Shado
         }
         let Some(host) = doc.shadow_host(*root) else { continue };
         let mut all: Vec<NodeId> = std::iter::once(host).chain(doc.children(host)).chain(doc.descendants(*root)).collect();
+        // (And what the hosts in it show of theirs.)
+        m.inside(*root, |n| all.extend(is_part(doc, n).then_some(n)));
         // (And into the slots that are given to it.)
         let mut given: Vec<NodeId> = doc.children(host).collect();
         while let Some(n) = given.pop() {
@@ -942,8 +952,11 @@ fn mark_matches(m: &mut Marker<'_>, sheets: &[&Stylesheet], doc: &Document, ctx:
     if indexes.iter().all(|i| i.count == 0) {
         return;
     }
-    // (These sheets don't reach into shadow trees.)
-    let all: Vec<NodeId> = doc.descendants(Document::ROOT).collect();
+    // (These sheets reach only parts in shadow trees.)
+    let mut all: Vec<NodeId> = doc.descendants(Document::ROOT).collect();
+    for root in doc.shadow_hosts().filter_map(|h| doc.shadow_root(h)) {
+        all.extend(doc.descendants(root).filter(|n| is_part(doc, *n)));
+    }
     let hit = |n: &NodeId| {
         let mut found = SmallVec::new();
         indexes.iter().any(|i| {
@@ -981,6 +994,7 @@ fn inherited_differs(a: &ComputedStyle, b: &ComputedStyle) -> bool {
         || a.wrap_anywhere != b.wrap_anywhere
         || a.text_balance != b.text_balance
         || a.word_break_all != b.word_break_all
+        || a.letters != b.letters
         || a.letter_spacing != b.letter_spacing
         || a.word_spacing != b.word_spacing
         || a.list_style_type != b.list_style_type
@@ -1246,6 +1260,7 @@ mod tests {
                 12 => ("data-x", r.pick(&["1", "2"]).to_string()),
                 13 => ("dir", r.pick(&["rtl", "ltr"]).to_string()),
                 14 => (r.pick(&["cellpadding", "border", "width", "align"]), r.pick(&["3", "center"]).to_string()),
+                _ if r.below(2) == 0 => (r.pick(&["part", "part", "exportparts"]), r.pick(&["p", "q", "p q", "p, q", "p: q"]).to_string()),
                 _ => (r.pick(&["slot", "name"]), r.pick(&["s", "t"]).to_string()),
             })
             .collect()
@@ -1317,9 +1332,10 @@ mod tests {
         let mut s = String::new();
         for _ in 0..1 + r.below(6) {
             let selector = match r.below(6) {
-                0 if shadow => {
-                    r.pick(&[":host", ":host(.a)", ":host(:hover) .b", ":host .c", "::slotted(.a)", ".a::slotted(*)", "slot"]).to_string()
-                }
+                0 if shadow => r
+                    .pick(&[":host", ":host(.a)", ":host(:hover) .b", ":host .c", "::slotted(.a)", ".a::slotted(*)", "slot", "::part(p)"])
+                    .to_string(),
+                1 => selector(r, 0) + r.pick(&["::part(p)", "::part(q)", "::part(p q)", "::part(p):hover", "::part(q)::before"]),
                 _ => selector(r, 0) + r.pick(&["", "", "", "::before", "::after", "::backdrop"]),
             };
             let value = r.below(30);
@@ -1383,7 +1399,8 @@ mod tests {
                 }
             }
             6..8 => {
-                let name = r.pick(&["class", "id", "style", "disabled", "slot", "name", "lang", "cellpadding", "open"]);
+                let name =
+                    r.pick(&["class", "id", "style", "disabled", "slot", "name", "lang", "cellpadding", "open", "part", "exportparts"]);
                 doc.remove_attr(n, name);
             }
             8..11 => {

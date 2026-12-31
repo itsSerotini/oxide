@@ -17,6 +17,8 @@ pub enum Combinator {
     SubsequentSibling,
     /// `X::slotted(Y)`: from a slotted element (Y) to the slot it's assigned to (X).
     Slotted,
+    /// `X::part(y)`: from what is in a shadow tree to the host (X) that shows it as `y`.
+    Part,
 }
 
 impl Combinator {
@@ -112,6 +114,8 @@ pub enum Pseudo {
     InRange(bool),
     /// Oxide's own `:-oxide-list`: a `<select>` that is a list box.
     List,
+    /// The argument of `::part()`: names it has for the tree the rule is of.
+    Part(Vec<Atom>),
     /// Recognised but unsupported (`:visited`, `:autofill`…): never matches.
     Never,
 }
@@ -190,7 +194,7 @@ fn ancestor_bits(compounds: &[Compound], combinators: &[Combinator]) -> [u16; 4]
     for (c, how) in compounds.iter().skip(1).zip(combinators) {
         match how {
             // What is further out is around the slot, not the element.
-            Combinator::Slotted => break,
+            Combinator::Slotted | Combinator::Part => break,
             // A sibling; but what is around it is around the subject too.
             Combinator::NextSibling | Combinator::SubsequentSibling => continue,
             Combinator::Descendant | Combinator::Child => {}
@@ -228,7 +232,7 @@ impl Compound {
             let by = match p {
                 Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Has(l) => max_spec(l),
                 Pseudo::Host(Some(l)) | Pseudo::NthOf { of: l, .. } => max_spec(l).saturating_add(B),
-                Pseudo::Where(_) | Pseudo::Anchor | Pseudo::Nest => 0,
+                Pseudo::Where(_) | Pseudo::Anchor | Pseudo::Nest | Pseudo::Part(_) => 0,
                 _ => B,
             };
             // (Rules in rules can add up to a lot.)
@@ -359,7 +363,7 @@ impl Selector {
     /// Reckons again what follows from its parts.
     fn settle(&mut self) {
         self.specificity = self.compounds.iter().fold(0, |s, c| s.saturating_add(c.specificity()));
-        if self.pseudo_element.is_some() || self.combinators.contains(&Combinator::Slotted) {
+        if self.pseudo_element.is_some() || self.combinators.iter().any(|c| matches!(c, Combinator::Slotted | Combinator::Part)) {
             self.specificity = self.specificity.saturating_add(C);
         }
         self.ancestors = ancestor_bits(&self.compounds, &self.combinators);
@@ -603,9 +607,20 @@ fn parse_after(input: &[CV], anchor: Option<Compound>) -> Option<Selector> {
                         cur = arg.compounds[0].clone();
                         has_cur = true;
                     }
-                    CV::Function { name, .. }
-                        if double && pseudo_element.is_none() && matches!(name.to_ascii_lowercase().as_str(), "part" | "highlight") =>
-                    {
+                    CV::Function { name, args } if double && pseudo_element.is_none() && name.eq_ignore_ascii_case("part") => {
+                        // `X::part(y)`: like `::slotted()`, but on the way into a shadow tree.
+                        let words = args.iter().filter(|a| !a.is_ws());
+                        let names: Vec<Atom> = words.map(|a| a.ident().map(Atom::from)).collect::<Option<_>>()?;
+                        if names.is_empty() {
+                            return None;
+                        }
+                        has_cur = true;
+                        flush(&mut cur, &mut has_cur, &mut compounds, &mut combinators, &mut pending)?;
+                        pending = Some(Combinator::Part);
+                        cur = Compound { pseudos: vec![Pseudo::Part(names)], ..Default::default() };
+                        has_cur = true;
+                    }
+                    CV::Function { name, .. } if double && pseudo_element.is_none() && name.eq_ignore_ascii_case("highlight") => {
                         pseudo_element = Some(PseudoElement::Other);
                         has_cur = true;
                     }
@@ -1040,6 +1055,7 @@ impl Selector {
             Combinator::Child | Combinator::Descendant => match_parent(doc, from)
                 .or_else(|| (state.scope == Some(Document::ROOT) && doc.node(from).parent == state.scope).then_some(Document::ROOT)),
             Combinator::Slotted => doc.slots_of(from).find(|&s| state.tree.is_none_or(|root| doc.tree_root(s) == root)),
+            Combinator::Part => part_in(doc, from, state.tree).map(|p| p.0),
             Combinator::NextSibling | Combinator::SubsequentSibling => doc.prev_element_sibling(from),
         };
         let mut cur = step(el);
@@ -1047,7 +1063,7 @@ impl Selector {
             let r = self.match_from(idx + 1, doc, state, n);
             match (r, combinator) {
                 (Match::Yes, _) => return r,
-                (_, Combinator::Slotted) => return Match::TryAnyAncestor,
+                (_, Combinator::Slotted | Combinator::Part) => return Match::TryAnyAncestor,
                 (Match::Never, _) | (_, Combinator::NextSibling) => return r,
                 (_, Combinator::Child) => return Match::TryAnyAncestor,
                 (Match::TryAnyAncestor, Combinator::SubsequentSibling) => return r,
@@ -1061,6 +1077,26 @@ impl Selector {
     pub fn subject(&self) -> &Compound {
         &self.compounds[0]
     }
+}
+
+/// The names `el`, which is in a shadow tree, has as a part for the styles of `tree` (`None`:
+/// the document's), and the host there that shows it.
+fn part_in(doc: &Document, el: NodeId, tree: Option<NodeId>) -> Option<(NodeId, Vec<String>)> {
+    let words = |s: &str| s.split_ascii_whitespace().map(str::to_string).collect::<Vec<_>>();
+    let mut names = words(doc.element(el)?.attr("part")?);
+    let mut at = el;
+    while !names.is_empty() {
+        let host = doc.shadow_host(doc.tree_root(at))?;
+        if doc.tree_root(host) == tree.unwrap_or(Document::ROOT) {
+            return Some((host, names));
+        }
+        // `exportparts="inner, inner2: outer"`.
+        let shown = doc.element(host)?.attr("exportparts")?;
+        let pairs = shown.split(',').map(|p| p.split_once(':').map_or((p.trim(), p.trim()), |(a, b)| (a.trim(), b.trim())));
+        names = pairs.filter(|(a, _)| names.iter().any(|n| n == a)).map(|(_, b)| b.to_string()).collect();
+        at = host;
+    }
+    None
 }
 
 fn attr_matches(a: &AttrSelector, value: Option<&str>) -> bool {
@@ -1251,6 +1287,7 @@ fn pseudo_matches(p: &Pseudo, doc: &Document, state: &ElementState, el: NodeId) 
                 && doc.has_flag(el, flag::OUT_OF_RANGE) != *yes
         }
         Pseudo::List => form::list_rows(doc, el).is_some(),
+        Pseudo::Part(names) => part_in(doc, el, state.tree).is_some_and(|(_, has)| names.iter().all(|n| has.iter().any(|h| **h == **n))),
         Pseudo::Never => false,
     }
 }

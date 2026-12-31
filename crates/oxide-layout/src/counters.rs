@@ -236,7 +236,8 @@ mod tests {
 
     #[test]
     fn list_items_have_the_marks_a_page_makes_up() {
-        let css = "@counter-style steps { system: cyclic; symbols: '>' '>>'; suffix: ':' } ol { list-style: steps inside } ul { list-style-type: '- ' }";
+        let css =
+            "@counter-style steps { system: cyclic; symbols: '>' '>>'; suffix: ':' } ol { list-style: steps } ul { list-style-type: '- ' }";
         assert_eq!(written("<ol><li>a<li>b<li>c</ol>", css), [">:", ">>:", ">:"]);
     }
 

@@ -818,6 +818,21 @@ fn module_requests(r: &mut Runtime) -> Vec<String> {
 }
 
 #[test]
+fn modules_a_page_made_itself_are_there_at_once() {
+    let mut r = rt("<body></body>");
+    r.eval(
+        "window.log = []; const url = (s) => URL.createObjectURL(new Blob([s], { type: 'text/javascript' }));
+        const a = url('export const a = 1'), b = url(`import { a } from '${a}'; export default a + 1`);
+        import(b).then((m) => log.push(m.default), (e) => log.push(e));
+        import('blob:https://example.com/nothing').catch((e) => log.push(e.name));
+        const s = document.createElement('script'); s.type = 'module'; s.src = url('log.push(3)'); document.body.append(s); 0",
+    )
+    .unwrap();
+    assert!(module_requests(&mut r).is_empty());
+    assert_eq!(r.eval("log.sort().join()").unwrap(), "2,3,TypeError");
+}
+
+#[test]
 fn module_graph_loads_in_rounds_and_runs_in_order() {
     let mut r = rt("<body><script type=module id=m></script></body>");
     let m = find(&r, "m");

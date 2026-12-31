@@ -2,6 +2,7 @@
 
 use oxide_css::ComputedStyle;
 use oxide_css::values::Rgba;
+use oxide_html::form::Gauge;
 
 use super::Ctx;
 use crate::boxes::{LayoutBox, Picker};
@@ -12,6 +13,10 @@ use crate::{FontSpec, Rect};
 const ACCENT: Rgba = Rgba::rgb(0xD96B43);
 const WHITE: Rgba = Rgba::rgb(0xffffff);
 const GRAY: Rgba = Rgba::rgb(0x767676);
+
+const GREEN: Rgba = Rgba::rgb(0x107c10);
+const YELLOW: Rgba = Rgba::rgb(0xffb900);
+const RED: Rgba = Rgba::rgb(0xd83b01);
 
 /// The part of a slider that is moved.
 pub(super) const THUMB: f32 = 16.0;
@@ -30,6 +35,11 @@ pub(super) const SIGN: f32 = 20.0;
 /// The room beside the text of a control without a width.
 pub(super) fn around(picker: Option<Picker>) -> f32 {
     if picker == Some(Picker::Menu) { SIGN } else { 0.0 }
+}
+
+/// The size of a `<progress>` or `<meter>` that styles leave to it.
+pub(super) fn gauge_size(g: &Gauge, s: &ComputedStyle) -> (f32, f32) {
+    (s.font_size * if g.worse.is_some() { 5.0 } else { 10.0 }, s.font_size)
 }
 
 impl Ctx<'_, '_> {
@@ -99,6 +109,37 @@ impl Ctx<'_, '_> {
         inside.items.push(Item::Rect { rect: Rect::new(r.x, y, x - r.x + THUMB / 2.0, TRACK), color, radius: round });
         let thumb = Rect::new(x, r.y + (r.h - THUMB) / 2.0, THUMB, THUMB);
         inside.items.push(Item::Rect { rect: thumb, color, radius: [THUMB / 2.0; 4] });
+        frag.baseline = Some(r.bottom());
+    }
+
+    /// (Where nobody knows how far it is, a part in the middle: that others move it would
+    /// have the page painted all the time.)
+    pub(super) fn gauge(&mut self, s: &ComputedStyle, g: &Gauge, r: Rect, frag: &mut Fragment) {
+        let color = match g.worse {
+            Some(0) => GREEN,
+            Some(1) => YELLOW,
+            Some(_) => RED,
+            None => s.text_look.accent.map_or(ACCENT, |c| s.resolve_color(c)),
+        };
+        // A page that draws its own has a background, and this fills it.
+        let thick = if !s.appearance {
+            r.h
+        } else if g.worse.is_some() {
+            r.h / 2.0
+        } else {
+            TRACK.min(r.h)
+        };
+        let line = Rect::new(r.x, r.y + (r.h - thick) / 2.0, r.w, thick);
+        let radius = [if s.appearance { thick / 2.0 } else { 0.0 }; 4];
+        let (from, to) = g.place.map_or((0.3, 0.7), |p| (0.0, p));
+        let done = Rect::new(line.x + line.w * from, line.y, line.w * (to - from), thick);
+        let inside = frag.inside();
+        if s.appearance {
+            inside.items.push(Item::Rect { rect: line, color: Rgba { a: 90, ..GRAY }, radius });
+        }
+        if done.w > 0.0 {
+            inside.items.push(Item::Rect { rect: done, color, radius });
+        }
         frag.baseline = Some(r.bottom());
     }
 

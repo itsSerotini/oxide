@@ -516,7 +516,7 @@ impl Renderer {
         let shown = &self.docs[i].frames;
         self.rt.with_document(|doc| {
             let is = |n: NodeId, f: &dyn Fn(&oxide_html::ElementData) -> bool| doc.element(n).is_some_and(f);
-            let iframes = doc.descendants(oxide_html::Document::ROOT).filter(|&n| is(n, &|e| &*e.name == "iframe"));
+            let iframes = doc.descendants_and_shadows(oxide_html::Document::ROOT).filter(|&n| is(n, &|e| &*e.name == "iframe"));
             // Those the browser shows (see `FrameTree::sync`). Lazy ones hold nothing up.
             let shows = iframes.take(crate::frames::MAX_FRAMES_PER_PAGE);
             shows.filter(|&n| !is(n, &|e| e.attr("loading").is_some_and(|l| l.eq_ignore_ascii_case("lazy")))).any(|n| !shown.contains(&n))

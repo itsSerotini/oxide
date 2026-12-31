@@ -1070,6 +1070,7 @@ impl WindowState {
         s.page_scroll.retain(|t, _| !gone(t));
         s.page_scroll_x.retain(|t, _| !gone(t));
         s.page_width.retain(|t, _| !gone(t));
+        s.no_bar_x.retain(|t| !gone(t));
         s.scroll_glides.retain(|t| !gone(t));
         s.scroll_jumps.retain(|t| !gone(t));
         s.find.retain(|t| !gone(&t));

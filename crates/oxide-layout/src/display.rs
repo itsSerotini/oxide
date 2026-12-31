@@ -1279,9 +1279,11 @@ impl<'f> Flattener<'f> {
             if f.fixed { Some(SpaceKind::Fixed) } else { f.sticky.map(|inset| SpaceKind::Sticky { rect: r, within: at.reach, inset }) };
         let moving = moves.is_some();
         if let Some(kind) = moves {
-            let parent = f.cut_by.and_then(|n| self.shaped.get(&n).copied()).or(at.space);
             space =
-                Some(self.open(Space { node: f.node, kind, clip: r, round: [0.0; 4], max: (0.0, 0.0), scale: (1.0, 1.0), parent }, 0.0));
+                Some(self.open(
+                    Space { node: f.node, kind, clip: r, round: [0.0; 4], max: (0.0, 0.0), scale: (1.0, 1.0), parent: at.space },
+                    0.0,
+                ));
             if f.effect.is_some()
                 && let Some(e) = self.out.effects.last_mut()
             {
@@ -1639,9 +1641,12 @@ impl<'f> Flattener<'f> {
         beside
     }
 
-    fn paint_beside(&mut self, (f, at, chain): Deferred<'f>) -> Vec<Deferred<'f>> {
+    fn paint_beside(&mut self, (f, mut at, chain): Deferred<'f>) -> Vec<Deferred<'f>> {
         if self.full() {
             return Vec::new();
+        }
+        if let Some(&cut) = f.cut_by.and_then(|n| self.shaped.get(&n)) {
+            at.space = Some(cut);
         }
         let start = self.mark();
         // (A turned box paints what is in it while it is open.)

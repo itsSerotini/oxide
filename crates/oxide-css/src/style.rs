@@ -23,6 +23,7 @@ use smallvec::SmallVec;
 
 use crate::color::ColorScheme;
 use crate::container::{self, Around, Container, ContainerType, Sizes};
+use crate::features;
 use crate::look::{self, Look, TextLook};
 use crate::paint::Layers;
 use crate::parser::{
@@ -476,6 +477,7 @@ pub struct ComputedStyle {
     /// See [`crate::look`].
     pub look: Arc<Look>,
     pub text_look: Arc<TextLook>,
+    pub letters: Arc<features::Letters>,
     /// `appearance: auto`: a control may look as the browser wants it.
     pub appearance: bool,
     /// And does: the page says nothing of its background and borders.
@@ -708,6 +710,7 @@ impl ComputedStyle {
             composited: None,
             look: crate::look::usual(),
             text_look: crate::look::usual_text(),
+            letters: features::usual(),
             appearance: false,
             native: false,
             font_absolute: false,
@@ -855,6 +858,7 @@ impl ComputedStyle {
             inert: parent.inert,
             fill: parent.fill,
             text_look: parent.text_look.clone(),
+            letters: parent.letters.clone(),
             font_absolute: parent.font_absolute,
             cursor: parent.cursor,
             color: parent.color,
@@ -995,6 +999,12 @@ fn copy_look(name: &str, dst: &mut ComputedStyle, src: &ComputedStyle) -> Option
         "text-underline-offset" => copy!(text_look: underline_offset),
         "accent-color" => copy!(text_look: accent),
         "caret-color" => copy!(text_look: caret),
+        "font-feature-settings" => copy!(letters: settings),
+        "font-kerning" => copy!(letters: kerning),
+        "font-variant-caps" => copy!(letters: caps),
+        "font-variant-ligatures" => copy!(letters: ligatures),
+        "font-variant-numeric" => copy!(letters: numeric),
+        "font-variant-position" => copy!(letters: position),
         "text-decoration-style" => copy!(look: line_style),
         "text-decoration-thickness" => copy!(look: line_width),
         "clip-path" => copy!(look: clip_path),
@@ -1036,6 +1046,12 @@ fn is_inherited(name: &str) -> bool {
             | "font-size"
             | "font-weight"
             | "font-style"
+            | "font-feature-settings"
+            | "font-kerning"
+            | "font-variant-caps"
+            | "font-variant-ligatures"
+            | "font-variant-numeric"
+            | "font-variant-position"
             | "line-height"
             | "text-align"
             | "text-transform"
@@ -1203,6 +1219,7 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
         "mask" => &["mask-image", "mask-position", "mask-size", "mask-repeat"],
         "flex" => &["flex-grow", "flex-shrink", "flex-basis"],
         "font" => &["font-style", "font-weight", "font-size", "line-height", "font-family"],
+        "font-variant" => &["font-variant-ligatures", "font-variant-caps", "font-variant-numeric", "font-variant-position"],
         "place-items" => &["align-items", "justify-items"],
         "place-content" => &["align-content", "justify-content"],
         "margin-block" => &["margin-top", "margin-bottom"],
@@ -1393,6 +1410,7 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
             vec![("flex-grow".into(), g), ("flex-shrink".into(), s), ("flex-basis".into(), b)]
         }
         "font" => font_shorthand(v)?,
+        "font-variant" => features::variants(v),
         "outline" | "column-rule" => {
             let (mut width, mut style, mut color) = (None, None, None);
             for c in sig {
@@ -1813,6 +1831,12 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
         "text-underline-offset" => set_look!(s.text_look.underline_offset, or_auto(v, lp)),
         "accent-color" => set_look!(s.text_look.accent, or_auto(v, values::color)),
         "caret-color" => set_look!(s.text_look.caret, or_auto(v, values::color)),
+        "font-feature-settings" => set_look!(s.letters.settings, features::settings(v)),
+        "font-kerning" => set_look!(s.letters.kerning, features::parse(name, v)),
+        "font-variant-caps" => set_look!(s.letters.caps, features::parse(name, v)),
+        "font-variant-ligatures" => set_look!(s.letters.ligatures, features::parse(name, v)),
+        "font-variant-numeric" => set_look!(s.letters.numeric, features::parse(name, v)),
+        "font-variant-position" => set_look!(s.letters.position, features::parse(name, v)),
         "text-decoration-style" => set_look!(s.look.line_style, kw_enum(v, look::LineStyle::parse)),
         "text-decoration-thickness" => {
             set_look!(s.look.line_width, if keyword(v).as_deref() == Some("from-font") { Some(None) } else { or_auto(v, lp) })
@@ -2281,9 +2305,12 @@ enum NoValue {
 
 /// Component values one `var()` substitution may give.
 const MAX_SUBSTITUTED: usize = 16 << 10;
-/// And all the custom properties of a document together. `--a: var(--b) var(--b)` doubles
-/// from element to element or from property to property.
+/// And all the custom properties of a document together, beyond [`FREE`]. `--a: var(--b)
+/// var(--b)` doubles from element to element or from property to property.
 const MAX_CUSTOM: usize = 4 << 20;
+/// What a declaration may add to its own size for nothing: design systems set hundreds of
+/// small properties on every button.
+const FREE: usize = 16;
 
 /// `work`: how many component values there is time for, less those it reads.
 fn substitute(v: &[CV], custom: &CustomProperties, work: &mut usize) -> Option<Vec<CV>> {
@@ -2697,7 +2724,9 @@ button, input[type=button i], input[type=submit i], input[type=reset i] { border
 :is(button, input, select, textarea):disabled { color: graytext; }
 input::placeholder, textarea::placeholder { color: #757575; }
 img { border-style: none; }
-summary { display: list-item; list-style-type: disclosure-closed; }
+summary { display: list-item; list-style: inside disclosure-closed; }
+progress { width: 10em; height: 1em; vertical-align: -0.2em; box-sizing: border-box; }
+meter { width: 5em; height: 1em; vertical-align: -0.2em; box-sizing: border-box; }
 details[open] > summary { list-style-type: disclosure-open; }
 :focus-visible { outline: auto 2px #D96B43; outline-offset: 1px; }
 input:focus-visible, textarea:focus-visible, select:focus-visible { outline-offset: 0; }
@@ -3079,19 +3108,27 @@ impl<'a> Scopes<'a> {
             Some(s) => s[which].candidates(doc, &ElementState { tree: Some(tree), ..*state }, el, around, out),
             None => self.doc[which].candidates(doc, state, el, around, out),
         }
-        let mut cross = |root: NodeId, outer: u8, keep: &dyn Fn(&Selector) -> bool| {
-            if let Some(s) = self.scope_of(root) {
+        let mut cross = |root: NodeId, origin: Origin, outer: u8, keep: &dyn Fn(&Selector) -> bool| {
+            let document = (root == Document::ROOT).then_some(&self.doc);
+            if let Some(s) = self.scope_of(root).or(document) {
                 let mut extra = SmallVec::new();
-                let state = ElementState { tree: Some(root), ..*state };
+                let state = ElementState { tree: document.is_none().then_some(root), ..*state };
                 s[which].candidates(doc, &state, el, around, &mut extra);
                 out.extend(extra.into_iter().filter(|r| r.origin == Origin::Author && keep(r.selector)).map(|mut r| {
-                    (r.origin, r.outer) = (Origin::Shadow, outer);
+                    (r.origin, r.outer) = (origin, outer);
                     r
                 }));
             }
         };
+        // What a component shows as its parts, the trees around it style too: over its own.
+        if tree != Document::ROOT && doc.element(el).is_some_and(|e| e.attr("part").is_some()) {
+            let out_of = |root: &NodeId| doc.shadow_host(*root).map(|h| doc.tree_root(h));
+            for (i, root) in std::iter::successors(out_of(&tree), out_of).enumerate().take(200) {
+                cross(root, Origin::Author, 1 + i as u8, &|s| s.combinators.contains(&crate::selector::Combinator::Part));
+            }
+        }
         if let Some(root) = doc.shadow_root(el) {
-            cross(root, 0, &|s| s.subject().pseudos.iter().any(|p| matches!(p, crate::selector::Pseudo::Host(_))));
+            cross(root, Origin::Shadow, 0, &|s| s.subject().pseudos.iter().any(|p| matches!(p, crate::selector::Pseudo::Host(_))));
         }
         // (A slot itself is not shown, what it is given is.)
         if doc.node(el).parent.is_some_and(|p| doc.shadow_root(p).is_some())
@@ -3099,7 +3136,7 @@ impl<'a> Scopes<'a> {
         {
             for (i, slot) in doc.slots_of(el).enumerate() {
                 let outer = u8::MAX - i.min(200) as u8;
-                cross(doc.tree_root(slot), outer, &|s| s.combinators.contains(&crate::selector::Combinator::Slotted));
+                cross(doc.tree_root(slot), Origin::Shadow, outer, &|s| s.combinators.contains(&crate::selector::Combinator::Slotted));
             }
         }
     }
@@ -3388,7 +3425,7 @@ fn cascade_one(
                 let mut sub = Substitution { custom: &map, path: vec![k], left: limit, depth: 0 };
                 let value = sub.run(v).ok().map(Arc::new);
                 let used = limit - sub.left;
-                take(room, used);
+                take(room, used.saturating_sub(weight(v) + FREE));
                 Some((k.clone(), value))
             })
             .collect();
@@ -4622,6 +4659,19 @@ mod tests {
     }
 
     #[test]
+    fn many_small_custom_properties_do_not_use_up_the_room() {
+        let css: String = (0..200).map(|i| format!("--b{i}: var(--a, 1px) solid;")).collect();
+        let sheet = parse_stylesheet(&format!("body {{ --a: 3px }} p {{ {css} width: var(--a) }}"));
+        let doc = oxide_html::parse(&"<p></p>".repeat(50));
+        let styles = compute_styles(&doc, &[&sheet], &StyleContext::default());
+        assert_eq!(styles.room, MAX_CUSTOM);
+        // (What doubles is counted.)
+        let css: String = (1..12).map(|i| format!("--b{i}: var(--b{0}) var(--b{0});", i - 1)).collect();
+        let sheet = parse_stylesheet(&format!("p {{ --b0: 1px; {css} }}"));
+        assert!(compute_styles(&doc, &[&sheet], &StyleContext::default()).room < MAX_CUSTOM);
+    }
+
+    #[test]
     fn shadow_trees_have_their_own_styles() {
         let mut d = oxide_html::parse(
             "<p id=out>out</p><x-card id=host><span slot=t id=lt>light</span><b id=rest>rest</b><em id=unslotted slot=nowhere>x</em></x-card>",
@@ -4680,6 +4730,31 @@ mod tests {
             "nothing outside is seen"
         );
         assert_eq!((p.max_width, p.min_width), (px(7.0), px(6.0)));
+    }
+
+    #[test]
+    fn parts_of_components_are_styled_from_outside() {
+        let mut doc = oxide_html::parse("<!doctype html><x-card class=c></x-card><p part=label id=out>x</p>");
+        let host = doc.find_element("x-card").unwrap();
+        let root = doc.attach_shadow(host);
+        doc.set_inner_html(root, "<style>#l { color: rgb(1, 1, 1); width: 1px !important } x-in::part(deep) { width: 5px }</style><b id=l part='label big'>x</b><i id=n>x</i><x-in exportparts='deep: far'></x-in>");
+        let inner = doc.descendants(root).find(|n| doc.element(*n).is_some_and(|e| &*e.name == "x-in")).unwrap();
+        let deep = doc.attach_shadow(inner);
+        doc.set_inner_html(deep, "<b part=deep>x</b>");
+        let sheet = parse_stylesheet(
+            ".c::part(label) { color: rgb(2, 2, 2); width: 2px !important } .d::part(label), .c::part(label none) { color: red }
+             ::part(label big)::before { content: 'x' } .c::part(far) { height: 7px } .c::part(deep) { height: 9px } .c::part(label) i { color: red }",
+        );
+        let styles = compute_styles(&doc, &[&sheet], &StyleContext::default());
+        let of = |root: NodeId, tag: &str| doc.descendants(root).find(|n| doc.element(*n).is_some_and(|e| &*e.name == tag)).unwrap();
+        let label = of(root, "b");
+        let s = styles.get(label).unwrap();
+        assert_eq!((s.color, s.width), (Rgba::rgb(0x020202), LPA::Lp(LP::px(1.0))), "what is important inside stays");
+        assert!(styles.before(label).is_some());
+        assert_ne!(styles.get(of(root, "i")).unwrap().color, Rgba::rgb(0x020202));
+        assert_ne!(styles.get(of(Document::ROOT, "p")).unwrap().color, Rgba::rgb(0x020202));
+        let s = styles.get(of(deep, "b")).unwrap();
+        assert_eq!((s.width, s.height), (LPA::Lp(LP::px(5.0)), LPA::Lp(LP::px(7.0))));
     }
 
     #[test]

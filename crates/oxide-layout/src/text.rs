@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use oxide_css::ComputedStyle;
+use oxide_css::features::Feature;
 use oxide_css::style::{FontStyle, LineHeight};
 
 /// The font properties that affect measurement and painting of a text run.
@@ -13,6 +14,8 @@ pub struct FontSpec {
     pub weight: u16,
     pub italic: bool,
     pub letter_spacing: f32,
+    /// What the font is asked for beyond the usual (`font-variant`, `font-feature-settings`).
+    pub features: Option<Arc<Vec<Feature>>>,
 }
 
 impl FontSpec {
@@ -33,6 +36,7 @@ impl FontSpec {
             weight: s.font_weight,
             italic: s.font_style != FontStyle::Normal,
             letter_spacing: s.letter_spacing,
+            features: s.letters.features().map(Arc::new),
         }
     }
 }

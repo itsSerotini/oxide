@@ -1195,6 +1195,7 @@ impl<'t> Ctx<'t, '_> {
             BoxKind::Replaced(Replaced::Check { .. }) => Some((13.0, 13.0)),
             BoxKind::Replaced(Replaced::Slider { .. }) => Some((129.0, controls::THUMB)),
             BoxKind::Replaced(Replaced::Swatch { .. }) => Some((44.0, 21.0)),
+            BoxKind::Replaced(Replaced::Gauge(g)) => Some(controls::gauge_size(g, s)),
             BoxKind::Replaced(Replaced::Files { many, .. }) => Some(self.file_size(*many, s)),
             BoxKind::Replaced(Replaced::Control { text, width, rows, picker, .. }) => {
                 let font = FontSpec::of(s, self.m);
@@ -1334,6 +1335,7 @@ impl<'t> Ctx<'t, '_> {
                     Replaced::Slider { place } => {
                         self.slider(s, *place, b.attrs.disabled, Rect::new(off.0, off.1, content_w, h), &mut frag)
                     }
+                    Replaced::Gauge(g) => self.gauge(s, g, Rect::new(off.0, off.1, content_w, h), &mut frag),
                     Replaced::Swatch { color } => self.swatch(*color, Rect::new(off.0, off.1, content_w, h), &mut frag),
                     Replaced::Files { name, many } => {
                         clip_content = true;
@@ -1788,6 +1790,10 @@ impl<'t> Ctx<'t, '_> {
 
     fn marker(&mut self, b: &LayoutBox, frag: &mut Fragment, off: (f32, f32)) {
         let s = &b.style;
+        // One inside is part of the text.
+        if s.list_style_position == ListStylePosition::Inside {
+            return;
+        }
         let text = match (&b.attrs.marker, &s.list_style_type) {
             (_, ListStyleType::None) => return,
             _ if s.look.no_marker => return,
@@ -1799,9 +1805,7 @@ impl<'t> Ctx<'t, '_> {
         let base = self.m.baseline(&font);
         let line_base = frag.baseline.unwrap_or(off.1 + base);
         let color = s.look.marker.map_or(s.color, |c| s.resolve_color(c));
-        if matches!(s.list_style_type, ListStyleType::Disc | ListStyleType::Circle | ListStyleType::Square)
-            && s.list_style_position == ListStylePosition::Outside
-        {
+        if matches!(s.list_style_type, ListStyleType::Disc | ListStyleType::Circle | ListStyleType::Square) {
             // Browsers draw these signs themselves, by how high letters are.
             let high = self.m.extent(&FontSpec::from_style(s)).0.round();
             let rise = (high * 2.0 / 3.0).floor();
@@ -1815,12 +1819,8 @@ impl<'t> Ctx<'t, '_> {
             });
             return;
         }
-        let x = match s.list_style_position {
-            ListStylePosition::Outside => off.0 - w - font.size * 0.5,
-            ListStylePosition::Inside => off.0,
-        };
         frag.inside().items.push(Item::Text {
-            x,
+            x: off.0 - w - font.size * 0.5,
             y: line_base - base,
             width: w,
             text,
@@ -2303,7 +2303,8 @@ impl<'t> Ctx<'t, '_> {
                         let h = f.rect.h + mg.t + mg.b;
                         let ab = atomic_box(items, *idx);
                         let a = match f.baseline {
-                            Some(bl) if f.clip.is_none() => mg.t + bl,
+                            // (Only of blocks that cut off what is in them it is the bottom.)
+                            Some(bl) if f.clip.is_none() || matches!(ab.kind, BoxKind::Flex) => mg.t + bl,
                             _ => h,
                         };
                         match ab.style.vertical_align {
@@ -2861,6 +2862,7 @@ impl<'t> Ctx<'t, '_> {
                     (0.0, *width)
                 }
                 BoxKind::Replaced(Replaced::Image { width, .. }) => (*width, *width),
+                BoxKind::Replaced(Replaced::Gauge(g)) => (controls::gauge_size(g, s).0, controls::gauge_size(g, s).0),
                 BoxKind::Replaced(Replaced::Check { .. }) => (13.0, 13.0),
                 BoxKind::Replaced(Replaced::Slider { .. }) => (129.0, 129.0),
                 BoxKind::Replaced(Replaced::Swatch { .. }) => (44.0, 44.0),
@@ -2943,6 +2945,9 @@ impl<'t> Ctx<'t, '_> {
                     ((mins.iter().sum::<f32>() + sp).max(least), (maxs.iter().sum::<f32>() + sp).max(least))
                 }
             };
+            // Fields in percent are compressible, too: search boxes make room for their buttons.
+            let gives_way = matches!(b.kind, BoxKind::Replaced(_)) && s.width.lp().is_some_and(|w| w.percent != 0.0);
+            let mn = if gives_way { 0.0 } else { mn };
             let (mn, mx) = if columns::has_columns(b) { self.columns_intrinsic(b, (mn, mx)) } else { (mn, mx) };
             (mn + edges, mx + edges)
         }
@@ -3028,6 +3033,39 @@ mod tests {
     }
 
     /// The page's background is that of `<html>`, or of `<body>` if that has none.
+    #[test]
+    fn markers_inside_are_part_of_the_text() {
+        let css = "ul,ol{margin:0;padding:0;list-style-position:inside} li::marker{color:red}";
+        let list = lay("<ul><li>a</ul><ol start=3><li><b>b</b></ol><ol><li><p>c</p></ol>", css, 400.0);
+        let mut texts =
+            list.items.iter().filter_map(|i| if let PaintItem::Text { x, y, text, .. } = i { Some((*x, *y, text.trim())) } else { None });
+        let (sign, a) = (texts.next().unwrap(), texts.next().unwrap());
+        assert!(sign.2 == "•" && a.2 == "a" && a.0 > sign.0 && a.1 == sign.1, "{sign:?} {a:?}");
+        let (sign, b) = (texts.next().unwrap(), texts.next().unwrap());
+        assert!(sign.2 == "3." && b.2 == "b" && b.0 > sign.0 && b.1 == sign.1, "{sign:?} {b:?}");
+        let (sign, c) = (texts.next().unwrap(), texts.next().unwrap());
+        assert!(sign.2 == "1." && c.2 == "c" && c.1 > sign.1, "{sign:?} {c:?}");
+    }
+
+    /// The sizes are Edge's.
+    #[test]
+    fn the_size_of_svgs_is_what_they_say_themselves() {
+        let html = "<div class=a><svg viewBox='0 0 24 24' width=24px height=24px></svg></div>
+            <div class='a f'><svg viewBox='0 0 24 24' width=24px height=24px></svg></div>
+            <div class=a><svg viewBox='0 0 48 24' width=24px></svg></div><div class=a><svg viewBox='0 0 48 24' height=24px></svg></div>
+            <div class=a><svg width=24px height=30></svg></div><div class=h><svg viewBox='0 0 48 24' width=100 height=100></svg></div>
+            <div class=a style='width:80px'><svg viewBox='0 0 48 24' width=50% height=50%></svg></div>
+            <div class='a f'><svg viewBox='0 0 48 24' width=2em height=1em></svg></div>
+            <div><svg viewBox='0 0 48 24'></svg></div><div class=f><svg viewBox='0 0 48 24'></svg></div>";
+        let css = "body{margin:0;width:800px;font:12px/14px a} .a svg{width:auto;height:auto} .h svg{height:auto} .f{display:flex}";
+        let list = lay(html, css, 800.0);
+        let sizes: Vec<_> =
+            list.items.iter().filter_map(|i| if let PaintItem::Image { rect, .. } = i { Some((rect.w, rect.h)) } else { None }).collect();
+        let edge =
+            [(24., 24.), (24., 24.), (24., 12.), (48., 24.), (24., 30.), (100., 100.), (80., 40.), (24., 12.), (800., 400.), (800., 400.)];
+        assert_eq!(sizes, edge);
+    }
+
     #[test]
     fn the_background_of_the_body_fills_the_page() {
         let of = |html: &str| {

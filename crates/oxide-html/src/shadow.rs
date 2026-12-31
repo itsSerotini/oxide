@@ -63,6 +63,24 @@ impl Document {
         self.hosts.get(&root).copied()
     }
 
+    /// Everything under `id` with what is in the shadow trees there: a host's shadow tree
+    /// comes before its children.
+    pub fn descendants_and_shadows(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let mut open = vec![self.descendants(id)];
+        std::iter::from_fn(move || {
+            loop {
+                let Some(n) = open.last_mut()?.next() else {
+                    open.pop();
+                    continue;
+                };
+                if let Some(root) = self.shadow_root(n) {
+                    open.push(self.descendants(root));
+                }
+                return Some(n);
+            }
+        })
+    }
+
     /// Every shadow host (in no particular order).
     pub fn shadow_hosts(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.shadows.keys().copied()

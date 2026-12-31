@@ -140,7 +140,7 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, radius: f32,
         let r = Rect::new(track.right() - tk.space.s1, thumb_y, tk.space.s1, thumb_h);
         ui.fill(r, p.text_tertiary.fade(0.35), tk.radius.full);
     }
-    if max_x > 0.5 && matches!(tab.load, LoadState::Loaded(_)) {
+    if max_x > 0.5 && !shell.no_bar_x.contains(&tab.id) && matches!(tab.load, LoadState::Loaded(_)) {
         let (track, view_w) = (frame.inset(tk.space.s1), frame.w / zoom);
         let w = (view_w / (view_w + max_x) * track.w).max(tk.space.s8);
         let r = Rect::new(track.x + across / max_x * (track.w - w), track.bottom() - tk.space.s1, w, tk.space.s1);
@@ -667,6 +667,12 @@ fn web(ui: &mut Ui, shell: &mut Shell, tab: &Tab, frame: Rect, scroll: (f32, f32
             actions.push(Action::PageGeometry { tab: tab.id, nav: tab.nav, list: crate::shell::LayoutRef(list.clone()) });
             actions.push(Action::PageScroll { tab: tab.id, nav: tab.nav, x: scroll.0, y: scroll.1 });
             shell.page_width.insert(tab.id, list.width);
+            // (Where only scripts scroll there is nothing to show.)
+            if list.geometry.locked_x {
+                shell.no_bar_x.insert(tab.id)
+            } else {
+                shell.no_bar_x.remove(&tab.id)
+            };
             // Everything the page emits from here on is withdrawn while the picker is on.
             let first_action = actions.len();
             shell.scrolling.limit(tab.id, tab.nav, list.revision, &list.geometry);

@@ -641,7 +641,16 @@ mod tests {
             _ => {
                 let size = 8.0 + r.below(40) as f32;
                 let role = if r.below(2) == 0 { FontRole::Ui } else { FontRole::Mono };
-                let style = TextStyle { size, line_height: size, weight: 400, role, tracking: 0.0, wrap: None, italic: r.below(3) == 0 };
+                let style = TextStyle {
+                    size,
+                    line_height: size,
+                    weight: 400,
+                    role,
+                    tracking: 0.0,
+                    wrap: None,
+                    italic: r.below(3) == 0,
+                    features: 0,
+                };
                 What::Text(style, ["Hello fj", "A\u{0301}\u{0302}\u{0303}gy", "ÅÇ|_", "words"][r.below(4) as usize].into(), c)
             }
         };

@@ -712,7 +712,7 @@ impl Sources {
     /// Those of `doc`, after `was` at `media` (or at another).
     pub fn of(doc: &Document, base: &Url, media: &MediaContext, was: Option<(&Self, &MediaContext)>, images: &ImageStore) -> Self {
         let mut out = HashMap::new();
-        for n in doc.descendants(Document::ROOT) {
+        for n in doc.descendants_and_shadows(Document::ROOT) {
             let Some(e) = doc.element(n).filter(|e| &*e.name == "img") else { continue };
             let sources = oxide_css::srcset::sources(doc, n);
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -771,7 +771,7 @@ pub fn image_urls(page: &Page) -> Vec<String> {
             out.push(u);
         }
     };
-    for n in doc.descendants(Document::ROOT) {
+    for n in doc.descendants_and_shadows(Document::ROOT) {
         let Some(e) = doc.element(n) else { continue };
         let Some(s) = page.styles.get(n) else { continue };
         if s.display == Display::None || page.is_hidden(n) {

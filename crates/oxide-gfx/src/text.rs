@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
+use glyphon::cosmic_text::{FeatureTag, FontFeatures};
 use glyphon::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport,
     Weight, Wrap,
@@ -20,6 +21,9 @@ pub enum FontRole {
     Family(u16),
 }
 
+/// Most sets of features kept apart (text of a set beyond them is shaped as usual).
+const MAX_FEATURE_SETS: usize = 1000;
+
 /// Everything that affects shaping. Sizes are logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextStyle {
@@ -32,6 +36,8 @@ pub struct TextStyle {
     /// Wrap width; `None` lays out a single unwrapped line.
     pub wrap: Option<f32>,
     pub italic: bool,
+    /// What the font is asked for beyond the usual ([`TextSystem::features`]); 0 for nothing.
+    pub features: u16,
 }
 
 impl TextStyle {
@@ -95,6 +101,8 @@ pub struct TextSystem {
     widths: HashMap<u64, TextMetrics>,
     scratch: Option<Buffer>,
     frame: u64,
+    /// Sets of features of fonts that text was asked for with, from 1 on.
+    features: Vec<Vec<([u8; 4], u32)>>,
     ui_family: String,
     mono_family: String,
     /// What the user chose for the window instead of them.
@@ -221,6 +229,7 @@ impl TextSystem {
             widths: HashMap::new(),
             scratch: None,
             frame: 0,
+            features: Vec::new(),
             ui_family,
             mono_family,
             own_ui: None,
@@ -323,6 +332,20 @@ impl TextSystem {
         self.version
     }
 
+    /// The number of a set of features (their tags and what they are set to) for [`TextStyle`].
+    pub fn features(&mut self, set: &[([u8; 4], u32)]) -> u16 {
+        let known = self.features.iter().position(|f| f == set);
+        let i = known.unwrap_or_else(|| {
+            if self.features.len() < MAX_FEATURE_SETS {
+                self.features.push(set.to_vec());
+                self.features.len() - 1
+            } else {
+                usize::from(u16::MAX)
+            }
+        });
+        (i + 1).try_into().unwrap_or(0)
+    }
+
     /// Resolves a CSS `font-family` stack to those of its families that there are.
     pub fn resolve_family(&mut self, stack: &[String]) -> FontRole {
         let key = (self.scope.0, stack.join(","));
@@ -416,6 +439,9 @@ impl TextSystem {
         style.tracking.to_bits().hash(&mut h);
         style.wrap.map(f32::to_bits).hash(&mut h);
         style.italic.hash(&mut h);
+        if style.features != 0 {
+            style.features.hash(&mut h);
+        }
         h.finish()
     }
 
@@ -424,7 +450,14 @@ impl TextSystem {
         buffer.set_wrap(if style.wrap.is_some() { Wrap::WordOrGlyph } else { Wrap::None });
         buffer.set_size(style.wrap, None);
         let mut fake_bold = false;
-        let attrs = |family, weight, style_| Attrs::new().family(family).weight(weight).style(style_).letter_spacing(style.tracking);
+        let mut features = FontFeatures::new();
+        for (tag, value) in usize::from(style.features).checked_sub(1).and_then(|i| self.features.get(i)).into_iter().flatten() {
+            features.set(FeatureTag::new(tag), *value);
+        }
+        let attrs = |family, weight, style_| {
+            let a = Attrs::new().family(family).weight(weight).style(style_).letter_spacing(style.tracking);
+            a.font_features(features.clone())
+        };
         let slant = if style.italic { Style::Italic } else { Style::Normal };
         match style.role {
             FontRole::Family(role) => {
@@ -626,7 +659,7 @@ mod web_font_tests {
     }
 
     fn style(role: FontRole, weight: u16) -> TextStyle {
-        TextStyle { size: 16.0, line_height: 20.0, weight, role, tracking: 0.0, wrap: None, italic: false }
+        TextStyle { size: 16.0, line_height: 20.0, weight, role, tracking: 0.0, wrap: None, italic: false, features: 0 }
     }
 
     /// One family in parts, for some characters each (as font services give them), and a
@@ -703,7 +736,8 @@ mod web_font_tests {
         assert!(!add(&mut ts, "Brand Code", data, 400), "added once");
         let after = ts.resolve_family(&stack("Brand Code"));
         assert_ne!(before, after, "the stack now resolves to the web font");
-        let style = |role| TextStyle { size: 16.0, line_height: 20.0, weight: 400, role, tracking: 0.0, wrap: None, italic: false };
+        let style =
+            |role| TextStyle { size: 16.0, line_height: 20.0, weight: 400, role, tracking: 0.0, wrap: None, italic: false, features: 0 };
         let web = ts.measure_width(&style(after), "iiii").width;
         let installed = ts.measure_width(&style(FontRole::Mono), "iiii").width;
         assert!((web - installed).abs() < 0.01, "same font, same width: {web} vs {installed}");
@@ -716,7 +750,8 @@ mod web_font_tests {
         let file = |name: &str| std::fs::read(format!("C:/Windows/Fonts/{name}")).ok().map(std::sync::Arc::new);
         let (Some(arial), Some(courier)) = (file("arial.ttf"), file("cour.ttf")) else { return };
         let mut ts = TextSystem::new();
-        let style = |role| TextStyle { size: 16.0, line_height: 20.0, weight: 400, role, tracking: 0.0, wrap: None, italic: false };
+        let style =
+            |role| TextStyle { size: 16.0, line_height: 20.0, weight: 400, role, tracking: 0.0, wrap: None, italic: false, features: 0 };
         ts.set_ui_fonts("Arial", "");
         let (all, was) = (ts.families(), ts.measure_width(&style(FontRole::Ui), "iiiWWW").width);
         let faces = |ts: &TextSystem| ts.font_system.db().faces().filter(|f| f.families.iter().any(|(n, _)| n == "Arial")).count();
@@ -739,7 +774,8 @@ mod web_font_tests {
             return;
         }
         assert!(ts.families().iter().any(|f| f == "Arial"));
-        let style = |role| TextStyle { size: 16.0, line_height: 20.0, weight: 400, role, tracking: 0.0, wrap: None, italic: false };
+        let style =
+            |role| TextStyle { size: 16.0, line_height: 20.0, weight: 400, role, tracking: 0.0, wrap: None, italic: false, features: 0 };
         let own = ts.measure(&style(FontRole::Ui), "iiiWWW").width;
         let serif = ts.resolve_family(&["serif".into()]);
         ts.set_ui_fonts("courier NEW", "no such font");
@@ -766,7 +802,8 @@ mod web_font_tests {
         // (No other fonts: installed ones could have the weight.)
         let none = || TextSystem::with_fonts(FontSystem::new_with_locale_and_db("en-US".into(), glyphon::fontdb::Database::new()));
         let stack = ["Brand".to_string()];
-        let style = |role| TextStyle { size: 40.0, line_height: 50.0, weight: 700, role, tracking: 0.0, wrap: None, italic: false };
+        let style =
+            |role| TextStyle { size: 40.0, line_height: 50.0, weight: 700, role, tracking: 0.0, wrap: None, italic: false, features: 0 };
         let mut at_once = none();
         add(&mut at_once, "Brand", regular.clone(), 400);
         add(&mut at_once, "Brand", bold.clone(), 700);
@@ -791,7 +828,7 @@ mod web_font_tests {
         let mut ts = TextSystem::new();
         for name in ["serif", "sans-serif", "monospace", "system-ui", "cursive", "not installed"] {
             let role = ts.resolve_family(&[name.to_string()]);
-            let s = TextStyle { role, weight: 400, size: 16.0, line_height: 20.0, tracking: 0.0, wrap: None, italic: false };
+            let s = TextStyle { role, weight: 400, size: 16.0, line_height: 20.0, tracking: 0.0, wrap: None, italic: false, features: 0 };
             assert!(ts.measure(&s, "text").width > 10.0, "{name}");
         }
     }

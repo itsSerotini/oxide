@@ -4,7 +4,7 @@ use std::cell::OnceCell;
 use std::sync::Arc;
 
 use oxide_css::counters::{CounterStyles, Part};
-use oxide_css::style::{BgSize, Display, Float, Overflow, Position};
+use oxide_css::style::{BgSize, Display, Float, ListStylePosition, ListStyleType, Overflow, Position};
 use oxide_css::values::{LengthPercentage as LP, Rgba, clamp_length};
 use oxide_css::{ComputedStyle, Styles};
 use oxide_html::checked::flag;
@@ -42,6 +42,8 @@ pub enum Replaced {
     Check { checked: bool, radio: bool, mixed: bool },
     /// `<input type=range>`: how far along its value is, from 0 to 1.
     Slider { place: f32 },
+    /// `<progress>` and `<meter>`.
+    Gauge(form::Gauge),
     /// `<input type=color>`.
     Swatch { color: Rgba },
     /// `<input type=file>`: what is chosen, and whether that can be several.
@@ -176,11 +178,6 @@ impl Builder<'_> {
         let Some(e) = doc.element(n) else { return Attrs::NONE };
         let number = |a: &str| e.attr(a).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1);
         let numbered = style.display == Display::ListItem && style.list_style_type.counts();
-        let marker = || {
-            let own = *self.own_numbers.get_or_init(|| self.styles.all().any(counters::changes_items));
-            let place = own.then(|| self.counted().item(n)).flatten().unwrap_or_else(|| ordinal(doc, n));
-            Arc::from(self.written().marker(place, &style.list_style_type))
-        };
         let holders = || {
             use oxide_css::style::Position;
             // (Up to its containing block, which holds it like any other box.)
@@ -211,9 +208,16 @@ impl Builder<'_> {
             colspan: number("colspan").clamp(1, 1000),
             rowspan: number("rowspan").min(65534),
             span: number("span").clamp(1, 1000),
-            marker: numbered.then(marker),
+            marker: numbered.then(|| self.marker(n, style)),
             item: false,
         }
+    }
+
+    /// What is before a list item that is numbered.
+    fn marker(&self, n: NodeId, style: &ComputedStyle) -> Arc<str> {
+        let own = *self.own_numbers.get_or_init(|| self.styles.all().any(counters::changes_items));
+        let place = own.then(|| self.counted().item(n)).flatten().unwrap_or_else(|| ordinal(self.doc, n));
+        Arc::from(self.written().marker(place, &style.list_style_type))
     }
 
     /// The page's `@counter-style`s.
@@ -488,16 +492,35 @@ impl<'a> Builder<'a> {
                 Replaced::Image { width, height, intrinsic, node: n, by_node: true, ratio, fills: false }
             }
             "svg" => {
-                // Painted by node (the browser rasterises it). Without a size of its own an
-                // SVG takes its viewBox's, else the 300×150 default of replaced elements.
+                // Painted by node (the browser rasterises it). Its attributes say its own size
+                // whatever styles say, and its viewBox the shape where they don't; without
+                // either it is 300×150 as other replaced elements.
                 let vb = e.attr("viewbox").and_then(|v| {
                     let n: Vec<f32> =
                         v.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|s| s.parse().ok()).filter(sane).collect();
                     (n.len() == 4 && n[2] > 0.0 && n[3] > 0.0).then(|| (n[2], n[3]))
                 });
-                let own = vb.unwrap_or((300.0, 150.0));
+                let said = |a: &str| {
+                    let v = e.attr(a)?.trim();
+                    let end = v.find(|c: char| c.is_ascii_alphabetic() || c == '%').unwrap_or(v.len());
+                    let unit = match &*v[end..].to_ascii_lowercase() {
+                        "" | "px" => 1.0,
+                        "em" => style.font_size,
+                        "ex" => style.font_size / 2.0,
+                        "pt" => 4.0 / 3.0,
+                        _ => return None,
+                    };
+                    v[..end].trim().parse::<f32>().ok().map(|n| n * unit).filter(|n| n.is_finite() && *n >= 0.0)
+                };
+                let own = match (said("width"), said("height"), vb.map(|(w, h)| w / h)) {
+                    (Some(w), None, Some(r)) => (w, w / r),
+                    (None, Some(h), Some(r)) => (h * r, h),
+                    (None, None, Some(_)) => vb.unwrap_or_default(),
+                    (w, h, _) => (w.unwrap_or(300.0), h.unwrap_or(150.0)),
+                };
+                let sized = said("width").or(said("height")).is_some();
                 let (width, height, ratio) = size(Some(own), own);
-                let fills = vb.is_some() && style.width.is_auto() && px(style.height).is_none() && ratio.is_some();
+                let fills = vb.is_some() && !sized && style.width.is_auto() && px(style.height).is_none() && ratio.is_some();
                 Replaced::Image { width, height, intrinsic: None, node: n, by_node: true, ratio, fills }
             }
             "video" => {
@@ -574,6 +597,7 @@ impl<'a> Builder<'a> {
                     picker: None,
                 }
             }
+            "progress" | "meter" => Replaced::Gauge(form::gauge(self.doc, n)?),
             // A list box is a box like others.
             "select" if form::list_rows(self.doc, n).is_some() => return None,
             "select" => {
@@ -623,17 +647,43 @@ impl<'a> Builder<'a> {
 
     fn children(&self, n: NodeId, style: &Arc<ComputedStyle>, link: Option<NodeId>) -> Vec<Child> {
         let mut out = Vec::new();
+        // (Markers outside are drawn beside the box.)
+        let marked = style.display == Display::ListItem && style.list_style_type != ListStyleType::None && !style.look.no_marker;
+        if marked && style.list_style_position == ListStylePosition::Inside {
+            let kind = &style.list_style_type;
+            let sign = if kind.counts() { self.marker(n, style) } else { Arc::from(CounterStyles::default().marker(1, kind)) };
+            let mut own = style.clone();
+            if let Some(c) = style.look.marker {
+                Arc::make_mut(&mut own).color = style.resolve_color(c);
+            }
+            out.push(Child::Inline(InlineItem::Text { text: format!("{sign} "), link: hit_of(&own, link, n), style: own, node: None }));
+        }
         if let Some(ps) = self.styles.before(n) {
             self.pseudo(n, ps, false, link, &mut out);
         }
         // The flat tree: hosts show their shadow tree, slots their assigned nodes.
-        for c in self.doc.flat_children(n) {
+        for c in self.shown(n) {
             self.child(n, c, style, link, &mut out);
         }
         if let Some(ps) = self.styles.after(n) {
             self.pseudo(n, ps, true, link, &mut out);
         }
         out
+    }
+
+    /// The children of `n` in the flat tree that have boxes: of a `<details>`, its summary
+    /// comes first, and the rest only while it is open, whatever styles say.
+    fn shown(&self, n: NodeId) -> Vec<NodeId> {
+        let mut kids = self.doc.flat_children(n);
+        if let Some(e) = self.doc.element(n).filter(|e| &*e.name == "details") {
+            let of = |k: &NodeId| self.doc.element(*k).is_some_and(|e| &*e.name == "summary");
+            let summary = kids.iter().position(of).map(|i| kids.remove(i));
+            if e.attr("open").is_none() {
+                kids.clear();
+            }
+            kids.splice(0..0, summary);
+        }
+        kids
     }
 
     /// A `::before`/`::after` box with its generated text.
@@ -719,7 +769,7 @@ impl<'a> Builder<'a> {
                 match style.display {
                     Display::None => {}
                     Display::Contents => {
-                        for gc in self.doc.flat_children(c) {
+                        for gc in self.shown(c) {
                             self.child(c, gc, &style, elink, out);
                         }
                     }
@@ -760,8 +810,10 @@ impl<'a> Builder<'a> {
 
     fn is_replaced(&self, n: NodeId) -> bool {
         self.doc.element(n).is_some_and(|e| {
-            matches!(&*e.name, "img" | "svg" | "video" | "canvas" | "iframe" | "embed" | "object" | "input" | "textarea" | "select")
-                && form::list_rows(self.doc, n).is_none()
+            matches!(
+                &*e.name,
+                "img" | "svg" | "video" | "canvas" | "iframe" | "embed" | "object" | "input" | "textarea" | "select" | "progress" | "meter"
+            ) && form::list_rows(self.doc, n).is_none()
         })
     }
 

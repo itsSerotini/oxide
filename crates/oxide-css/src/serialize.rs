@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 use crate::container::ContainerType;
 use crate::counters::{ListStyleType, Part};
 use crate::easing::Easing;
+use crate::features;
 use crate::grid::GridLine;
 use crate::paint::{Gradient, GradientShape, ImageSource, RadialSize};
 use crate::style::*;
@@ -107,8 +108,14 @@ pub const PROPERTIES: &[&str] = &[
     "flex-wrap",
     "float",
     "font-family",
+    "font-feature-settings",
+    "font-kerning",
     "font-size",
     "font-style",
+    "font-variant-caps",
+    "font-variant-ligatures",
+    "font-variant-numeric",
+    "font-variant-position",
     "font-weight",
     "grid-auto-columns",
     "grid-auto-flow",
@@ -631,6 +638,13 @@ pub fn property(s: &ComputedStyle, name: &str, layout: &Used) -> Option<String> 
         }
         "font-size" => px(s.font_size),
         "font-weight" => s.font_weight.to_string(),
+        "font-feature-settings" => s.letters.settings_to_css(),
+        "font-kerning" => features::to_css(name, s.letters.kerning),
+        "font-variant" => s.letters.variant_to_css(),
+        "font-variant-caps" => features::to_css(name, s.letters.caps),
+        "font-variant-ligatures" => features::to_css(name, s.letters.ligatures),
+        "font-variant-numeric" => features::to_css(name, s.letters.numeric),
+        "font-variant-position" => features::to_css(name, s.letters.position),
         "font-style" => s.font_style.as_str().into(),
         "line-height" => match s.line_height {
             LineHeight::Normal => "normal".into(),

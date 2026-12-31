@@ -72,7 +72,8 @@ pub fn rasterize_inline(
             // Nested <svg>s are part of this one's markup.
             continue;
         }
-        let kids: Vec<NodeId> = doc.children(n).collect();
+        // (Components have their signs in shadow trees.)
+        let kids: Vec<NodeId> = doc.children(n).chain(doc.shadow_root(n)).collect();
         stack.extend(kids.into_iter().rev());
     }
 }
@@ -601,6 +602,22 @@ mod tests {
         let img = images.get(&key(n)).expect("rasterised");
         let mid = ((24 * 48 + 24) * 4) as usize;
         assert_eq!(&img.pixels[mid..mid + 4], &[170, 170, 170, 255]);
+    }
+
+    #[test]
+    fn signs_in_components_are_drawn() {
+        let mut doc = oxide_html::parse("<div><b></b></div>");
+        let host = doc.find_element("div").unwrap();
+        let root = doc.attach_shadow(host);
+        let svg = doc.create_element("svg");
+        doc.append(root, svg);
+        let styles = oxide_css::compute_styles(&doc, &[], &oxide_css::StyleContext::default());
+        let mut cache = SvgCache::default();
+        rasterize_inline(&doc, &styles, &Arc::new(ImageStore::default()), &mut cache, &(Arc::new(|| {}) as Arc<_>));
+        assert!(cache.contains_key(&svg));
+        let b = doc.find_element("b").unwrap();
+        let all: Vec<_> = doc.descendants_and_shadows(Document::ROOT).filter(|n| [host, svg, b].contains(n)).collect();
+        assert_eq!(all, [host, svg, b]);
     }
 
     fn drawn_as(css: &str, html: &str) -> String {
