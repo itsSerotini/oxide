@@ -155,6 +155,8 @@ struct WindowState {
     focused_once: bool,
     place_unsaved: bool,
     place_stored: Instant,
+    /// Threads that still delete what the user cleared.
+    clearing: Vec<std::thread::JoinHandle<()>>,
     /// The pages that were open, and whether some of them have closed: their pictures go
     /// once a frame was painted without them.
     open: std::collections::HashSet<oxide_core::TabId>,
@@ -478,10 +480,14 @@ impl App {
             focused_once: false,
             place_unsaved: false,
             place_stored: Instant::now(),
+            clearing: Vec::new(),
             open: Default::default(),
             closed: false,
             loader,
         });
+        if let Some(w) = self.win.as_mut() {
+            w.go_on_clearing();
+        }
         // The other windows of last time.
         more.into_iter().for_each(|id| open_window(Another::Again(id)));
         Ok(())
@@ -1247,6 +1253,10 @@ impl WindowState {
             self.persist(true);
         }
         self.store_place();
+        // What was cleared has to be gone before the browser is.
+        for t in self.clearing.drain(..) {
+            let _ = t.join();
+        }
         if let Some(p) = self.profile.as_ref().filter(|_| !self.quitting) {
             p.closed();
         }
@@ -1531,6 +1541,7 @@ impl WindowState {
     /// goes has to be gone before.
     fn clear_browsing_data(&mut self, choice: crate::clear_data::ClearData, last: bool) {
         let since = choice.range.since(std::time::SystemTime::now());
+        let mut history_later = None;
         if choice.history {
             // Nothing of it may come back with a closed tab.
             self.shell.browser.forget_closed();
@@ -1539,7 +1550,12 @@ impl WindowState {
                 Some(profile) => {
                     // Record pending visits first, so the range covers them too.
                     let mut changes = self.shell.browser.take_profile_changes();
-                    changes.push(oxide_core::ProfileChange::ClearHistory { since });
+                    // As the browser ends it goes at once; else a few at a time, on a thread
+                    // of its own, and the window goes on.
+                    let later = if last { None } else { profile.order_clearing(since).ok() };
+                    if later.is_none() {
+                        changes.push(oxide_core::ProfileChange::ClearHistory { since });
+                    }
                     if let Err(e) = profile.apply(&changes) {
                         tracing::warn!(error = %e, "couldn't clear history");
                         self.shell.browser.keep_profile_changes(changes);
@@ -1552,6 +1568,11 @@ impl WindowState {
                     if let Err(e) = told.and_then(|()| profile.forget_others(since, self.prefs.forget_past)) {
                         tracing::warn!(error = %e, "couldn't clear what other windows left");
                     }
+                    if let Some((from, until)) = later {
+                        // What the user sees of it goes now.
+                        self.shell.browser.history.retain(|h| h.last < from);
+                        history_later = Some((from, until));
+                    }
                 }
                 // Without a profile there are no visit times: clear it all.
                 None => self.shell.browser.clear_history(),
@@ -1559,8 +1580,13 @@ impl WindowState {
             self.show_downloads();
             self.shell.history_page.changed();
         }
+        // The cache is large: emptying it takes long enough to be seen, too.
+        let cache_later = choice.cache && !last && self.profile.is_some();
+        if history_later.is_some() || cache_later {
+            self.clear_apart(history_later, cache_later, since);
+        }
         let net = self.loader.net();
-        if choice.cache {
+        if choice.cache && !cache_later {
             match since {
                 Some(t) => net.clear_cache_since(t),
                 None => net.clear_cache(),
@@ -1584,7 +1610,12 @@ impl WindowState {
         // Other windows have some of it in memory.
         if let Some(p) = self.profile.as_mut() {
             use oxide_core::windows::What;
-            let cleared = [(What::Cache, choice.cache), (What::SiteData, choice.cookies), (What::History, choice.history)];
+            // (The thread that clears the rest says so when it has.)
+            let cleared = [
+                (What::Cache, choice.cache && !cache_later),
+                (What::SiteData, choice.cookies),
+                (What::History, choice.history && history_later.is_none()),
+            ];
             for (what, _) in cleared.into_iter().filter(|w| w.1) {
                 if let Err(e) = p.tell_cleared(what, since) {
                     tracing::warn!(error = %e, "couldn't tell other windows what was cleared");
@@ -1593,6 +1624,59 @@ impl WindowState {
         }
         self.shell.palette.invalidate();
         tracing::info!(?choice, "browsing data cleared");
+    }
+
+    /// Goes on with what a browser that ended had not cleared yet.
+    fn go_on_clearing(&mut self) {
+        let Some((from, until)) = self.profile.as_ref().and_then(Profile::unfinished_clearing) else { return };
+        let since = u64::try_from(from).ok().map(|ms| std::time::UNIX_EPOCH + Duration::from_millis(ms));
+        self.clear_apart(Some((from, until)), false, since);
+    }
+
+    /// Empties what takes long to empty on a thread of its own: the history from and to the
+    /// times given, and the cache. Other windows are told when it is gone.
+    fn clear_apart(&mut self, history: Option<(i64, i64)>, cache: bool, since: Option<std::time::SystemTime>) {
+        use oxide_core::windows::What;
+        let net = self.loader.net().clone();
+        let clear_cache = move || match since {
+            Some(t) => net.clear_cache_since(t),
+            None => net.clear_cache(),
+        };
+        let thread = self.profile.as_ref().and_then(|p| {
+            let clear_cache = clear_cache.clone();
+            p.apart(move |p| {
+                let mut told = Vec::new();
+                if cache {
+                    clear_cache();
+                    told.push(What::Cache);
+                }
+                if let Some((from, until)) = history {
+                    match p.clear_history_in_steps(from, until) {
+                        Ok(()) => told.push(What::History),
+                        Err(e) => tracing::warn!(error = %e, "couldn't clear the history; it goes on at the next start"),
+                    }
+                }
+                for what in told {
+                    if let Err(e) = p.tell_cleared(what, since) {
+                        tracing::warn!(error = %e, "couldn't tell other windows what was cleared");
+                    }
+                }
+            })
+        });
+        match thread {
+            Some(t) => self.clearing.push(t),
+            // No thread: here and now, then.
+            None => {
+                if cache {
+                    clear_cache();
+                }
+                if let (Some((from, until)), Some(p)) = (history, self.profile.as_mut())
+                    && let Err(e) = p.clear_history_in_steps(from, until)
+                {
+                    tracing::warn!(error = %e, "couldn't clear the history");
+                }
+            }
+        }
     }
 
     /// Records history/bookmark changes right away, and saves the open session at most

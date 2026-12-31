@@ -2240,6 +2240,13 @@ It is still slower than before, more so on the bench pages, where measuring text
 - Profile **v10**: `windows.place` (`x y w h maximized`, physical pixels, of the window when it isn't maximized; anything odd reads as none). `begin` gives a window that comes back its own, a further one a step beside the one used last. `onto_screen` runs after it, so no screen that is gone keeps a window. Private and captured windows neither read nor write it. A window that another one brings back is maximized when the user gets to it, so that it doesn't come to the front.
 - **An older Oxide can't open a v10 profile** (the user accepted that). Not tried by hand: two screens with different scales, and maximize/close/open/restore in a real window.
 
+### Clearing while the window goes on (30-f)
+
+- Measured first (release, this SSD): removing 200,000 visits blocks for 0.5 s, emptying a full 500 MB cache for 0.27 s, importing 20,000 bookmarks for 23 ms. So only the first two left the window's thread; the import, deleting a day or single entries, cookies and `localStorage` stay on it.
+- `Profile::apart` runs on a thread `oxide-profile` with a connection of its own. History goes in steps of 1,000 visits, each a transaction: 3.2 s for 200,000, and a write of another connection waits 30 ms at most. What is visited meanwhile stays (the steps stop at the moment of the order).
+- The order is noted in `stamps` (`clear since`, `clear until`): a browser that ends first finishes at its next start. Closing the window waits for the thread. Clearing on exit does it all at once, as before.
+- Not measured: frames of a real window while it runs, and a second window saving its session meanwhile (stood in for by a second connection writing).
+
 ### A slow computer (30-j, a stand-in only)
 
 Two cores (`start /affinity 3`) beside all, this computer, medians in ms: a page's runtime 2.9 / 3.9, a page in its own process 18.5 / 22.0, a worker 22.0 / 24.5; a scrolled frame 0.25 / 0.28 to 0.32. Neither a slow processor nor a simple graphics card: the row goes on to 41-e.

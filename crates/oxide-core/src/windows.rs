@@ -194,6 +194,13 @@ fn is_live(dir: &Path, me: Option<i64>, id: i64) -> bool {
     }
 }
 
+impl Held {
+    /// For a second connection of the window that has the lock.
+    pub(crate) fn without_lock(id: i64) -> Self {
+        Held { id, _lock: None }
+    }
+}
+
 fn hold(dir: &Path, id: i64) -> Result<Held, ProfileError> {
     if dir.as_os_str().is_empty() {
         return Ok(Held { id, _lock: None });

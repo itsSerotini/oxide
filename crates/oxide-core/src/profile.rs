@@ -243,6 +243,18 @@ fn forget_visits(conn: &Connection, which: &str, by: &dyn rusqlite::ToSql) -> ru
     )
 }
 
+/// How every connection to the profile writes. (What is deleted is overwritten, too.)
+const PRAGMAS: &str = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON; PRAGMA temp_store = MEMORY;";
+
+/// How many visits go in one step of clearing, and how long others get between steps.
+const CLEAR_STEP: usize = 1000;
+const CLEAR_PAUSE: std::time::Duration = std::time::Duration::from_millis(5);
+
+fn noted(conn: &Connection) -> Option<(i64, i64)> {
+    let of = |what: &str| conn.query_row("SELECT n FROM stamps WHERE what = ?1", [what], |r| r.get(0)).ok();
+    Some((of("clear since")?, of("clear until")?))
+}
+
 /// Unix ms of the start of what is to be forgotten.
 pub(crate) fn since_ms(since: Option<SystemTime>) -> i64 {
     since.map_or(i64::MIN, |t| t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64))
@@ -328,10 +340,7 @@ impl Profile {
     }
 
     fn init(dir: &Path, mut conn: Connection) -> Result<Self, ProfileError> {
-        // (What is deleted is overwritten, too.)
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON; PRAGMA temp_store = MEMORY;",
-        )?;
+        conn.execute_batch(PRAGMAS)?;
         schema::migrate(&mut conn, "browser.db", MIGRATIONS)?;
         Ok(Self { dir: dir.to_path_buf(), conn, window: None, saved: None })
     }
@@ -357,6 +366,101 @@ impl Profile {
 
     pub fn visit_count(&self, url: &str) -> u32 {
         self.conn.query_row("SELECT visits FROM history WHERE url = ?1", [url], |r| r.get(0)).unwrap_or(0)
+    }
+
+    /// The same profile once more, for a thread of its own: what takes long there keeps no
+    /// window from drawing.
+    fn second(&self) -> Result<Self, ProfileError> {
+        // (One in memory has no file to open again.)
+        if self.dir.as_os_str().is_empty() {
+            return Err(std::io::Error::other("the profile has no file").into());
+        }
+        let conn = Connection::open(self.dir.join("browser.db"))?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.execute_batch(PRAGMAS)?;
+        // (The same window, without its lock: the first one keeps that.)
+        let window = self.window.as_ref().map(|w| windows::Held::without_lock(w.id));
+        Ok(Self { dir: self.dir.clone(), conn, window, saved: None })
+    }
+
+    /// Runs `what` on a thread of its own, with a connection of its own. `None`: there is no
+    /// thread or no connection, and `what` is not run.
+    pub fn apart(&self, what: impl FnOnce(&mut Profile) + Send + 'static) -> Option<std::thread::JoinHandle<()>> {
+        let mut second = self.second().inspect_err(|e| tracing::warn!(error = %e, "couldn't open the profile again")).ok()?;
+        std::thread::Builder::new()
+            .name("oxide-profile".into())
+            .spawn(move || what(&mut second))
+            .inspect_err(|e| tracing::warn!(error = %e, "no thread for the profile"))
+            .ok()
+    }
+
+    /// Writes down that the history from `since` to `until` (Unix ms) is to go, so that a
+    /// browser that ends before it is gone goes on with it next time.
+    pub fn note_clearing(&mut self, since: i64, until: i64) -> Result<(), ProfileError> {
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for (what, n, one_of) in [("clear since", since, "MIN"), ("clear until", until, "MAX")] {
+            let sql = format!("INSERT INTO stamps (what, n) VALUES (?1, ?2) ON CONFLICT(what) DO UPDATE SET n = {one_of}(n, ?2)");
+            tx.execute(&sql, params![what, n])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Like [`Self::note_clearing`], for what the user clears now: from `since` to this moment.
+    pub fn order_clearing(&mut self, since: Option<SystemTime>) -> Result<(i64, i64), ProfileError> {
+        let (since, until) = (since_ms(since), now_ms());
+        self.note_clearing(since, until)?;
+        Ok((since, until))
+    }
+
+    /// What was to go and may not all be gone.
+    pub fn unfinished_clearing(&self) -> Option<(i64, i64)> {
+        noted(&self.conn)
+    }
+
+    /// Deletes the visits from `since` to `until`, a few at a time: other windows write to the
+    /// same file, and this one does, too, and neither is to wait for long. What is visited
+    /// meanwhile stays.
+    pub fn clear_history_in_steps(&mut self, since: i64, until: i64) -> Result<(), ProfileError> {
+        self.clear_in(since, until, CLEAR_STEP)
+    }
+
+    fn clear_in(&mut self, since: i64, until: i64, step: usize) -> Result<(), ProfileError> {
+        let which = format!("rowid IN (SELECT rowid FROM visits WHERE at >= ?1 AND at <= {until} ORDER BY at, rowid LIMIT {step})");
+        loop {
+            let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let any: bool =
+                tx.query_row("SELECT EXISTS (SELECT 1 FROM visits WHERE at >= ?1 AND at <= ?2)", [since, until], |r| r.get(0))?;
+            if !any {
+                break;
+            }
+            forget_visits(&tx, &which, &since)?;
+            tx.commit()?;
+            std::thread::sleep(CLEAR_PAUSE);
+        }
+        // Addresses without any visit noted, as old profiles have them.
+        loop {
+            let gone = self.conn.execute(
+                &format!(
+                    "DELETE FROM history WHERE rowid IN (SELECT h.rowid FROM history h WHERE h.last_visit >= ?1 AND h.last_visit <= ?2
+                         AND NOT EXISTS (SELECT 1 FROM visits v WHERE v.url = h.url) LIMIT {step})"
+                ),
+                [since, until],
+            )?;
+            if gone == 0 {
+                break;
+            }
+            std::thread::sleep(CLEAR_PAUSE);
+        }
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // (Not if more was ordered meanwhile: whoever does that takes it off.)
+        if noted(&tx) == Some((since, until)) {
+            tx.execute("DELETE FROM stamps WHERE what IN ('clear since', 'clear until')", [])?;
+        }
+        stamp(&tx, News::History)?;
+        tx.commit()?;
+        schema::settle(&self.conn);
+        Ok(())
     }
 
     /// Records history and bookmark changes: to what is there now, whatever other windows did.
@@ -963,6 +1067,40 @@ mod tests {
         let visits: i64 = conn.query_row("SELECT visits FROM history", [], |r| r.get(0)).unwrap();
         assert_eq!(visits, 3, "the newer profile's data is left alone");
         drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_in_steps_leaves_what_comes_meanwhile_and_is_finished_later() {
+        let dir = std::env::temp_dir().join(format!("oxide-steps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut p = Profile::open(&dir).unwrap();
+        for n in 0..20i64 {
+            let url = format!("https://secretword.example/{}", n % 8);
+            p.conn.execute("INSERT INTO visits (url, at) VALUES (?1, ?2)", params![url, 1000 + n]).unwrap();
+            p.conn
+                .execute(
+                    "INSERT OR REPLACE INTO history (url, title, visits, last_visit) VALUES (?1, 'secretword', 2, ?2)",
+                    params![url, 1000 + n],
+                )
+                .unwrap();
+        }
+        p.conn.execute("INSERT INTO visits (url, at) VALUES ('https://kept.example/', 5000)", []).unwrap();
+        p.conn.execute("INSERT INTO history (url, title, visits, last_visit) VALUES ('https://kept.example/', '', 1, 5000)", []).unwrap();
+        p.note_clearing(i64::MIN, 4000).unwrap();
+        // (A browser that ended here finds it again.)
+        drop(p);
+        let p = Profile::open(&dir).unwrap();
+        let (since, until) = p.unfinished_clearing().unwrap();
+        let mut worker = p.second().unwrap();
+        worker.clear_in(since, until, 3).unwrap();
+        assert_eq!(p.history().unwrap().iter().map(|h| h.url.as_str()).collect::<Vec<_>>(), ["https://kept.example/"]);
+        assert_eq!(p.unfinished_clearing(), None);
+        drop((worker, p));
+        for file in std::fs::read_dir(&dir).unwrap().flatten().filter(|f| f.path().is_file()) {
+            let bytes = std::fs::read(file.path()).unwrap();
+            assert!(!bytes.windows(10).any(|w| w == b"secretword"), "{:?}", file.path());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
