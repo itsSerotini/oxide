@@ -12,6 +12,8 @@
   const compiled = new Map();       // inline handler source -> Function
   let readyState = 'loading';
   let currentScript = null;
+  // The script running was loaded on its own (`async`, or put in by a script).
+  let cameByItself = false;
   // What the realms of same-origin windows ask of each other. Every node leads to its
   // realm's: `foreign(n)` is that of a node from another window.
   const realm = { id: 0, window: global };
@@ -2688,7 +2690,7 @@
     let writer = -1;
     if (!opened) {
       if (parsing()) {
-        if (!currentScript || !currentScript.isConnected) return;
+        if (!currentScript || !currentScript.isConnected || cameByItself) return;
         writer = currentScript.__oxideId;
       } else if (currentScript && currentScript.hasAttribute('src')) {
         // A script that loaded on its own can't know where the parser is.
@@ -5858,6 +5860,7 @@
     } catch (e) { reportError(e); }
   };
   global.__oxide_setCurrentScript = (id) => { currentScript = id === null ? null : wrap(id); };
+  global.__oxide_cameByItself = (on) => { cameByItself = on; };
   global.__oxide_lifecycle = (stage) => {
     readyState = stage;
     dispatch(document, new Event('readystatechange'));

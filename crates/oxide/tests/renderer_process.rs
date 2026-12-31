@@ -482,3 +482,42 @@ fn what_sites_keep_goes_through_the_browser() {
     drop((a, b));
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn a_script_that_comes_late_is_run_in_a_renderer_process() {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}/", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut c in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut buf = [0; 4096];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let slow = buf[..n].starts_with(b"GET /slow.js");
+                let (kind, body) = if slow {
+                    std::thread::sleep(Duration::from_millis(700));
+                    ("text/javascript", "document.title += 'late'")
+                } else {
+                    ("text/html", "<body><script>document.title = 'first '</script><script src=/slow.js></script>")
+                };
+                let len = body.len();
+                let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}");
+            });
+        }
+    });
+    let mut loader = Loader::new(oxide_net::HttpsMode::Permissive, Arc::new(|| {})).unwrap();
+    loader.set_renderer(RendererMode::Process { exe: env!("CARGO_BIN_EXE_oxide").into() });
+    let tab = TabId(1);
+    loader.start(tab, 1, Url::parse(&origin).unwrap(), MediaContext::default());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut title = None;
+    while title.as_deref() != Some("firstlate") {
+        assert!(Instant::now() < deadline, "timed out at {title:?}");
+        for ev in loader.drain() {
+            if let LoadEvent::Updated { page, .. } = ev {
+                title = page.title.clone();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}

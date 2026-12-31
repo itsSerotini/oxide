@@ -102,6 +102,11 @@ pub enum HostMsg {
     Resize(oxide_css::media::MediaContext),
     Wants(oxide_js::Wants),
     ScriptLoaded(NodeId, String, Result<Source, String>),
+    /// One of [`PageInit::scripts`] that wasn't there when the page started.
+    PageScript {
+        index: usize,
+        source: Result<Source, String>,
+    },
     /// The answer to [`FromPage::LoadModule`]: a module's URL and source.
     ModuleLoaded(String, Result<Source, String>),
     /// What became of an image a page shows (the answer to [`FromPage::LoadImage`], also

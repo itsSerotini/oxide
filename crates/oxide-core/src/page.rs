@@ -90,9 +90,19 @@ pub struct Page {
     /// `history.pushState` changed `url`.
     pub loaded_from: Url,
     pub media: MediaContext,
-    /// Parser-inserted classic scripts in document order, already fetched.
+    /// Parser-inserted scripts in the order they run. Those that hold up the first picture
+    /// are fetched; the others may still be on their way (see `coming`).
     pub scripts: Arc<Vec<PageScript>>,
+    /// Where the scripts that hadn't arrived come from: whoever runs them takes it.
+    pub coming: Coming,
 }
+
+/// A script that arrived: its place in [`Page::scripts`], and what there is of it.
+pub type Fetched = (usize, Result<Source, String>);
+
+/// What the scripts still being fetched come through, until somebody takes it: a page is
+/// run once, and a second time gets none of them.
+pub type Coming = Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Fetched>>>>;
 
 /// What a document in an `<iframe>` gets from around it.
 #[derive(Debug, Clone)]
@@ -116,7 +126,8 @@ pub struct PageScript {
     pub node: NodeId,
     /// URL for external scripts, `inline` otherwise (for error messages).
     pub name: String,
-    pub source: Result<Source, String>,
+    /// `None`: still being fetched.
+    pub source: Option<Result<Source, String>>,
     /// `<script type=module>`: runs as a module, after the classic scripts.
     pub module: bool,
     /// An external script (`name` is its URL).
@@ -136,7 +147,7 @@ fn referrer_meta(doc: &Document) -> Option<Referrer> {
 /// ones for when it is done (`defer`, and modules), each in document order. `nomodule`
 /// fallbacks are skipped, since modules are supported. So are `async` ones, which hold nothing
 /// up: the page asks for them itself (`Runtime::start_async_scripts`).
-fn collect_scripts(doc: &Document, base: &Url) -> Vec<(NodeId, Option<Url>, String, bool)> {
+fn collect_scripts(doc: &Document, base: &Url) -> Vec<Found> {
     let mut out = Vec::new();
     for n in doc.descendants(Document::ROOT) {
         let Some(e) = doc.element(n) else { continue };
@@ -148,49 +159,86 @@ fn collect_scripts(doc: &Document, base: &Url) -> Vec<(NodeId, Option<Url>, Stri
         if !module && (!oxide_js::is_classic_script(ty.as_deref()) || e.attr("nomodule").is_some()) || oxide_js::is_async_script(e) {
             continue;
         }
+        let waits = e.attr("defer").is_some() && e.attr("src").is_some();
         match e.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
             Some(src) => {
                 if let Ok(u) = base.join(src) {
-                    out.push((n, Some(u), String::new(), module));
+                    // What the parser stops at before there is anything to show.
+                    let in_head = std::iter::successors(doc.parent_element(n), |&p| doc.parent_element(p))
+                        .any(|p| doc.element(p).is_some_and(|e| &*e.name == "head"));
+                    let blocks = !module && !waits && in_head;
+                    out.push((module || waits, Found { node: n, url: Some(u), inline: String::new(), module, blocks }));
                 }
             }
-            None => out.push((n, None, doc.text_content(n), module)),
+            None => out.push((module, Found { node: n, url: None, inline: doc.text_content(n), module, blocks: false })),
         }
     }
-    let waits = |n: NodeId| doc.element(n).is_some_and(|e| e.attr("defer").is_some() && e.attr("src").is_some());
-    out.sort_by_key(|(n, _, _, module)| *module || waits(*n));
-    out
+    out.sort_by_key(|(later, _)| *later);
+    out.into_iter().map(|(_, f)| f).collect()
 }
 
-/// Fetches external scripts concurrently; results stay in document order.
-async fn fetch_scripts(net: NetClient, found: Vec<(NodeId, Option<Url>, String, bool)>, page: Url, asker: Asker) -> Vec<PageScript> {
+/// A `<script>` element found in a document.
+struct Found {
+    node: NodeId,
+    /// `None`: an inline one, whose text is `inline`.
+    url: Option<Url>,
+    inline: String,
+    module: bool,
+    /// The first picture waits for it: classic, in `<head>`, neither `defer` nor `async`.
+    blocks: bool,
+}
+
+/// Fetches the external scripts, all at once. Gives the list back without waiting: what
+/// hasn't arrived has no `source` yet, and comes through the receiver as `(index, source)`.
+/// Dropping the receiver ends the fetches.
+/// Also which of them the first picture waits for.
+fn fetch_scripts(
+    net: NetClient,
+    found: Vec<Found>,
+    page: Url,
+    asker: Asker,
+) -> (Vec<PageScript>, Vec<usize>, tokio::sync::mpsc::UnboundedReceiver<Fetched>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let mut set = tokio::task::JoinSet::new();
-    let mut out: Vec<Option<PageScript>> = vec![None; found.len()];
-    for (i, (node, url, inline, module)) in found.into_iter().enumerate() {
-        match url {
-            None => out[i] = Some(PageScript { node, name: "inline".into(), source: Ok(inline.into()), module, external: false }),
-            Some(u) => {
-                let net = net.clone();
-                let asker = asker.clone();
-                let page = page.clone();
-                set.spawn(async move {
-                    let name = u.to_string();
-                    let source = if module {
-                        crate::script::fetch_module(&net, &u, &page, &asker).await
-                    } else {
-                        fetch_script(&net, u, &page, &asker).await
-                    };
-                    (i, PageScript { node, name, source, module, external: true })
-                });
+    let mut out = Vec::with_capacity(found.len());
+    let mut needed = Vec::new();
+    for (i, Found { node, url, inline, module, blocks }) in found.into_iter().enumerate() {
+        let Some(u) = url else {
+            out.push(PageScript { node, name: "inline".into(), source: Some(Ok(inline.into())), module, external: false });
+            continue;
+        };
+        out.push(PageScript { node, name: u.to_string(), source: None, module, external: true });
+        if blocks {
+            needed.push(i);
+        }
+        let (net, asker, page) = (net.clone(), asker.clone(), page.clone());
+        set.spawn(async move {
+            let source = if module {
+                crate::script::fetch_module(&net, &u, &page, &asker).await
+            } else {
+                fetch_script(&net, u, &page, &asker).await
+            };
+            (i, source)
+        });
+    }
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                done = set.join_next() => match done {
+                    Some(Ok(s)) => {
+                        if tx.send(s).is_err() {
+                            break;
+                        }
+                    }
+                    // (A fetch that panicked: whoever waits gives up on it at the end.)
+                    Some(Err(_)) => {}
+                    None => break,
+                },
+                () = tx.closed() => break,
             }
         }
-    }
-    while let Some(r) = set.join_next().await {
-        if let Ok((i, s)) = r {
-            out[i] = Some(s);
-        }
-    }
-    out.into_iter().flatten().collect()
+    });
+    (out, needed, rx)
 }
 
 /// Fetches one script (parser and dynamically inserted ones) for a document whose origin
@@ -605,10 +653,8 @@ pub async fn load_page_with(
     let base = sheets::base_url(&document, &loaded_from);
     crate::ahead::follow(net, crate::ahead::hints(&document, &base, &media), principal.url(), &asker);
     // Scripts are fetched beside them, and run later on the tab's script thread.
-    let mut scripts = tokio::task::JoinSet::new();
-    if !sandbox.no_scripts {
-        scripts.spawn(fetch_scripts(net.clone(), collect_scripts(&document, &base), principal.url().clone(), asker.clone()));
-    }
+    let found = if sandbox.no_scripts { Vec::new() } else { collect_scripts(&document, &base) };
+    let (mut scripts, needed, mut arriving) = fetch_scripts(net.clone(), found, principal.url().clone(), asker.clone());
     let store = Arc::new(SheetStore::default());
     let mut set = tokio::task::JoinSet::new();
     let turns = Arc::new(tokio::sync::Semaphore::new(SHEETS_AT_A_TIME));
@@ -653,8 +699,18 @@ pub async fn load_page_with(
     stats.style_rules = sheets.iter().map(Stylesheet::style_rule_count).sum();
 
     tracing::trace!(url = %final_url, "stylesheets are there");
-    let scripts = scripts.join_next().await.and_then(Result::ok).unwrap_or_default();
-    let scripts = Arc::new(scripts);
+    // Those the first picture waits for; the others are taken if they are here already.
+    let mut needed: std::collections::HashSet<usize> = needed.into_iter().filter(|&i| scripts[i].source.is_none()).collect();
+    while !needed.is_empty() {
+        let Some((i, source)) = arriving.recv().await else { break };
+        needed.remove(&i);
+        scripts[i].source = Some(source);
+    }
+    while let Ok((i, source)) = arriving.try_recv() {
+        scripts[i].source = Some(source);
+    }
+    let rest = scripts.iter().any(|s| s.source.is_none()).then_some(arriving);
+    let (scripts, coming) = (Arc::new(scripts), Arc::new(std::sync::Mutex::new(rest)));
 
     tracing::trace!(url = %final_url, "scripts are there");
     // 4. Cascade (rayon inside, so keep it off the async workers).
@@ -713,6 +769,7 @@ pub async fn load_page_with(
         sheet_store: store,
         loaded_from,
         scripts,
+        coming,
         status,
         http_version,
         content_type,
@@ -736,11 +793,31 @@ pub fn load_blocking(url: Url, media: MediaContext) -> Result<Page, PageError> {
         .map_err(|e| NetError::Http(e.to_string()))?;
     rt.block_on(async {
         let net = NetClient::new(oxide_net::HttpsMode::HttpsOnly);
-        load_page(&net, url, media, Arc::new(|_| {})).await
+        let mut page = load_page(&net, url, media, Arc::new(|_| {})).await?;
+        // (The runtime, and with it the fetches, ends with this.)
+        page.all_scripts().await;
+        Ok(page)
     })
 }
 
 impl Page {
+    /// Waits for every script that is still on its way, for who needs them all at once.
+    pub async fn all_scripts(&mut self) {
+        let Some(mut arriving) = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let scripts = Arc::make_mut(&mut self.scripts);
+        let mut missing = scripts.iter().filter(|s| s.source.is_none()).count();
+        while missing > 0 {
+            let Some((i, source)) = arriving.recv().await else { break };
+            missing -= 1;
+            if let Some(s) = scripts.get_mut(i) {
+                s.source = Some(source);
+            }
+        }
+        for s in scripts.iter_mut().filter(|s| s.source.is_none()) {
+            s.source = Some(Err("not fetched".into()));
+        }
+    }
+
     /// The site it is of, for the tabs it opens or takes elsewhere.
     pub fn site(&self) -> String {
         self.principal.site()

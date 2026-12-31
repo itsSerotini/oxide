@@ -307,7 +307,7 @@ fn load_with_scripts(
         }
         let settled = |p: &oxide_core::page::Page| match opts.until {
             Some(text) => p.dump(opts.lines).contains(text),
-            None => last_change.elapsed() > settle,
+            None => last_change.elapsed() > settle && loader.host(tab).is_none_or(|h| h.scripts_ran()),
         };
         if page.as_ref().is_some_and(|p| settled(p)) {
             break;

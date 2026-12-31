@@ -519,7 +519,10 @@ impl Runtime {
     fn run_one_loaded(&mut self, node: NodeId, source: Result<Source, String>, url: &str) {
         match source {
             Ok(src) => {
+                // (It can't `document.write` into a page still being read.)
+                self.call_global("__oxide_cameByItself", &[Value::from(true)]);
                 self.run_source(Some(node), &src, url);
+                self.call_global("__oxide_cameByItself", &[Value::from(false)]);
                 self.fire(node, "load");
             }
             Err(e) => {

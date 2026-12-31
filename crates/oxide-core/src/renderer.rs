@@ -11,6 +11,7 @@
 //! 3. forward network requests and console output to the browser;
 //! 4. if the DOM or the interaction state changed, send an [`FromPage::Update`].
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
@@ -24,6 +25,7 @@ use crate::ipc::{
     Ask, Blob, FetchRequest, FormPost, FromPage, HostMsg, MotionUpdate, PageInit, PicturePixels, PointerAsk, ToPage, read_frame,
     write_frame,
 };
+use crate::page::PageScript;
 
 /// The renderer's connection to the browser.
 pub trait Link: Send + Sync {
@@ -303,6 +305,8 @@ struct Doc {
     /// The `<iframe>`s that had their `load`.
     frames: std::collections::HashSet<NodeId>,
     scripts: usize,
+    /// Those of them still to run, each with its place in [`PageInit::scripts`].
+    queue: VecDeque<(usize, PageScript)>,
     start: Instant,
 }
 
@@ -316,7 +320,7 @@ struct Renderer {
 
 /// Runs the page, and the frames the browser puts in it, until `rx` closes (the browser
 /// dropped it or navigated away).
-pub fn run_page(init: PageInit, rx: Receiver<(u64, ToPage)>, link: Arc<dyn Link>) {
+pub fn run_page(mut init: PageInit, rx: Receiver<(u64, ToPage)>, link: Arc<dyn Link>) {
     crate::sampler::start_if_requested();
     let start = Instant::now();
     // The inbox thread answers hang pings from the start: building the runtime (the
@@ -352,9 +356,12 @@ pub fn run_page(init: PageInit, rx: Receiver<(u64, ToPage)>, link: Arc<dyn Link>
         load: Load::Scripts,
         frames: Default::default(),
         scripts: init.scripts.len(),
+        queue: VecDeque::new(),
         start,
     };
-    r.start(page, &init, || progress.set_compiling(false));
+    // (Not kept: what a script is made of goes once it has run.)
+    let scripts = std::mem::take(&mut init.scripts);
+    r.start(page, &init, scripts, || progress.set_compiling(false));
 
     loop {
         // No script can run any more: end this page (the browser reports why).
@@ -401,8 +408,8 @@ impl Renderer {
         self.docs.iter().position(|d| d.no == no)
     }
 
-    /// Runs a new document's scripts. `ready` is called when its runtime is set up.
-    fn start(&mut self, doc: Doc, init: &PageInit, ready: impl FnOnce()) {
+    /// Starts a new document's scripts. `ready` is called when its runtime is set up.
+    fn start(&mut self, mut doc: Doc, init: &PageInit, scripts: Arc<Vec<PageScript>>, ready: impl FnOnce()) {
         let (rt, link) = (&mut self.rt, doc.link.clone());
         rt.select(doc.realm);
         rt.set_cookie_store(Arc::new(CookieBridge(link.clone())));
@@ -424,27 +431,44 @@ impl Renderer {
         ready();
 
         let (no, loaded) = (doc.no, doc.load == Load::Done);
-        self.docs.push(doc);
         // They are in the order they run in; module scripts do once their imports have loaded.
-        let scripts = if init.no_scripts || loaded { &[][..] } else { &init.scripts[..] };
+        if !init.no_scripts && !loaded {
+            doc.queue = Arc::unwrap_or_clone(scripts).into_iter().enumerate().collect();
+        }
+        // The parser's own, all of them: one a page moves before its turn isn't a new one.
+        for (_, s) in &doc.queue {
+            self.rt.mark_script(s.node);
+        }
+        self.docs.push(doc);
         if !init.no_scripts && !loaded {
             self.rt.start_async_scripts();
             self.service(no);
         }
-        for s in scripts {
-            if s.module {
-                self.rt.run_module(Some(s.node), s.external.then_some(s.name.as_str()), s.source.clone());
-                self.service(no);
-                continue;
+        self.run_ready(no);
+        self.settle();
+    }
+
+    /// Runs the document's scripts in their order, as far as they are here: one that is
+    /// still coming holds up those behind it.
+    fn run_ready(&mut self, no: u64) {
+        // (Selected again for each: a script can close the frame it is in.)
+        while let Some(i) = self.select(no) {
+            let d = &mut self.docs[i];
+            if d.queue.front().is_none_or(|(_, s)| s.source.is_none()) {
+                return;
             }
-            self.rt.mark_script(s.node);
-            match &s.source {
-                Ok(src) => self.rt.run_source(Some(s.node), src, &s.name),
-                Err(e) => link.send(FromPage::Log(oxide_js::LogLevel::Warn, format!("script {} failed to load: {e}", s.name))),
+            let Some((_, s)) = d.queue.pop_front() else { return };
+            let Some(source) = s.source else { return };
+            if s.module {
+                self.rt.run_module(Some(s.node), s.external.then_some(s.name.as_str()), source);
+            } else {
+                match source {
+                    Ok(src) => self.rt.run_source(Some(s.node), &src, &s.name),
+                    Err(e) => d.link.send(FromPage::Log(oxide_js::LogLevel::Warn, format!("script {} failed to load: {e}", s.name))),
+                }
             }
             self.service(no);
         }
-        self.settle();
     }
 
     /// Reports what every document did since the last time.
@@ -476,7 +500,7 @@ impl Renderer {
     fn finish_loading(&mut self, no: u64) {
         let Some(i) = self.select(no) else { return };
         match self.docs[i].load {
-            Load::Scripts if !self.rt.modules_pending() => {
+            Load::Scripts if self.docs[i].queue.is_empty() && !self.rt.modules_pending() => {
                 // Without scripts there is nothing to measure.
                 let wait = if self.docs[i].scripts > 0 || self.docs[i].place.is_none() { LAYOUT_WAIT } else { Duration::ZERO };
                 self.docs[i].load = Load::Layout(Instant::now() + wait);
@@ -536,7 +560,7 @@ impl Renderer {
 
     fn receive(&mut self, no: u64, msg: Inbox) {
         if let Inbox::Open { parent, node, init } = msg {
-            return self.open(no, parent, node, &init);
+            return self.open(no, parent, node, *init);
         }
         // Messages for a document that has closed meanwhile have nobody to go to.
         let Some(i) = self.select(no) else { return };
@@ -572,6 +596,12 @@ impl Renderer {
                     m.media_data(player, id, result);
                 }
             }
+            Inbox::Host(HostMsg::PageScript { index, source }) => {
+                if let Some((_, s)) = self.docs[i].queue.iter_mut().find(|(n, s)| *n == index && s.source.is_none()) {
+                    s.source = Some(source);
+                    self.run_ready(no);
+                }
+            }
             Inbox::Host(HostMsg::FrameLoaded { node, remote }) => {
                 if !self.rt.is_connected(node) {
                     return;
@@ -593,7 +623,7 @@ impl Renderer {
     }
 
     /// Shows a document in the `<iframe>` element `node` of document `parent`.
-    fn open(&mut self, no: u64, parent: u64, node: NodeId, init: &PageInit) {
+    fn open(&mut self, no: u64, parent: u64, node: NodeId, mut init: PageInit) {
         let start = Instant::now();
         let Some(p) = self.find(parent) else { return };
         let Some(link) = self.docs[p].link.for_document(no) else { return };
@@ -623,9 +653,11 @@ impl Renderer {
             load: if loaded { Load::Done } else { Load::Scripts },
             frames: Default::default(),
             scripts: init.scripts.len(),
+            queue: VecDeque::new(),
             start,
         };
-        self.start(doc, init, || ());
+        let scripts = std::mem::take(&mut init.scripts);
+        self.start(doc, &init, scripts, || ());
         // (Nothing yet, if a script has already said what the element is to show instead.)
         if loaded && let Some(i) = self.find(no) {
             let source = |d: &oxide_html::Document| crate::frames::iframe_source(d, node, &init.base);
@@ -810,7 +842,12 @@ fn handle(rt: &mut Runtime, msg: HostMsg, link: &dyn Link) {
         HostMsg::Traverse(entry) => rt.traverse_history(entry),
         HostMsg::Motion { node, part, event, name, elapsed } => rt.motion_event(node, part, &event, &name, elapsed),
         // `Renderer::receive` has these.
-        HostMsg::Ping(_) | HostMsg::Eval(_) | HostMsg::MediaClock { .. } | HostMsg::MediaData { .. } | HostMsg::FrameLoaded { .. } => {}
+        HostMsg::Ping(_)
+        | HostMsg::Eval(_)
+        | HostMsg::MediaClock { .. }
+        | HostMsg::MediaData { .. }
+        | HostMsg::FrameLoaded { .. }
+        | HostMsg::PageScript { .. } => {}
     }
 }
 

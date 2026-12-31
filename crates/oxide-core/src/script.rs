@@ -198,7 +198,11 @@ pub struct ScriptHandle {
     closing: Arc<AtomicBool>,
     /// How often its page has sent something that isn't just a question.
     sent: Arc<AtomicU64>,
+    /// Its page's parser-inserted scripts have run.
+    ran: Arc<AtomicBool>,
     documents: Arc<Documents>,
+    /// What brings it the scripts that weren't there when it started.
+    forwarder: Option<tokio::task::AbortHandle>,
     /// Its pictures, which its renderer decodes.
     images: Arc<crate::image::ImageStore>,
     principal: Principal,
@@ -214,6 +218,11 @@ impl ScriptHandle {
             let _ = self.broker.send(BrokerMsg::Containers(geometry.clone()));
         }
         self.to_page.send(ToPage::Host(msg))
+    }
+
+    /// Whether the scripts the page came with have run, which some may still be fetched for.
+    pub fn scripts_ran(&self) -> bool {
+        self.ran.load(Ordering::Relaxed)
     }
 
     /// How often the page has sent a form or another request with contents.
@@ -281,6 +290,10 @@ impl Drop for ScriptHandle {
         // An exit we caused isn't a crash.
         self.closing.store(true, Ordering::SeqCst);
         self.images.close();
+        // Nobody waits for its scripts: their fetches end.
+        if let Some(f) = self.forwarder.take() {
+            f.abort();
+        }
         self.documents.routes().remove(&self.to_page.doc);
         self.documents.files.forget(self.to_page.doc);
         if self.is_attached() {
@@ -378,6 +391,32 @@ fn for_a_window(url: &str) -> Option<String> {
     (u.as_str() == "about:blank" || matches!(u.scheme(), "https" | "http") && u.as_str().len() <= MAX_URL).then(|| u.into())
 }
 
+/// Sends a page's renderer the scripts that weren't there yet when it started, as they come.
+fn forward_scripts(page: &Page, to: PageSender, rt: &tokio::runtime::Handle) -> Option<tokio::task::AbortHandle> {
+    let mut missing: std::collections::HashSet<usize> =
+        page.scripts.iter().enumerate().filter(|(_, s)| s.source.is_none()).map(|(i, _)| i).collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let arriving = page.coming.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let task = rt.spawn(async move {
+        if let Some(mut arriving) = arriving {
+            while !missing.is_empty() {
+                let Some((index, source)) = arriving.recv().await else { break };
+                missing.remove(&index);
+                if !to.send(ToPage::Host(HostMsg::PageScript { index, source })) {
+                    return;
+                }
+            }
+        }
+        // Nothing else is going to bring these, and no page waits for ever.
+        for index in missing {
+            to.send(ToPage::Host(HostMsg::PageScript { index, source: Err("not fetched".into()) }));
+        }
+    });
+    Some(task.abort_handle())
+}
+
 /// Starts the renderer for `page` and its broker, which sends to `events`, or with `attach` has the renderer of the
 /// parent run it too, for that `<iframe>` element of its document. `None` if that fails.
 #[allow(clippy::too_many_arguments)]
@@ -463,6 +502,7 @@ pub fn spawn(
             (sender, Some(child))
         }
     };
+    let forwarder = forward_scripts(&page, to_page.clone(), &rt);
     let (principal, top, images) = (page.principal.clone(), page.asker.top.clone(), page.images.clone());
     images.open({
         let to_page = to_page.clone();
@@ -485,8 +525,10 @@ pub fn spawn(
         databases,
     );
     let sent = Arc::new(AtomicU64::new(0));
+    let ran = Arc::new(AtomicBool::new(false));
     let broker = Broker {
         sent: sent.clone(),
+        ran: ran.clone(),
         files: documents.files.clone(),
         me: broker_tx.clone(),
         sheets_requested: Default::default(),
@@ -549,7 +591,7 @@ pub fn spawn(
             }
         })
         .ok()?;
-    Some(ScriptHandle { to_page, broker: broker_tx, nav, child, closing, sent, documents, images, principal, top })
+    Some(ScriptHandle { to_page, broker: broker_tx, nav, child, closing, sent, ran, documents, forwarder, images, principal, top })
 }
 
 /// Starts `exe --renderer`, sends it the page and pumps its messages to the broker.
@@ -611,6 +653,7 @@ fn launch(
 struct Broker {
     /// See [`ScriptHandle::sent`].
     sent: Arc<AtomicU64>,
+    ran: Arc<AtomicBool>,
     tab: TabId,
     /// The files the renderer's documents were given.
     files: Arc<Files>,
@@ -1361,6 +1404,8 @@ impl Broker {
                 }
             }
             FromPage::ScriptsRan { count, ms } => {
+                self.ran.store(true, Ordering::Relaxed);
+                (self.wake)();
                 tracing::info!(url = %self.page.url, scripts = count, ms, "scripts ran");
             }
             FromPage::ScrollTo { x, y, smooth } => {
@@ -1704,6 +1749,7 @@ impl Broker {
             media: p.media,
             // Already executed: snapshots never rerun scripts.
             scripts: Arc::new(Vec::new()),
+            coming: Default::default(),
         });
         self.page = snapshot.clone();
         self.draw_svgs(&snapshot);

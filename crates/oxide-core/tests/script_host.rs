@@ -1389,3 +1389,129 @@ fn a_frame_that_meets_a_file_stays_as_it_is() {
     assert!(f.page().is_some_and(|p| p.document.descendants(Document::ROOT).any(|n| p.document.text_content(n) == "x")));
     assert!(loader.is_attached(full) || loader.has_host(full), "its scripts go on");
 }
+
+/// A server of scripts that come after a while, or never (`u64::MAX`). `None`: not found.
+fn serve_late(files: &'static [(&'static str, u64, Option<&'static str>)]) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut c in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let (mut head, mut buf) = (Vec::new(), [0; 1024]);
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut buf) {
+                        Ok(n) if n > 0 => head.extend_from_slice(&buf[..n]),
+                        _ => return,
+                    }
+                }
+                let head = String::from_utf8_lossy(&head);
+                let path = head.split(' ').nth(1).unwrap_or_default();
+                let found = files.iter().find(|f| f.0 == path);
+                if let Some(&(_, wait, _)) = found {
+                    std::thread::sleep(Duration::from_millis(wait.min(60_000)));
+                }
+                let kind = if path.ends_with(".js") { "text/javascript" } else { "text/html" };
+                let (status, body) = found.and_then(|f| f.2).map_or(("404 Not Found", ""), |b| ("200 OK", b));
+                let len = body.len();
+                let _ = write!(c, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}");
+            });
+        }
+    });
+    origin
+}
+
+#[test]
+fn scripts_that_come_late_hold_up_those_behind_them_and_not_the_page() {
+    let origin = serve_late(&[
+        (
+            "/",
+            0,
+            Some(
+                "<head><script src=/a.js></script></head><body><script>document.title += 'b'</script>\
+                 <script src=/d.js defer></script><script type=module src=/m.js></script>\
+                 <script src=/gone.js></script><script src=/c.js></script><script>document.title += 'e'</script>",
+            ),
+        ),
+        ("/a.js", 200, Some("document.title = 'a'")),
+        ("/c.js", 1500, Some("document.title += 'c'")),
+        ("/d.js", 0, Some("document.title += 'd'")),
+        ("/m.js", 0, Some("document.title += 'm'")),
+    ]);
+    let mut loader = Loader::new(HttpsMode::Permissive, Arc::new(|| {})).unwrap();
+    let tab = TabId(1);
+    loader.start(tab, 1, Url::parse(&origin).unwrap(), MediaContext::default());
+    let page = wait(&mut loader, |e| match e {
+        LoadEvent::Done { result, .. } => Some(result.clone().expect("the page loads")),
+        _ => None,
+    });
+    // Shown before the slow one in the body had come, and after the one in `<head>`.
+    let here = |name: &str| page.scripts.iter().find(|s| s.name.ends_with(name)).map(|s| s.source.is_some());
+    assert_eq!((here("/a.js"), here("/c.js")), (Some(true), Some(false)));
+    let mut frames = oxide_core::frames::FrameTree::default();
+    run_frames(&mut loader, &mut frames, tab, page, |p, _| p.title.as_deref() == Some("abcedm"));
+    loader.cancel(TabId(1));
+}
+
+#[test]
+fn a_script_that_never_comes_doesnt_keep_the_page_away() {
+    let origin = serve_late(&[
+        (
+            "/",
+            0,
+            Some(
+                "<head><script src=/never.js defer></script></head><body><p>here</p><script>\
+                 addEventListener('DOMContentLoaded', () => document.title = 'ready'); document.title = 'shown'</script>",
+            ),
+        ),
+        ("/never.js", u64::MAX, Some("")),
+    ]);
+    let started = Instant::now();
+    let (mut loader, _, page) = run_until_title(&origin, "shown");
+    assert!(started.elapsed() < Duration::from_secs(8));
+    assert_eq!(page.title.as_deref(), Some("shown"));
+    loader.cancel(TabId(1));
+}
+
+#[test]
+fn the_user_agent_scripts_see_is_what_requests_begin_with() {
+    let (mut loader, _, page) = load(
+        "<script>
+           const from = URL.createObjectURL(new Blob(['postMessage(navigator.userAgent)']));
+           new Worker(from).onmessage = e => document.title = navigator.userAgent + '|' + e.data;
+         </script>",
+    );
+    let page = if page.title.is_some() {
+        page
+    } else {
+        loop {
+            let next = updated(&mut loader);
+            if next.title.is_some() {
+                break next;
+            }
+        }
+    };
+    let title = page.title.as_deref().unwrap();
+    let (page_says, worker_says) = title.split_once('|').unwrap();
+    assert_eq!(page_says, worker_says);
+    assert!(oxide_net::USER_AGENT.starts_with(page_says), "{page_says}");
+}
+
+#[test]
+fn a_script_still_coming_is_the_parsers_wherever_the_page_moves_it() {
+    let origin = serve_late(&[
+        (
+            "/",
+            0,
+            Some(
+                "<body><div id=x><script src=/slow.js></script><script>document.title += 'u'</script></div>\
+                 <script async src=/move.js></script>",
+            ),
+        ),
+        ("/slow.js", 1500, Some("document.title += 's'")),
+        ("/move.js", 100, Some("document.body.appendChild(document.getElementById('x')); document.write('<p id=written></p>')")),
+    ]);
+    let (mut loader, _, page) = run_until_title(&origin, "su");
+    assert!(page.document.descendants(Document::ROOT).all(|n| page.document.element(n).is_none_or(|e| e.id.as_deref() != Some("written"))));
+    loader.cancel(TabId(1));
+}
