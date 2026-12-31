@@ -1141,7 +1141,7 @@ fn cascade_levels(
                             children = match was {
                                 None => Children::Everything,
                                 Some(o) if Arc::ptr_eq(o, &new) => Children::Marked,
-                                Some(o) if inherited_differs(o, &new) || holds_items(o) != holds_items(&new) => Children::All,
+                                Some(o) if inherited_differs(o, &new) || o.holds_items != new.holds_items => Children::All,
                                 Some(_) => Children::Inheriting,
                             };
                         }
@@ -1177,11 +1177,6 @@ fn cascade_levels(
         std::mem::swap(&mut level, &mut next);
     }
     Some(count)
-}
-
-/// Whether it makes blocks of its children.
-fn holds_items(s: &ComputedStyle) -> bool {
-    matches!(s.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid)
 }
 
 /// The first difference between two sets of styles for `doc`.
@@ -1252,7 +1247,7 @@ mod tests {
                 8 => ("id", r.pick(&["i", "j"]).to_string()),
                 9 => (
                     "style",
-                    r.pick(&["color: red", "--v: 9px", "display: flex", "font-size: 30px", "zoom: 2", "display: inherit", ""]).to_string(),
+                    r.pick(&["color: red", "--v: 9px", "display: flex", "display: contents", "font-size: 30px", "zoom: 2", "display: inherit", ""]).to_string(),
                 ),
                 10 => (
                     r.pick(&[

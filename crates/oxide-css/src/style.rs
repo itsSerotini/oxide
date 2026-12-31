@@ -492,6 +492,9 @@ pub struct ComputedStyle {
     /// The painter moves or fades it (set by [`crate::animate`], not by the cascade).
     pub composited: Option<crate::animate::Composited>,
     pub display: Display,
+    /// What is in it are items of a flex container or a grid: it is one, or it is in one and
+    /// has no box itself (`display: contents`).
+    pub(crate) holds_items: bool,
     pub position: Position,
     /// Out of flow, it would be in a line otherwise (`display` doesn't tell any more).
     pub from_line: bool,
@@ -752,6 +755,7 @@ impl ComputedStyle {
             width_limits: (None, None),
             in_ch: [0.0; 4],
             display: Display::Inline,
+            holds_items: false,
             position: Position::Static,
             from_line: false,
             float: Float::None,
@@ -3638,11 +3642,15 @@ fn cascade_one(
     if s.position == Position::Absolute || s.position == Position::Fixed {
         s.float = Float::None;
     }
-    let parent_is_container = matches!(parent.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
     s.from_line = matches!(s.position, Position::Absolute | Position::Fixed) && s.display.is_inline_level();
-    if is_root || s.float != Float::None || matches!(s.position, Position::Absolute | Position::Fixed) || parent_is_container {
+    if is_root || s.float != Float::None || matches!(s.position, Position::Absolute | Position::Fixed) || parent.holds_items {
         s.display = s.display.blockify();
     }
+    s.holds_items = match s.display {
+        Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid => true,
+        Display::Contents => parent.holds_items,
+        _ => false,
+    };
     // Beside an axis that scrolls, `visible` is `auto` (CSS Overflow §3.1); `clip` stays.
     let scrolls = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
     let with = |o: Overflow, other: Overflow| match o {
@@ -4935,6 +4943,14 @@ mod tests {
             "nothing outside is seen"
         );
         assert_eq!((p.max_width, p.min_width), (px(7.0), px(6.0)));
+    }
+
+    #[test]
+    fn what_is_in_contents_is_an_item_of_the_container_around() {
+        // The logo of web.dev: a `<picture>` without a box, in a flex container.
+        let html = "<div><picture><img id=a></picture></div><p><picture><img id=b></picture></p>";
+        let (d, s) = styles(html, "div { display: flex } picture { display: contents }");
+        assert_eq!((by_id(&d, &s, "a").display, by_id(&d, &s, "b").display), (Display::Block, Display::InlineBlock));
     }
 
     #[test]
