@@ -783,6 +783,7 @@ impl FrameTree {
             | LoadEvent::Navigate { tab, nav, .. }
             | LoadEvent::History { tab, nav, .. }
             | LoadEvent::OpenTab { tab, nav, .. }
+            | LoadEvent::External { tab, nav, .. }
             | LoadEvent::TellWindow { tab, nav, .. }
             | LoadEvent::Download { tab, nav, .. }
             | LoadEvent::SaveData { tab, nav, .. }
@@ -876,6 +877,7 @@ impl FrameTree {
             | LoadEvent::Site { .. }
             | LoadEvent::OpenTab { .. }
             | LoadEvent::TellWindow { .. }
+            | LoadEvent::External { .. }
             | LoadEvent::Download { .. }
             | LoadEvent::SaveData { .. }
             | LoadEvent::Menu { .. }

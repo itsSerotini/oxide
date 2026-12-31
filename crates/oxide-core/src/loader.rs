@@ -22,6 +22,12 @@ use crate::watchdog::WatchdogConfig;
 
 #[derive(Debug)]
 pub enum LoadEvent {
+    /// The page `(tab, nav)` leads to an address another program opens ([`crate::external`]).
+    External {
+        tab: TabId,
+        nav: u64,
+        url: String,
+    },
     Progress {
         tab: TabId,
         nav: u64,

@@ -1220,6 +1220,11 @@ impl Broker {
         }
     }
 
+    fn ask_another(&self, url: String) {
+        self.events.send(LoadEvent::External { tab: self.tab, nav: self.nav, url });
+        (self.wake)();
+    }
+
     fn refuse_download(&self) {
         self.refuse("This frame is sandboxed without `allow-downloads`: it can't save files.");
     }
@@ -1251,6 +1256,10 @@ impl Broker {
             FromPage::Update { .. } => unreachable!("updates are batched in run()"),
             FromPage::Picture(..) | FromPage::Frame { .. } | FromPage::FrameEnd { .. } => {} // `run_batch` has these
             FromPage::Navigate { url, post, replace, sandbox } => {
+                // Another program's: the window asks, and the page hears nothing of it.
+                if let Some(url) = crate::external::external(&url) {
+                    return self.ask_another(url);
+                }
                 // Where a page may lead, and nothing of the browser's own.
                 let to = Url::parse(&url).or_else(|_| self.page.url.join(&url)).ok();
                 let to = to.filter(|u| matches!(u.scheme(), "http" | "https" | "data" | "about") && u.as_str().len() <= MAX_URL);
@@ -1263,6 +1272,9 @@ impl Broker {
                 (self.wake)();
             }
             FromPage::OpenTab(oxide_js::OpenTab { url, target, window, post }) => {
+                if let Some(url) = crate::external::external(&url) {
+                    return self.ask_another(url);
+                }
                 // (None: the window as it is.)
                 let url = if url.is_empty() { Some(url) } else { for_a_window(&url) };
                 let Some(url) = url.filter(|_| target.len() <= MAX_NAME) else { return };
@@ -1273,6 +1285,9 @@ impl Broker {
             }
             FromPage::TellWindow { target, mut ask } => {
                 if let oxide_js::WindowAsk::Go(url) = &mut ask {
+                    if let Some(url) = crate::external::external(url) {
+                        return self.ask_another(url);
+                    }
                     let Some(to) = for_a_window(url) else { return };
                     *url = to;
                 }

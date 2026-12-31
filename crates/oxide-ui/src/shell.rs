@@ -617,6 +617,18 @@ impl Shell {
                     self.picker = None;
                 }
             }
+            Action::Navigate { tab, url, new_tab } if oxide_core::external::external(&url).is_some() => {
+                // (No empty tab for it: the question is over the page the link is in.)
+                let _ = new_tab;
+                let site = self.page_of(tab).map(|(_, p)| p.site()).unwrap_or_default();
+                crate::questions::own_link(self, tab, site, &url);
+            }
+            Action::Go { url, .. } if oxide_core::external::external(&url).is_some() => {
+                self.bar_menu = None;
+                if let Some(tab) = active {
+                    crate::questions::own_link(self, tab, String::new(), &url);
+                }
+            }
             Action::Navigate { tab, url, new_tab } => {
                 // A link of that page.
                 let by = Some(self.page_of(tab).map(|(_, p)| p.site()).unwrap_or_default());

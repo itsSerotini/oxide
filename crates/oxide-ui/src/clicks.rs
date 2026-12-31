@@ -161,6 +161,10 @@ impl Clicks {
 
     /// Does what a page wants with other windows. Other events come back.
     pub fn windows(&mut self, ev: LoadEvent, shell: &mut Shell, loader: &mut Loader, changed: &mut bool) -> Option<LoadEvent> {
+        if let LoadEvent::External { tab, nav, url } = &ev {
+            *changed |= crate::questions::page_link(shell, self, (*tab, *nav), url);
+            return None;
+        }
         let (LoadEvent::OpenTab { tab, nav, .. } | LoadEvent::TellWindow { tab, nav, .. }) = &ev else { return Some(ev) };
         let from = (*tab, *nav);
         let (_, page) = shell.page_of(from.0).filter(|(n, _)| *n == from.1)?;
@@ -764,7 +768,12 @@ pub(crate) mod tests {
         let mut b = Bench::new("asks", ASKS, INNER_ASKS);
         let tab = b.tab;
         let nav = b.shell.page_of(tab).unwrap().0;
-        let asked = |b: &Bench| b.shell.questions.of(tab, nav).map(|q| (q.power, q.site.clone()));
+        let asked = |b: &Bench| {
+            b.shell.questions.of(tab, nav).map(|q| match q.what {
+                crate::questions::What::Power { power, .. } => (power, q.site.clone()),
+                _ => unreachable!("only powers are asked about here"),
+            })
+        };
         // By itself a page gets nobody asked, whatever its scripts say of clicks.
         b.by_script(tab, "notify");
         b.until(|b| b.title(tab) == "n default");
@@ -808,6 +817,40 @@ pub(crate) mod tests {
         b.run(tab, "document.title = 'x'");
         b.click(tab, "read");
         b.until(|b| b.title(tab) == "r NotAllowedError");
+    }
+
+    #[test]
+    fn a_link_for_another_program_is_asked_about_every_time() {
+        use crate::questions::{Done, QuestionAction, Said, What, answer};
+        const OUTER: &str = "<title>ready</title><a id=mail href='mailto:a@b.com'>mail</a><iframe name=f src='OTHER/inner'></iframe>";
+        let mut b = Bench::new("mail", OUTER, "<title>in</title><a id=mail href='mailto:x@y.com'>mail</a>");
+        let (tab, f) = (b.tab, b.frame_named("f"));
+        let nav = b.shell.page_of(tab).unwrap().0;
+        let link = |b: &Bench| {
+            let q = b.shell.questions.of(tab, nav)?;
+            let What::Link { url, program } = &q.what else { return None };
+            Some((b.shell.questions.number(tab, nav)?, url.clone(), program.is_some()))
+        };
+        // A script alone gets nobody asked, and neither does a frame of another site.
+        b.by_script(tab, "mail");
+        b.settle();
+        b.click(f, "mail");
+        b.settle();
+        assert_eq!(link(&b), None);
+        assert_eq!(b.title(tab), "ready", "the page stays");
+        for said in [Said::Nothing, Said::Allow] {
+            b.click(tab, "mail");
+            b.until(|b| link(b).is_some());
+            let (number, url, there_is_one) = link(&b).unwrap();
+            assert_eq!(url, "mailto:a@b.com");
+            let done = answer(&mut b.shell, QuestionAction(number, said));
+            let open = said == Said::Allow && there_is_one;
+            assert_eq!(done, if open { Done::Open(url) } else { Done::Nothing });
+        }
+        // What the user types needs no click in a page.
+        b.shell.apply(crate::shell::Action::Go { url: "tel:123".into(), new_tab: false }, std::time::Instant::now());
+        assert_eq!(link(&b).map(|l| l.1).as_deref(), Some("tel:123"));
+        assert_eq!(b.title(tab), "ready");
     }
 
     #[test]

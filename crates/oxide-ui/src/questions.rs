@@ -9,6 +9,9 @@
 //!   answer is kept; closing the question isn't one.
 //! - **What a page can't do** is lead a click onto the answer: the buttons take none in the
 //!   moment after they appear ([`Shown`]).
+//!
+//! A link another program opens (`mailto:`, `tel:`) is asked about in the same way, every
+//! time: after a click in the page or a frame of its origin, or when the user typed it.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -66,12 +69,19 @@ pub struct Question {
     root: (TabId, u64),
     /// Who asks: the page, or a frame of its origin.
     from: (TabId, u64),
-    pub power: Power,
+    pub what: What,
+    /// Empty when the user themself typed or chose it.
     pub site: String,
-    /// The page's number for it.
-    ask: SiteAsk,
     shown: Shown,
     place: Rect,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum What {
+    /// The page's number for it, too.
+    Power { power: Power, ask: SiteAsk },
+    /// To open `url` with the program of this name, if there is one.
+    Link { url: String, program: Option<String> },
 }
 
 #[derive(Debug, Default)]
@@ -94,6 +104,8 @@ pub enum Done {
     CloseNotice((TabId, u64), u32),
     /// Somebody is asked.
     Asked,
+    /// Have the other program open it.
+    Open(String),
     Nothing,
 }
 
@@ -200,16 +212,75 @@ pub fn ask(shell: &mut Shell, clicks: &mut Clicks, from: (TabId, u64), ask: Site
             let q = &mut shell.questions;
             q.next += 1;
             q.asked.insert((root.0, root.1, power));
-            q.open.push(Question { number: q.next, root, from, power, site, ask, shown: Shown::default(), place: Rect::default() });
+            let what = What::Power { power, ask };
+            q.open.push(Question { number: q.next, root, from, what, site, shown: Shown::default(), place: Rect::default() });
             Done::Asked
         }
     }
+}
+
+/// The tab that shows the page `(tab, nav)` and its navigation, if every page on the way up
+/// is of the same origin, and the site of the page (which may be reached over plain HTTP).
+fn around(shell: &Shell, (tab, nav): (TabId, u64)) -> Option<((TabId, u64), String)> {
+    let (_, page) = shell.page_of(tab).filter(|(n, _)| *n == nav)?;
+    let url = page.principal.named_by()?;
+    let mut at = (tab, nav);
+    while let Some(f) = shell.frames.get(at.0) {
+        at = (f.parent, f.parent_nav);
+        let (_, around) = shell.page_of(at.0).filter(|(n, _)| *n == at.1)?;
+        if !around.principal.same(&page.principal) {
+            return None;
+        }
+    }
+    shell.browser.tab_any(at.0).filter(|t| !t.is_internal())?;
+    Some((at, oxide_net::cookies::site_of(url)))
+}
+
+fn push_link(shell: &mut Shell, root: (TabId, u64), from: (TabId, u64), site: String, url: String) -> bool {
+    let q = &mut shell.questions;
+    if q.of(root.0, root.1).is_some() {
+        return false;
+    }
+    q.next += 1;
+    let program = url.split_once(':').and_then(|(scheme, _)| oxide_core::external::program(scheme));
+    let what = What::Link { url, program };
+    q.open.push(Question { number: q.next, root, from, what, site, shown: Shown::default(), place: Rect::default() });
+    true
+}
+
+/// A page leads to an address another program opens. It is asked about only right after the
+/// user did something in it, which this uses up.
+pub fn page_link(shell: &mut Shell, clicks: &mut Clicks, from: (TabId, u64), url: &str) -> bool {
+    let (Some(url), Some((root, site))) = (oxide_core::external::external(url), around(shell, from)) else { return false };
+    let free = shell.questions.of(root.0, root.1).is_none();
+    free && shell.on_screen(root.0, root.1)
+        && clicks.in_page(shell, from.0)
+        && clicks.spend(shell, from.0)
+        && push_link(shell, root, from, site, url)
+}
+
+/// The user follows a link or enters an address another program opens, in `tab`. `site`:
+/// whose link it was (empty: their own).
+pub fn own_link(shell: &mut Shell, tab: TabId, site: String, url: &str) -> bool {
+    let Some(url) = oxide_core::external::external(url) else { return false };
+    let Some(nav) = shell.browser.tab_any(tab).map(|t| t.nav) else { return false };
+    push_link(shell, (tab, nav), (tab, nav), site, url)
 }
 
 /// The user answers a question.
 pub fn answer(shell: &mut Shell, QuestionAction(number, said): QuestionAction) -> Done {
     let Some(i) = shell.questions.open.iter().position(|q| q.number == number) else { return Done::Nothing };
     let q = shell.questions.open.remove(i);
+    let (power, ask) = match q.what {
+        What::Link { url, program } => {
+            // The page is still the one it was.
+            let there =
+                |(t, n): (TabId, u64)| shell.frames.get(t).map(|f| f.nav).or_else(|| shell.browser.tab_any(t).map(|t| t.nav)) == Some(n);
+            let open = said == Said::Allow && program.is_some() && there(q.root) && there(q.from);
+            return if open { Done::Open(url) } else { Done::Nothing };
+        }
+        What::Power { power, ask } => (power, ask),
+    };
     // The page that asked is still there, and is still whose it was.
     if asker(shell, q.from).is_none_or(|(root, site)| root != q.root || site != q.site) {
         return Done::Nothing;
@@ -220,9 +291,9 @@ pub fn answer(shell: &mut Shell, QuestionAction(number, said): QuestionAction) -
         Said::Nothing => None,
     };
     if let Some(v) = keep {
-        shell.settings.set_site(&q.site, key(q.power), Some(v));
+        shell.settings.set_site(&q.site, key(power), Some(v));
     }
-    match (q.ask, said) {
+    match (ask, said) {
         (SiteAsk::ReadClip(id), Said::Allow) => Done::Read(q.from, id),
         (SiteAsk::ReadClip(id), _) => Done::Say(q.from, SiteSaid::Clip(id, None)),
         (SiteAsk::Power(id, _), _) => {
@@ -234,6 +305,15 @@ pub fn answer(shell: &mut Shell, QuestionAction(number, said): QuestionAction) -
             Done::Say(q.from, SiteSaid::Power(id, p))
         }
         _ => Done::Nothing,
+    }
+}
+
+/// An address with its middle left out, if it is long.
+fn shortened(url: &str) -> String {
+    let chars: Vec<char> = url.chars().collect();
+    match chars.len() {
+        n if n <= 60 => url.to_string(),
+        n => chars[..38].iter().chain(&['\u{2026}']).chain(&chars[n - 20..]).collect(),
     }
 }
 
@@ -254,22 +334,40 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, area: Rect, actions: &mut Vec<Action
         }
     }
     let Some(q) = found else { return false };
-    let (number, power, site) = (q.number, q.power, q.site.clone());
-    let (what, icon) = match power {
-        Power::Notifications => ("wants to show notifications", Icon::Bell),
-        Power::Clipboard => ("wants to read what you copied", Icon::Copy),
+    let (number, site) = (q.number, q.site.clone());
+    // (Lines, icon, and the buttons.)
+    let (site, what, detail, icon, labels) = match &q.what {
+        What::Power { power, .. } => {
+            let (what, icon) = match power {
+                Power::Notifications => ("wants to show notifications", Icon::Bell),
+                Power::Clipboard => ("wants to read what you copied", Icon::Copy),
+            };
+            (site, what.to_string(), None, icon, vec![("Allow", Said::Allow), ("Never", Said::Block)])
+        }
+        What::Link { url, program } => {
+            let scheme = url.split(':').next().unwrap_or_default();
+            let (title, what, buttons) = match program {
+                Some(program) if site.is_empty() => (format!("Open {program}?"), format!("It opens {scheme} links"), true),
+                Some(program) => (site, format!("wants to open {program}"), true),
+                None => ("No program".to_string(), format!("Nothing on this computer opens {scheme} links"), false),
+            };
+            let buttons = if buttons { vec![("Open", Said::Allow), ("Cancel", Said::Nothing)] } else { Vec::new() };
+            (title, what, Some(shortened(url)), Icon::Globe, buttons)
+        }
     };
     let tk = ui.theme.tokens;
     let p = *ui.theme.p();
     let (bh, pad) = (tk.space.s8.max(tk.type_.title.line_height + tk.space.s2), tk.space.s3);
     let title = tk.type_.title;
-    let labels = [("Allow", Said::Allow), ("Never", Said::Block)];
-    let widths = labels.map(|(l, _)| widgets::button_width(ui, l));
+    let widths: Vec<f32> = labels.iter().map(|(l, _)| widgets::button_width(ui, l)).collect();
     let left = pad + tk.icon.size + tk.space.s3;
-    let text_w = ui.measure(&title, &site).width.max(ui.measure(&title, what).width);
+    let mut text_w = ui.measure(&title, &site).width.max(ui.measure(&title, &what).width);
+    if let Some(d) = &detail {
+        text_w = text_w.max(ui.measure(&tk.type_.body, d).width);
+    }
     let w = (left + text_w + pad).max(300.0).min(area.w - tk.space.s4);
-    let lines = 2.0 * title.line_height;
-    let h = pad + lines + pad + bh + pad;
+    let lines = if detail.is_some() { 3.0 } else { 2.0 } * title.line_height;
+    let h = pad + lines + pad + if labels.is_empty() { 0.0 } else { bh + pad };
     let r = Rect::new((area.center().x - w * 0.5).round(), area.y + tk.space.s2, w, h);
     // (A page can move it, by going fullscreen for one.)
     if r != q.place {
@@ -285,7 +383,10 @@ pub fn draw(ui: &mut Ui, shell: &mut Shell, area: Rect, actions: &mut Vec<Action
     let b = tk.size.icon_button;
     let line = |i: f32, less: f32| Rect::new(r.x + left, r.y + pad + i * title.line_height, r.w - left - pad - less, title.line_height);
     ui.label(&title, &site, line(0.0, b), p.text_primary, Align::Start, Some(p.bg_elevated));
-    ui.label(&tk.type_.body, what, line(1.0, 0.0), p.text_secondary, Align::Start, Some(p.bg_elevated));
+    ui.label(&tk.type_.body, &what, line(1.0, 0.0), p.text_secondary, Align::Start, Some(p.bg_elevated));
+    if let Some(d) = &detail {
+        ui.label(&tk.type_.body, d, line(2.0, 0.0), p.text_secondary, Align::Start, Some(p.bg_elevated));
+    }
     let close = Rect::new(r.right() - pad * 0.5 - b, r.y + pad * 0.5, b, b);
     if ui.icon_button(id(("question.close", number)), Icon::X, close, p.bg_elevated, true).clicked && ready {
         actions.push(Action::Question(QuestionAction(number, Said::Nothing)));

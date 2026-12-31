@@ -1143,6 +1143,7 @@ impl WindowState {
                 let told = self.notices.close((to, id));
                 self.tell_noticed(told);
             }
+            Done::Open(url) => oxide_core::external::open(&url),
             Done::Asked | Done::Nothing => {}
         }
     }

@@ -15,6 +15,7 @@ pub mod code;
 pub mod default_browser;
 pub mod devtools;
 pub mod downloads;
+pub mod external;
 pub mod files;
 pub mod fonts;
 pub mod frames;
@@ -770,6 +771,8 @@ impl Browser {
                 t.load = LoadState::Loaded(page);
                 true
             }
+            // The window asks; nothing of the tab changes.
+            LoadEvent::External { .. } => false,
             LoadEvent::Navigate { tab, nav, url, post, replace, .. } => {
                 let Some(t) = self.tab_mut_any(tab).filter(|t| t.nav == nav && !is_internal_url(&url)) else { return false };
                 let by = t.page().map(|p| p.site()).unwrap_or_default();

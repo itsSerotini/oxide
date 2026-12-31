@@ -83,6 +83,9 @@ impl Typed {
 /// Reads what was typed in the address field.
 pub fn typed(s: &Settings, input: &str) -> Typed {
     let input = input.trim();
+    if let Some(url) = oxide_core::external::typed(input) {
+        return Typed::Go(url);
+    }
     if let Some(url) = oxide_core::as_address(input) {
         return Typed::Go(url);
     }
