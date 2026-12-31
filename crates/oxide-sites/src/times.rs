@@ -126,6 +126,9 @@ fn in_edge(opts: &Options, url: &str, folder: &Path) -> anyhow::Result<Vec<Shot>
 fn in_oxide(opts: &Options, url: &str, folder: &Path, log: &Path) -> anyhow::Result<Vec<Shot>> {
     let long = Duration::from_secs(30);
     let mut oxide = oxide::Oxide::start(&opts.oxide, folder.to_path_buf(), log)?;
+    // From a blank page, as Edge: the new tab page is no first picture of the site.
+    oxide.picture("open about:blank", long)?;
+    std::thread::sleep(Duration::from_secs(1));
     let start = Instant::now();
     oxide.picture(&format!("open {url}"), long)?;
     watch(start, || oxide.page())

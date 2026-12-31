@@ -879,7 +879,15 @@ impl NetClient {
         if let Ok(answer) = tokio::time::timeout(self.inner.patience.headers, &mut first).await {
             return answer;
         }
-        let Some(_turn) = self.inner.seconds.take(url) else { return first.await };
+        // (Others of the server may have both turns just now.)
+        let _turn = loop {
+            if let Some(turn) = self.inner.seconds.take(url) {
+                break turn;
+            }
+            if let Ok(answer) = tokio::time::timeout(self.inner.patience.headers, &mut first).await {
+                return answer;
+            }
+        };
         tracing::debug!(%url, "no answer yet: asking again, on a new connection");
         *spared = true;
         let second = self.inner.fresh.request(spare);
@@ -1288,7 +1296,7 @@ impl NetClient {
             let total = parts.headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
             let mut buf = BytesMut::with_capacity(total.unwrap_or(16 * 1024).min(MAX_BODY as u64) as usize);
             // The second request, once the first has gone silent, and what it brought.
-            let (mut silent, mut instead) = (false, None);
+            let mut instead = None;
             type Whole<'a> = std::pin::Pin<Box<dyn Future<Output = Option<(http::response::Parts, Bytes)>> + Send + 'a>>;
             let mut second: Option<Whole<'_>> = None;
             // A second answer that may be another page than the first, which is kept waiting.
@@ -1320,11 +1328,11 @@ impl NetClient {
                             break;
                         }
                     }
-                } else if may_spare && !silent && !spared {
+                } else if may_spare && !spared {
                     match tokio::time::timeout(self.inner.patience.body, body.frame()).await {
                         Ok(frame) => frame,
                         Err(_) => {
-                            silent = true;
+                            // (No turn: it is tried again after another silence.)
                             if let Some(turn) = self.inner.seconds.take(&url) {
                                 tracing::debug!(%url, "silent in the middle: asking again, on a new connection");
                                 spared = true;
