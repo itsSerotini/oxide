@@ -46,7 +46,6 @@ use memo::{Given, Memo, Tall};
 /// that are left stay empty.
 const MAX_TIME: Duration = Duration::from_secs(if cfg!(debug_assertions) { 60 } else { 10 });
 
-
 /// Words longer than this many characters are split in parts before they are fitted
 /// into lines.
 const LONG_WORD: usize = 512;
@@ -4151,9 +4150,32 @@ mod tests {
         assert_eq!(widths("width:100%", &format!("{a}<td style='background:#020000'>aa"))[1].0, 350.0);
         // Shares, and what a table has to be for them.
         let share = |p: u32, n: u8| format!("<td style='width:{p}%;background:#0{n}0000'>aa");
-        assert_eq!(widths("width:100%", &format!("{}{}", share(25, 1), share(75, 2))).iter().map(|r| r.0).collect::<Vec<_>>(), [100.0, 300.0]);
-        assert_eq!(widths("", &format!("<td style='background:#010000'>aa{}", share(80, 2))).iter().map(|r| r.0).collect::<Vec<_>>(), [10.0, 40.0]);
-        assert_eq!(widths("", &format!("<td style='background:#010000'>aa{}", share(100, 2))).iter().map(|r| r.0).collect::<Vec<_>>(), [10.0, 390.0]);
+        assert_eq!(
+            widths("width:100%", &format!("{}{}", share(25, 1), share(75, 2))).iter().map(|r| r.0).collect::<Vec<_>>(),
+            [100.0, 300.0]
+        );
+        assert_eq!(
+            widths("", &format!("<td style='background:#010000'>aa{}", share(80, 2))).iter().map(|r| r.0).collect::<Vec<_>>(),
+            [10.0, 40.0]
+        );
+        assert_eq!(
+            widths("", &format!("<td style='background:#010000'>aa{}", share(100, 2))).iter().map(|r| r.0).collect::<Vec<_>>(),
+            [10.0, 390.0]
+        );
+    }
+
+    #[test]
+    fn items_of_a_column_start_with_their_basis_whatever_its_height_is() {
+        // The products on Amazon's cards.
+        let html = "<!doctype html><body style='margin:0'><div class=c><p id=a><b></b></p><p id=b>x</p></div>";
+        let css = |a: &str| {
+            format!("p{{margin:0}} b{{display:block;height:50px}} .c{{display:flex;flex-direction:column;width:100px}} #a{{{a}}}")
+        };
+        let b = |a: &str| places(html, &css(a), 400.0)["b"].1;
+        assert_eq!(b("flex:1 1 0;min-height:0"), 0.0);
+        assert_eq!(b("flex:1 1 0"), 50.0, "at least the contents");
+        assert_eq!(b("flex:1;min-height:0"), 50.0, "a share of what isn't known");
+        assert_eq!(b("flex:0 0 80px"), 80.0);
     }
 
     #[test]
@@ -4176,9 +4198,12 @@ mod tests {
 
     #[test]
     fn collapsed_borders_are_shared() {
-        let css = format!("{RESET}table{{border-collapse:collapse}}td{{padding:0;width:20px;height:10px;box-sizing:content-box}}i{{display:block;width:20px;height:10px}}");
+        let css = format!(
+            "{RESET}table{{border-collapse:collapse}}td{{padding:0;width:20px;height:10px;box-sizing:content-box}}i{{display:block;width:20px;height:10px}}"
+        );
         let red = |n: u8| format!("<i style='background:#0{n}0000'></i>");
-        let page = |css2: &str, html: String| by_red(&lay(&format!("<!doctype html><table>{html}</table>"), &format!("{css}{css2}"), 400.0));
+        let page =
+            |css2: &str, html: String| by_red(&lay(&format!("<!doctype html><table>{html}</table>"), &format!("{css}{css2}"), 400.0));
         let cells = format!("<tr><td>{}<td>{}<tr class=b><td>{}<td>{}", red(1), red(2), red(3), red(4));
         let at = |css2: &str| {
             let r = page(css2, cells.clone());
@@ -4188,7 +4213,11 @@ mod tests {
         assert_eq!(at("td{border:1px solid}"), [(1.0, 1.0), (22.0, 1.0), (1.0, 12.0), (22.0, 12.0)], "one line between two");
         // Wikipedia's lines between the parts of a table are those of single rows.
         assert_eq!(at(".b td{border-top:3px solid}"), [(0.0, 0.0), (20.0, 0.0), (0.0, 13.0), (20.0, 13.0)]);
-        assert_eq!(at(".b{border-top:3px solid}td{border-bottom:1px solid}"), [(0.0, 0.0), (20.0, 0.0), (0.0, 13.0), (20.0, 13.0)], "the wider one");
+        assert_eq!(
+            at(".b{border-top:3px solid}td{border-bottom:1px solid}"),
+            [(0.0, 0.0), (20.0, 0.0), (0.0, 13.0), (20.0, 13.0)],
+            "the wider one"
+        );
         assert_eq!(at("table{border:2px solid}td{border:1px solid}"), [(2.0, 2.0), (23.0, 2.0), (2.0, 13.0), (23.0, 13.0)]);
         assert_eq!(at("tbody{border:2px solid}"), [(2.0, 2.0), (22.0, 2.0), (2.0, 12.0), (22.0, 12.0)]);
         assert_eq!(at("table{border:2px solid}td{border-style:hidden}"), [(0.0, 0.0), (20.0, 0.0), (0.0, 10.0), (20.0, 10.0)]);

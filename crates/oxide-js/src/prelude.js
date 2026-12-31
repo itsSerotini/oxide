@@ -490,10 +490,6 @@
     if (from) adopt(child, from);
     if (!O.insertBefore(idOf(parent), idOf(child), ref ? idOf(ref) : -1))
       throw new DOMException('The operation would yield an incorrect node tree.', 'HierarchyRequestError');
-    // (One that imports others would have to wait for them.)
-    if (child instanceof H.HTMLStyleElement && child.isConnected && !/@import/i.test(child.textContent)) {
-      setTimeout(() => { if (child.isConnected) dispatch(child, trusted(new Event('load'))); }, 0);
-    }
     return child;
   }
   // Nodes from another same-origin window: the subtree moves into this document, where the
@@ -4308,11 +4304,15 @@
     }
   }
 
+  // A `<style>` that came into the page fires `load`, once it has what it imports.
+  const styleCame = (id) => { if (!O.awaitImports(id)) setTimeout(() => global.__oxide_fire(id, 'load')); };
+
   // Connection changes recorded by the DOM natives, in order.
   function ceFlush() {
-    if (!ceRegistry.size) { O.takeCeReactions(); return; }
     const due = [];
     for (const [id, connected] of O.takeCeReactions()) {
+      if (O.nodeName(id) === 'STYLE') { styleCame(id); continue; }
+      if (!ceRegistry.size) continue;
       const el = wrap(id);
       if (!ceRegistry.has(el.localName)) continue;
       const state = ceState.get(el);
@@ -5819,6 +5819,7 @@
     dispatch(document, new Event('readystatechange'));
     if (stage === 'interactive') {
       perfMark('domInteractive'); perfMark('domContentLoadedEventStart');
+      for (const s of document.querySelectorAll('style[onload]')) styleCame(s.__oxideId);
       dispatch(document, new Event('DOMContentLoaded', { bubbles: true }));
       perfMark('domContentLoadedEventEnd');
     }

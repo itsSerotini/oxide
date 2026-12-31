@@ -1247,7 +1247,17 @@ mod tests {
                 8 => ("id", r.pick(&["i", "j"]).to_string()),
                 9 => (
                     "style",
-                    r.pick(&["color: red", "--v: 9px", "display: flex", "display: contents", "font-size: 30px", "zoom: 2", "display: inherit", ""]).to_string(),
+                    r.pick(&[
+                        "color: red",
+                        "--v: 9px",
+                        "display: flex",
+                        "display: contents",
+                        "font-size: 30px",
+                        "zoom: 2",
+                        "display: inherit",
+                        "",
+                    ])
+                    .to_string(),
                 ),
                 10 => (
                     r.pick(&[

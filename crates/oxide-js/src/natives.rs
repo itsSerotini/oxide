@@ -1305,7 +1305,11 @@ fn track_connection(st: &mut State, root: NodeId, was_connected: bool, now: bool
     }
     for n in shadow_including(&st.doc, root) {
         match st.doc.element(n).map(|e| &*e.name) {
-            Some("style" | "link" | "base") => {
+            Some(name @ ("style" | "link" | "base")) => {
+                if name == "style" && now {
+                    // It gets a `load` event.
+                    st.ce_reactions.push((n, now));
+                }
                 st.sheet_generation += 1;
                 st.check_link(n);
             }

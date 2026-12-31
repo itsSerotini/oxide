@@ -1273,6 +1273,9 @@ fn initial_part(word: &str) -> Vec<CV> {
     if word == "left" { [ident_cv("left"), ident_cv("top")].concat() } else { ident_cv(word) }
 }
 
+/// `0%` where that is something else than `0`: it comes to nothing, but it is a share.
+pub const NO_SHARE: LP = LP { px: 0.0, percent: f32::MIN_POSITIVE };
+
 /// Expands a shorthand into longhands; `None` if `name` is not a shorthand.
 fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<CV>)>> {
     let longhands: &[&str] = match name {
@@ -1477,6 +1480,7 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
         }
         "background" | "mask" => background_shorthand(v, name == "mask")?,
         "flex" => {
+            let none_of_it = || vec![CV::Token(Token::Percentage(0.0))];
             let num = |c: &CV| matches!(c, CV::Token(Token::Number(_)));
             // (The basis can come first as well.)
             let mut sig = sig;
@@ -1484,11 +1488,13 @@ fn expand(name: &str, v: &[CV], wide: Option<&str>) -> Option<Vec<(String, Vec<C
                 sig.rotate_left(1);
             }
             let (g, s, b): (Vec<CV>, Vec<CV>, Vec<CV>) = match sig.as_slice() {
+                // (`0%`, not `0`: where the size of the container isn't known, that is the
+                // size of the contents.)
                 [k] if k.ident().is_some_and(|i| i.eq_ignore_ascii_case("none")) => (num_cv(0.0), num_cv(0.0), ident_cv("auto")),
                 [k] if k.ident().is_some_and(|i| i.eq_ignore_ascii_case("auto")) => (num_cv(1.0), num_cv(1.0), ident_cv("auto")),
-                [g] if num(g) => (pair(g), num_cv(1.0), num_cv(0.0)),
+                [g] if num(g) => (pair(g), num_cv(1.0), none_of_it()),
                 [b] => (num_cv(1.0), num_cv(1.0), pair(b)),
-                [g, s] if num(g) && num(s) => (pair(g), pair(s), num_cv(0.0)),
+                [g, s] if num(g) && num(s) => (pair(g), pair(s), none_of_it()),
                 [g, b] | [b, g] if num(g) => (pair(g), num_cv(1.0), pair(b)),
                 [g, s, b] => (pair(g), pair(s), pair(b)),
                 _ => return Some(Vec::new()),
@@ -2213,6 +2219,7 @@ fn apply(name: &str, v: &[CV], s: &mut ComputedStyle, parent: &ComputedStyle, ct
                 s.flex_basis,
                 match keyword(v).as_deref() {
                     Some("content") => Some(LPA::Auto),
+                    _ if matches!(v, [CV::Token(Token::Percentage(0.0))]) => Some(LPA::Lp(NO_SHARE)),
                     _ => sizing(v, ctx),
                 }
             )
@@ -4490,7 +4497,7 @@ mod tests {
         assert_eq!(a.font_style, FontStyle::Italic);
         assert_eq!(a.line_height, LineHeight::Number(1.5));
         assert_eq!(a.font_family.as_slice(), ["Helvetica Neue", "Arial", "sans-serif"]);
-        assert_eq!((a.flex_grow, a.flex_shrink, a.flex_basis), (1.0, 1.0, LPA::Lp(LP::ZERO)));
+        assert_eq!((a.flex_grow, a.flex_shrink, a.flex_basis), (1.0, 1.0, LPA::Lp(NO_SHARE)));
         assert_eq!(a.text_decoration_line, DECORATION_UNDERLINE);
     }
 

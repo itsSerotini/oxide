@@ -284,7 +284,7 @@ impl<'t> Ctx<'t, '_> {
                     // its own keeps that (its content isn't measured apart).
                     let min = outer(st.min_height).unwrap_or(if scrolls(st.overflow_y) { 0.0 } else { h });
                     Flexible {
-                        base: outer(st.flex_basis).filter(|_| spec_h.is_some()).unwrap_or(h),
+                        base: outer(st.flex_basis).unwrap_or(h),
                         min,
                         max: outer(st.max_height.map_or(LPA::Auto, LPA::Lp)).unwrap_or(f32::MAX).max(min),
                         grow: st.flex_grow,
@@ -318,6 +318,14 @@ impl<'t> Ctx<'t, '_> {
                 for (it, size) in all[range.clone()].iter_mut().zip(sizes) {
                     let w = it.f.rect.w;
                     self.set_height(it.b, (content_w, spec_h), Some(w), &mut it.f, size);
+                }
+            } else {
+                // Nothing to share: each is what it starts with, within its limits.
+                for (it, i) in all[range.clone()].iter_mut().zip(&flex[range.clone()]) {
+                    let (w, size) = (it.f.rect.w, i.base.min(i.max).max(i.min));
+                    if (it.f.rect.h - size).abs() >= 0.5 {
+                        self.set_height(it.b, (content_w, spec_h), Some(w), &mut it.f, size);
+                    }
                 }
             }
             let widest = all[range.clone()].iter().map(|it| it.f.rect.w + it.mg.l + it.mg.r).fold(0.0, f32::max);

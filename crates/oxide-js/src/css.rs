@@ -28,9 +28,11 @@ pub trait SheetSource: Send + Sync {
     fn parts(&self, url: &str) -> Option<Arc<Vec<SheetPart>>>;
 }
 
-/// What a connected `<link>` loads.
+/// What a connected `<link>` loads, or a `<style>` imports.
 struct LinkLoad {
     url: String,
+    /// What it imports besides that.
+    more: Vec<String>,
     /// `rel=stylesheet`, rather than a preload of one.
     sheet: bool,
     /// Whether its `load` or `error` event fired.
@@ -142,7 +144,7 @@ impl State {
             return;
         }
         self.doc.forget_sheet(n);
-        self.styles.links.insert(n, LinkLoad { url: url.clone(), sheet, settled: false });
+        self.styles.links.insert(n, LinkLoad { url: url.clone(), more: Vec::new(), sheet, settled: false });
         self.requests.push(HostRequest::LoadSheet { url });
     }
 
@@ -161,6 +163,11 @@ impl State {
         let mut due: Vec<NodeId> = Vec::new();
         for (n, l) in &mut self.styles.links {
             if l.url == url && !l.settled {
+                if let Some(next) = l.more.pop() {
+                    self.requests.push(HostRequest::LoadSheet { url: next.clone() });
+                    l.url = next;
+                    continue;
+                }
                 l.settled = true;
                 due.push(*n);
             }
@@ -465,6 +472,25 @@ fn link_sheet(c: &mut Call) -> Result<Value> {
     Ok(url.into())
 }
 
+/// `awaitImports(id)`: whether a `<style>` imports anything. If so, its `load` event comes
+/// with the last of that ([`State::sheet_settled`]).
+fn await_imports(c: &mut Call) -> Result<Value> {
+    let waits = on_node(c, false, |st, id| {
+        let text = st.doc.text_content(id);
+        if !text.contains("@import") || !st.doc.is_connected(id) {
+            return false;
+        }
+        let base = base_url(&st.doc, &st.loaded_from);
+        let sheet = oxide_css::parse_stylesheet(&text);
+        let mut more: Vec<String> = sheet.imports().filter_map(|i| base.join(i.url).ok()).map(String::from).collect();
+        let Some(url) = more.pop() else { return false };
+        st.requests.push(HostRequest::LoadSheet { url: url.clone() });
+        st.styles.links.insert(id, LinkLoad { url, more, sheet: false, settled: false });
+        true
+    });
+    Ok(waits.into())
+}
+
 /// `sheetText(url)` → [base, text] of a loaded sheet, without what it imports.
 fn sheet_text(c: &mut Call) -> Result<Value> {
     let url = c.str(0)?;
@@ -531,6 +557,7 @@ pub(crate) const NATIVES: &[(&str, Native, usize)] = &[
     ("setAdoptedSheets", set_adopted_sheets, 2),
     ("sheetOwners", sheet_owners, 1),
     ("linkSheet", link_sheet, 1),
+    ("awaitImports", await_imports, 1),
     ("sheetText", sheet_text, 1),
     ("mediaText", media_text, 1),
     ("fontFaces", font_faces, 0),

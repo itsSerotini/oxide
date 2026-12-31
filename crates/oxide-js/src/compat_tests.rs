@@ -1029,6 +1029,25 @@ fn links_load_stylesheets_and_say_so() {
 }
 
 #[test]
+fn a_style_element_fires_load_once_it_has_what_it_imports() {
+    let mut r = rt("<style id=a onload=\"log.push('a')\">p{}</style>");
+    run(&mut r, "window.log = []");
+    r.lifecycle("interactive");
+    r.take_requests();
+    run(
+        &mut r,
+        "for (const [n, t] of [['b', 'p {}'], ['c', '@import \"x.css\"; @import url(y.css); p {}']]) {
+           const s = document.createElement('style'); s.onload = () => log.push(n); s.textContent = t; document.head.append(s); }",
+    );
+    r.run_timers(std::time::Instant::now() + std::time::Duration::from_millis(5));
+    expect(&mut r, &[("document.querySelectorAll('style').length", "3"), ("log.join()", "a,b")]);
+    r.sheet_loaded("https://example.test/dir/y.css", true);
+    expect(&mut r, &[("log.join()", "a,b")]);
+    r.sheet_loaded("https://example.test/dir/x.css", true);
+    expect(&mut r, &[("log.join()", "a,b,c")]);
+}
+
+#[test]
 fn a_picture_says_how_it_is_fetched_and_what_became_of_it() {
     let mut r = rt("<img id=i>");
     let of = |r: &mut Runtime| r.eval("i.crossOrigin + ' ' + i.getAttribute('crossorigin')").unwrap();

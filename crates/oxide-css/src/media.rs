@@ -201,7 +201,8 @@ fn feature(f: &[CV], ctx: &MediaContext) -> bool {
     if let [CV::Token(Token::Ident(name))] = f {
         let name = name.to_ascii_lowercase();
         return match name.as_str() {
-            "hover" | "any-hover" | "pointer" | "any-pointer" | "color" | "width" | "height" => true,
+            "hover" | "any-hover" | "pointer" | "any-pointer" | "color" | "width" | "height" | "scripting" | "update" => true,
+            "prefers-color-scheme" | "orientation" | "display-mode" | "overflow-block" | "overflow-inline" => true,
             "prefers-reduced-motion" => ctx.reduced_motion,
             _ => feature_value(&name, ctx).is_some_and(|v| v != 0.0),
         };
@@ -310,6 +311,7 @@ mod tests {
         // Pages switch a picture off with `(prefers-color-scheme: none)`.
         let is = |s: &str| m(s, &MediaContext::default());
         assert!(!is("(prefers-color-scheme: none)") && !is("(orientation: x)") && is("(prefers-color-scheme: light)"));
+        assert!(is("(scripting) and (prefers-color-scheme)") && !is("(prefers-contrast)"));
     }
     use crate::parser::parse_values;
 
