@@ -2247,6 +2247,14 @@ It is still slower than before, more so on the bench pages, where measuring text
 - The order is noted in `stamps` (`clear since`, `clear until`): a browser that ends first finishes at its next start. Closing the window waits for the thread. Clearing on exit does it all at once, as before.
 - Not measured: frames of a real window while it runs, and a second window saving its session meanwhile (stood in for by a second connection writing).
 
+### Tabs to another window (30-d)
+
+- A group is dragged as a whole (`Dragged`, `move_group`, `move_group_to_workspace`), never into another group or the pinned tabs.
+- By menu ("Move to New Window", "Move to Other Window": the one used last) or by letting go outside the window: over another window of the profile they go there, else into a new one (`under_pointer`: `WindowFromPoint`).
+- The tabs are written as the session of a window that doesn't run (`park`), and the other window gets the word `tabs` with its number. It reads and deletes them in the transaction that takes the word; only then they are closed here. Not taken in 1 s: the rows go and the tabs stay. A new window starts with that number.
+- Pages load again there: what was typed into them is lost. Pinned tabs and a window's only tab stay. Private windows neither send nor receive (they have no profile).
+- **Not tried by hand:** dragging between two real windows and two screens.
+
 ### A slow computer (30-j, a stand-in only)
 
 Two cores (`start /affinity 3`) beside all, this computer, medians in ms: a page's runtime 2.9 / 3.9, a page in its own process 18.5 / 22.0, a worker 22.0 / 24.5; a scrolled frame 0.25 / 0.28 to 0.32. Neither a slow processor nor a simple graphics card: the row goes on to 41-e.

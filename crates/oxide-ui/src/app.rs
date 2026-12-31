@@ -101,6 +101,39 @@ enum Another {
     Private,
 }
 
+/// Where tabs are to go.
+#[derive(Debug, Clone, Copy)]
+enum WindowFor {
+    New,
+    Other,
+    /// Let go over the window of this process, at this place of the screen.
+    At(u32, i32, i32),
+}
+
+/// The process whose window is under the pointer, and where the pointer is.
+fn under_pointer() -> Option<(u32, i32, i32)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetCursorPos, GetWindowThreadProcessId, WindowFromPoint};
+        let mut at = POINT { x: 0, y: 0 };
+        // SAFETY: a place to write to, and handles that are only asked about.
+        unsafe {
+            if GetCursorPos(&mut at) == 0 {
+                return None;
+            }
+            let window = WindowFromPoint(at);
+            let mut pid = 0;
+            if !window.is_null() {
+                GetWindowThreadProcessId(GetAncestor(window, GA_ROOT), &mut pid);
+            }
+            Some((pid, at.x, at.y))
+        }
+    }
+    #[cfg(not(windows))]
+    None
+}
+
 fn open_window(which: Another) {
     let run = || {
         let mut c = std::process::Command::new(std::env::current_exe()?);
@@ -746,6 +779,8 @@ impl ApplicationHandler<Wake> for App {
             // One for each file; `about_to_wait` has them all.
             WindowEvent::DroppedFile(path) => w.dropped.push(path),
             WindowEvent::CursorLeft { .. } if w.capture.is_some() => {}
+            // (A tab that is dragged may be let go outside: it still counts where.)
+            WindowEvent::CursorLeft { .. } if w.shell.arrange.drag.is_some_and(|d| d.moving) => {}
             WindowEvent::CursorLeft { .. } => {
                 w.input.mouse = None;
                 w.window.request_redraw();
@@ -1316,6 +1351,16 @@ impl WindowState {
                     }
                 }
                 Word::ClearedSite(site) => self.loader.site_was_cleared(site),
+                Word::Tabs(session) => {
+                    self.shell.browser.take_in((**session).clone());
+                    if self.capture.is_none() {
+                        if self.window.is_minimized() == Some(true) {
+                            self.window.set_minimized(false);
+                        }
+                        self.window.focus_window();
+                    }
+                }
+                Word::Take(_) => {}
                 Word::Download(order) => {
                     use oxide_core::windows::Order;
                     let list = self.loader.downloads();
@@ -1637,6 +1682,52 @@ impl WindowState {
             let since = u64::try_from(from).ok().map(|ms| std::time::UNIX_EPOCH + Duration::from_millis(ms));
             self.clear_apart(Some((from, until)), false, since);
         }
+    }
+
+    /// Moves a tab or a group to another window: the one under the pointer or, by menu, the
+    /// one used last (`other`), and else a new one. It goes from here only once it is there.
+    fn move_to_window(&mut self, what: crate::arrange::Dragged, to: WindowFor) {
+        use crate::arrange::Dragged;
+        use oxide_core::Moved;
+        if self.shell.private {
+            return;
+        }
+        let what = match what {
+            Dragged::Tab(t) => Moved::Tab(t),
+            Dragged::Group(g) => Moved::Group(g),
+        };
+        let Some((session, tabs)) = self.shell.browser.parcel(what) else { return };
+        let size = self.window.inner_size();
+        let Some(profile) = self.profile.as_mut() else { return };
+        let moved = (|| -> Result<bool, oxide_core::profile::ProfileError> {
+            let (target, at) = match to {
+                WindowFor::New => (None, None),
+                WindowFor::Other => (profile.other_window()?, None),
+                WindowFor::At(pid, x, y) => {
+                    // (Let go over this window's own, which lies outside of it.)
+                    if pid == std::process::id() {
+                        return Ok(false);
+                    }
+                    (profile.window_of(pid)?, Some((x, y)))
+                }
+            };
+            if let Some(to) = target {
+                return profile.hand_tabs(to, &session);
+            }
+            let place = at.map(|(x, y)| Place { x: x - 100, y: y - 20, w: size.width as i32, h: size.height as i32, maximized: false });
+            let id = profile.new_window_with(&session, place)?;
+            open_window(Another::Again(id));
+            Ok(true)
+        })();
+        match moved {
+            Ok(true) => {
+                self.shell.browser.moved_away(&tabs);
+                self.persist(true);
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(error = %e, "couldn't move the tabs"),
+        }
+        self.window.request_redraw();
     }
 
     /// Empties what takes long to empty on a thread of its own: the history from and to the
@@ -1976,6 +2067,23 @@ impl WindowState {
         self.apply_settings();
         // Page clicks need the loader (script threads), which the shell doesn't own.
         let action = match action {
+            Action::Arrange(crate::arrange::Do::ToWindow(what, other)) => {
+                self.shell.arrange.menu = None;
+                self.move_to_window(what, if other { WindowFor::Other } else { WindowFor::New });
+                return;
+            }
+            Action::Arrange(crate::arrange::Do::Tear(what)) => {
+                if let Some((pid, x, y)) = under_pointer() {
+                    self.move_to_window(what, WindowFor::At(pid, x, y));
+                }
+                return;
+            }
+            // (A menu may open with it, which offers another window if there is one.)
+            Action::Arrange(what) if !matches!(what, crate::arrange::Do::Grab(..) | crate::arrange::Do::Drop(..)) => {
+                let open = self.profile.as_mut().is_some_and(|p| p.other_window().is_ok_and(|w| w.is_some()));
+                self.shell.arrange.other_window = open;
+                Action::Arrange(what)
+            }
             Action::PageGeometry { tab, nav, list: crate::shell::LayoutRef(list) } => {
                 // Once per layout: each element's border box (the union of its regions).
                 let (at, now) = (std::sync::Arc::as_ptr(&list) as usize, Instant::now());

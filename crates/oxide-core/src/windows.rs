@@ -83,6 +83,10 @@ pub struct Begun {
 pub enum Word {
     /// Another program opens this.
     Open(Url),
+    /// Another window sends tabs, noted under this number.
+    Take(i64),
+    /// Those tabs, as [`Profile::words`] has read them.
+    Tabs(Box<Session>),
     /// All windows close.
     Close,
     /// The user does something to its downloads, in the list that all windows show.
@@ -426,6 +430,77 @@ impl Profile {
         Ok(())
     }
 
+    /// Writes `session` down as that of a window which doesn't run yet, at `place`.
+    fn park(&mut self, session: &Session, place: Option<Place>) -> Result<i64, ProfileError> {
+        let tx = self.writing()?;
+        tx.execute("INSERT INTO windows (saved, place) VALUES (?1, ?2)", params![now_ms(), place.map(|p| p.text())])?;
+        let id = tx.last_insert_rowid();
+        crate::profile::write_session(&tx, id, session)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// The window of this profile that runs in the process `pid`, and is not this one.
+    pub fn window_of(&mut self, pid: u32) -> Result<Option<i64>, ProfileError> {
+        for r in self.others()? {
+            let its: Option<u32> = self.conn.query_row("SELECT pid FROM windows WHERE id = ?1", [r.id], |r| r.get(0))?;
+            if its == Some(pid) {
+                return Ok(Some(r.id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The other window the user was in last.
+    pub fn other_window(&mut self) -> Result<Option<i64>, ProfileError> {
+        for r in self.others()? {
+            let pid: Option<u32> = self.conn.query_row("SELECT pid FROM windows WHERE id = ?1", [r.id], |r| r.get(0))?;
+            if pid.is_some() {
+                return Ok(Some(r.id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Gives tabs to the window `to`. True only if it has taken them: else they stay here.
+    pub fn hand_tabs(&mut self, to: i64, session: &Session) -> Result<bool, ProfileError> {
+        self.hand_tabs_within(to, session, ANSWER)
+    }
+
+    pub(crate) fn hand_tabs_within(&mut self, to: i64, session: &Session, wait: Duration) -> Result<bool, ProfileError> {
+        let parcel = self.park(session, None)?;
+        // (Held, it isn't a window that is gone, which another start could bring back or forget.)
+        let _held = hold(&self.dir, parcel)?;
+        let pid: Option<u32> = self.conn.query_row("SELECT pid FROM windows WHERE id = ?1", [to], |r| r.get(0)).unwrap_or(None);
+        nudge::let_come_forward(pid);
+        let id = self.say(to, &Word::Take(parcel))?;
+        let until = Instant::now() + wait;
+        loop {
+            let waits: bool = self.conn.query_row("SELECT EXISTS (SELECT 1 FROM inbox WHERE id = ?1)", [id], |r| r.get(0))?;
+            if !waits {
+                return Ok(true);
+            }
+            if Instant::now() >= until {
+                // Whoever deletes it has it: this one now, or that window a moment ago.
+                if self.conn.execute("DELETE FROM inbox WHERE id = ?1", [id])? == 0 {
+                    return Ok(true);
+                }
+                let dir = self.dir.clone();
+                let tx = self.writing()?;
+                forget(&tx, &dir, parcel)?;
+                tx.commit()?;
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    /// Writes down the window that is to have these tabs; whoever starts it with this number
+    /// has them.
+    pub fn new_window_with(&mut self, session: &Session, place: Option<Place>) -> Result<i64, ProfileError> {
+        self.park(session, place)
+    }
+
     /// Has another window do something with one of its downloads. If that window doesn't run,
     /// what it had comes back, for this one to go on with.
     pub fn order(&mut self, win: i64, order: Order) -> Result<Vec<Item>, ProfileError> {
@@ -492,6 +567,8 @@ impl Profile {
     fn say(&self, to: i64, word: &Word) -> Result<i64, ProfileError> {
         let (what, url) = match word {
             Word::Open(u) => ("open", Some(u.to_string())),
+            Word::Take(parcel) => ("tabs", Some(parcel.to_string())),
+            Word::Tabs(_) => ("", None),
             Word::Close => ("close", None),
             Word::Download(order) => ("download", Some(order.text())),
             Word::Cleared(What::SiteData, t) => ("site data", Some(since_ms(*t).max(0).to_string())),
@@ -532,14 +609,16 @@ impl Profile {
         if !has_words(&self.conn, id) {
             return Ok(Vec::new());
         }
+        let dir = self.dir.clone();
         let tx = self.writing()?;
-        let words = {
+        let mut words: Vec<Word> = {
             let mut stmt = tx.prepare("SELECT what, url FROM inbox WHERE win = ?1 ORDER BY id")?;
             let all = stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
             // (A row that is damaged says nothing.)
             all.flatten()
                 .filter_map(|(what, url)| match what.as_str() {
                     "open" => link_from_outside(&url?).map(Word::Open),
+                    "tabs" => url?.parse().ok().map(Word::Take),
                     "close" => Some(Word::Close),
                     "download" => Order::read(&url?).map(Word::Download),
                     "a site's data" => url.map(Word::ClearedSite),
@@ -557,6 +636,16 @@ impl Profile {
                 })
                 .collect()
         };
+        // Tabs that are sent are read now: what says so and they themselves go together.
+        for word in &mut words {
+            if let Word::Take(parcel) = *word
+                && let Some(session) = crate::profile::session_in(&tx, parcel)?
+            {
+                forget(&tx, &dir, parcel)?;
+                *word = Word::Tabs(Box::new(session));
+            }
+        }
+        words.retain(|w| !matches!(w, Word::Take(_)));
         tx.execute("DELETE FROM inbox WHERE win = ?1", [id])?;
         tx.commit()?;
         Ok(words)

@@ -719,3 +719,36 @@ mod tests {
         assert!(matches!(now.load, LoadState::Loading { .. }));
     }
 }
+
+#[cfg(test)]
+mod moved {
+    use super::*;
+    use crate::{Browser, Moved, Session, SessionWorkspace};
+
+    #[test]
+    fn a_group_that_moves_is_gone_here_and_whole_there() {
+        let mut here = Browser::from_session(Default::default(), Vec::new(), Default::default());
+        let one = SessionWorkspace { name: "w".into(), groups: vec![], tabs: vec![], active: None, split: None };
+        let alone = Browser::from_session(Session { workspaces: vec![one], ..Default::default() }, Vec::new(), Default::default());
+        // (The only tab of a window stays.)
+        assert!(alone.parcel(Moved::Tab(alone.workspace().tabs[0].id)).is_none());
+        let a = here.open_tab("https://a.test/");
+        let b = here.open_tab("https://b.test/");
+        let g = here.new_group(a).unwrap();
+        here.move_tab(b, Spot::List { before: None, group: Some(g) });
+        here.rename_group(g, "pair");
+        let (session, ids) = here.parcel(Moved::Group(g)).unwrap();
+        assert_eq!(ids, [a, b]);
+        here.moved_away(&ids);
+        assert!(here.workspace().group(g).is_none() && !here.can_reopen());
+        assert_eq!(here.workspace().tabs.len(), 1);
+
+        let mut there = Browser::from_session(Default::default(), Vec::new(), Default::default());
+        there.take_in(session);
+        let w = there.workspace();
+        let came: Vec<_> = w.tabs.iter().filter(|t| t.group.is_some()).map(|t| t.url().to_string()).collect();
+        assert_eq!(came, ["https://a.test/", "https://b.test/"]);
+        assert_eq!(w.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["pair"]);
+        assert_eq!(there.active_tab().unwrap().url().to_string(), "https://a.test/");
+    }
+}

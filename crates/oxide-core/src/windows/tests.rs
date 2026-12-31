@@ -543,3 +543,41 @@ fn a_place_that_makes_no_sense_counts_as_none() {
         assert_eq!(Place::read(odd), None, "{odd}");
     }
 }
+
+#[test]
+fn tabs_go_to_another_window_only_once_it_has_them() {
+    let d = Dir::new("tabs");
+    let [mut a, mut b, _c] = three(&d);
+    let rows = |p: &Profile| p.conn.query_row("SELECT COUNT(*) FROM windows", [], |r| r.get::<_, i64>(0)).unwrap();
+    let sent = session("sent");
+    let to = b.me().unwrap();
+    assert_eq!(a.window_of(std::process::id()).unwrap().is_some(), true);
+    assert_eq!(a.window_of(1).unwrap(), None);
+    assert!(a.other_window().unwrap().is_some());
+
+    // It hangs: nothing is left behind, and they stay here.
+    assert!(!a.hand_tabs_within(to, &sent, Duration::from_millis(50)).unwrap());
+    assert!(b.words().unwrap().is_empty());
+    assert_eq!(rows(&a), 3);
+
+    let taker = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let words = b.words().unwrap();
+            if !words.is_empty() || Instant::now() > until {
+                return (words, b);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    assert!(a.hand_tabs_within(to, &sent, Duration::from_secs(10)).unwrap());
+    let (words, b) = taker.join().unwrap();
+    let [Word::Tabs(got)] = &words[..] else { panic!("{words:?}") };
+    assert_eq!(got.workspaces[0].tabs, sent.workspaces[0].tabs);
+    assert_eq!(rows(&b), 3);
+
+    // A new window is written down, and whoever starts it has them.
+    let id = a.new_window_with(&sent, None).unwrap();
+    let (_p, begun) = d.start_with(Start::Again(id)).unwrap();
+    assert_eq!(begun.browser.session().workspaces[0].tabs.len(), sent.workspaces[0].tabs.len());
+}

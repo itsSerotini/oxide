@@ -741,34 +741,7 @@ impl Profile {
         }
         let win = self.own()?;
         let tx = self.conn.transaction()?;
-        tx.execute("UPDATE windows SET active_workspace = ?2, saved = ?3 WHERE id = ?1", [win, session.active_workspace as i64, now_ms()])?;
-        for table in ["session_workspaces", "session_groups", "session_tabs"] {
-            tx.execute(&format!("DELETE FROM {table} WHERE win = ?1"), [win])?;
-        }
-        let put_tab = |ws: i64, pos: usize, t: &SessionTab| {
-            tx.execute(
-                "INSERT INTO session_tabs (win, ws, pos, title, history, cursor, grp, muted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![win, ws, pos as i64, t.title, t.history.join("\n"), t.cursor as i64, t.group.map(|g| g as i64), t.muted],
-            )
-        };
-        for (i, t) in session.essentials.iter().enumerate() {
-            put_tab(-1, i, t)?;
-        }
-        for (w, ws) in session.workspaces.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO session_workspaces (win, pos, name, active, split) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![win, w as i64, ws.name, ws.active.map(|a| a as i64), ws.split.map(|a| a as i64)],
-            )?;
-            for (g, grp) in ws.groups.iter().enumerate() {
-                tx.execute(
-                    "INSERT INTO session_groups (win, ws, pos, name, collapsed, color) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![win, w as i64, g as i64, grp.name, grp.collapsed, grp.color.number() as i64],
-                )?;
-            }
-            for (i, t) in ws.tabs.iter().enumerate() {
-                put_tab(w as i64, i, t)?;
-            }
-        }
+        write_session(&tx, win, session)?;
         tx.commit()?;
         self.saved = Some(session.clone());
         Ok(true)
@@ -776,48 +749,8 @@ impl Profile {
 
     /// What a window saved last, if it did.
     pub(crate) fn session_of(&self, win: i64) -> Result<Option<Session>, ProfileError> {
-        let workspaces_n: i64 = self.conn.query_row("SELECT COUNT(*) FROM session_workspaces WHERE win = ?1", [win], |r| r.get(0))?;
-        if workspaces_n == 0 {
-            return Ok(None);
-        }
-        let tabs = |ws: i64| -> Result<Vec<SessionTab>, ProfileError> {
-            let mut stmt =
-                self.conn.prepare("SELECT title, history, cursor, grp, muted FROM session_tabs WHERE win = ?1 AND ws = ?2 ORDER BY pos")?;
-            let rows = stmt.query_map([win, ws], |r| {
-                Ok(SessionTab {
-                    title: r.get(0)?,
-                    history: r.get::<_, String>(1)?.split('\n').filter(|s| !s.is_empty()).map(str::to_string).collect(),
-                    cursor: r.get::<_, i64>(2)?.max(0) as usize,
-                    group: r.get::<_, Option<i64>>(3)?.map(|g| g.max(0) as usize),
-                    muted: r.get(4)?,
-                })
-            })?;
-            Ok(rows.collect::<Result<_, _>>()?)
-        };
-        let mut workspaces = Vec::new();
-        let mut stmt = self.conn.prepare("SELECT pos, name, active, split FROM session_workspaces WHERE win = ?1 ORDER BY pos")?;
-        let rows: Vec<(i64, String, Option<i64>, Option<i64>)> =
-            stmt.query_map([win], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
-        for (pos, name, active, split) in rows {
-            let mut gs = self.conn.prepare("SELECT name, collapsed, color FROM session_groups WHERE win = ?1 AND ws = ?2 ORDER BY pos")?;
-            let group = |r: &rusqlite::Row| {
-                let color = GroupColor::of(usize::try_from(r.get::<_, i64>(2)?).unwrap_or(0));
-                Ok(SessionGroup { name: r.get(0)?, color, collapsed: r.get(1)? })
-            };
-            let groups = gs.query_map([win, pos], group)?.collect::<Result<_, _>>()?;
-            workspaces.push(SessionWorkspace {
-                name,
-                groups,
-                tabs: tabs(pos)?,
-                active: active.map(|a| a.max(0) as usize),
-                split: split.map(|a| a.max(0) as usize),
-            });
-        }
-        let active_workspace: i64 =
-            self.conn.query_row("SELECT active_workspace FROM windows WHERE id = ?1", [win], |r| r.get(0)).unwrap_or(0);
-        Ok(Some(Session { essentials: tabs(-1)?, workspaces, active_workspace: active_workspace.max(0) as usize }))
+        session_in(&self.conn, win)
     }
-
     /// The browser to start with: the session of window `win` with stored history and
     /// bookmarks, or an empty one at the first start.
     pub(crate) fn load_browser(&mut self, win: i64) -> Browser {
@@ -836,6 +769,82 @@ impl Profile {
             }
         }
     }
+}
+
+/// Writes down what window `win` has open.
+pub(crate) fn write_session(tx: &Connection, win: i64, session: &Session) -> Result<(), ProfileError> {
+    tx.execute("UPDATE windows SET active_workspace = ?2, saved = ?3 WHERE id = ?1", [win, session.active_workspace as i64, now_ms()])?;
+    for table in ["session_workspaces", "session_groups", "session_tabs"] {
+        tx.execute(&format!("DELETE FROM {table} WHERE win = ?1"), [win])?;
+    }
+    let put_tab = |ws: i64, pos: usize, t: &SessionTab| {
+        tx.execute(
+            "INSERT INTO session_tabs (win, ws, pos, title, history, cursor, grp, muted) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![win, ws, pos as i64, t.title, t.history.join("\n"), t.cursor as i64, t.group.map(|g| g as i64), t.muted],
+        )
+    };
+    for (i, t) in session.essentials.iter().enumerate() {
+        put_tab(-1, i, t)?;
+    }
+    for (w, ws) in session.workspaces.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO session_workspaces (win, pos, name, active, split) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![win, w as i64, ws.name, ws.active.map(|a| a as i64), ws.split.map(|a| a as i64)],
+        )?;
+        for (g, grp) in ws.groups.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO session_groups (win, ws, pos, name, collapsed, color) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![win, w as i64, g as i64, grp.name, grp.collapsed, grp.color.number() as i64],
+            )?;
+        }
+        for (i, t) in ws.tabs.iter().enumerate() {
+            put_tab(w as i64, i, t)?;
+        }
+    }
+    Ok(())
+}
+
+/// What window `win` wrote down last, if it did.
+pub(crate) fn session_in(conn: &Connection, win: i64) -> Result<Option<Session>, ProfileError> {
+    let workspaces_n: i64 = conn.query_row("SELECT COUNT(*) FROM session_workspaces WHERE win = ?1", [win], |r| r.get(0))?;
+    if workspaces_n == 0 {
+        return Ok(None);
+    }
+    let tabs = |ws: i64| -> Result<Vec<SessionTab>, ProfileError> {
+        let mut stmt =
+            conn.prepare("SELECT title, history, cursor, grp, muted FROM session_tabs WHERE win = ?1 AND ws = ?2 ORDER BY pos")?;
+        let rows = stmt.query_map([win, ws], |r| {
+            Ok(SessionTab {
+                title: r.get(0)?,
+                history: r.get::<_, String>(1)?.split('\n').filter(|s| !s.is_empty()).map(str::to_string).collect(),
+                cursor: r.get::<_, i64>(2)?.max(0) as usize,
+                group: r.get::<_, Option<i64>>(3)?.map(|g| g.max(0) as usize),
+                muted: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    };
+    let mut workspaces = Vec::new();
+    let mut stmt = conn.prepare("SELECT pos, name, active, split FROM session_workspaces WHERE win = ?1 ORDER BY pos")?;
+    let rows: Vec<(i64, String, Option<i64>, Option<i64>)> =
+        stmt.query_map([win], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?;
+    for (pos, name, active, split) in rows {
+        let mut gs = conn.prepare("SELECT name, collapsed, color FROM session_groups WHERE win = ?1 AND ws = ?2 ORDER BY pos")?;
+        let group = |r: &rusqlite::Row| {
+            let color = GroupColor::of(usize::try_from(r.get::<_, i64>(2)?).unwrap_or(0));
+            Ok(SessionGroup { name: r.get(0)?, color, collapsed: r.get(1)? })
+        };
+        let groups = gs.query_map([win, pos], group)?.collect::<Result<_, _>>()?;
+        workspaces.push(SessionWorkspace {
+            name,
+            groups,
+            tabs: tabs(pos)?,
+            active: active.map(|a| a.max(0) as usize),
+            split: split.map(|a| a.max(0) as usize),
+        });
+    }
+    let active_workspace: i64 = conn.query_row("SELECT active_workspace FROM windows WHERE id = ?1", [win], |r| r.get(0)).unwrap_or(0);
+    Ok(Some(Session { essentials: tabs(-1)?, workspaces, active_workspace: active_workspace.max(0) as usize }))
 }
 
 #[cfg(test)]

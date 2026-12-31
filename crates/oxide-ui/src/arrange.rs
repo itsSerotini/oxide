@@ -62,6 +62,10 @@ pub enum Do {
     /// The pointer went down on a tab or a group: it may be dragged from here on.
     Grab(Dragged, Point),
     Drop(Dragged, Target),
+    /// To a window of its own, or to the other one the user used last.
+    ToWindow(Dragged, bool),
+    /// Let go outside the window.
+    Tear(Dragged),
     /// Opens the panel that names it.
     Name(Of),
     Fold(GroupId),
@@ -146,6 +150,8 @@ pub struct Arrange {
     /// The workspace whose removal is asked about, and whether that has just begun.
     pub removing: Option<(usize, bool)>,
     pub drag: Option<Drag>,
+    /// Whether another window is open to move tabs to, looked up as a menu opens.
+    pub other_window: bool,
     pub places: Places,
 }
 
@@ -203,6 +209,9 @@ impl Menu {
                             rows.push(row("Take Out of Group", Icon::ArrowLeft, Do::LeaveGroup(t)));
                         }
                         rows.push(row("Move to Workspace", Icon::Layers, Do::Part(Part::Workspaces)));
+                        if !shell.private && !pinned {
+                            rows.extend(window_rows(shell, Dragged::Tab(t)));
+                        }
                         rows.push(row(if pinned { "Unpin and Close Tab" } else { "Close Tab" }, Icon::X, Do::Close(t)));
                         if b.can_reopen() {
                             rows.push(row("Reopen Closed Tab", Icon::History, Do::Reopen));
@@ -234,12 +243,16 @@ impl Menu {
             Of::Group(g) => {
                 let Some(group) = ws.group(g) else { return Vec::new() };
                 let (label, icon) = if group.collapsed { ("Unfold", Icon::ChevronDown) } else { ("Fold", Icon::ChevronRight) };
-                vec![
+                let mut rows = vec![
                     row("Name and Colour…", Icon::Folder, Do::Name(self.of)),
                     row(label, icon, Do::Fold(g)),
                     row("Ungroup", Icon::ArrowLeft, Do::Ungroup(g)),
                     row("Close Group", Icon::X, Do::CloseGroup(g)),
-                ]
+                ];
+                if !shell.private {
+                    rows.extend(window_rows(shell, Dragged::Group(g)));
+                }
+                rows
             }
             Of::Workspace(i) => {
                 let n = b.workspaces.len();
@@ -713,10 +726,13 @@ fn dragging(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
     if !ui.input.down {
         shell.arrange.drag = None;
         ui.wants_redraw = true;
-        if ui.input.released
-            && let Some((to, _)) = there
-        {
-            actions.push(Action::Arrange(Do::Drop(drag.what, to)));
+        if ui.input.released {
+            let outside = m.is_some_and(|m| !Rect::new(0.0, 0.0, w, h).contains(m));
+            match there {
+                _ if outside && !shell.private => actions.push(Action::Arrange(Do::Tear(drag.what))),
+                Some((to, _)) => actions.push(Action::Arrange(Do::Drop(drag.what, to))),
+                None => {}
+            }
         }
         return;
     }
@@ -846,6 +862,8 @@ pub fn apply(shell: &mut Shell, what: Do) {
         Do::Drop(Dragged::Tab(t), Target::Spot(spot)) => b.move_tab(t, spot),
         Do::Drop(Dragged::Group(g), Target::Spot(Spot::List { before, group: None })) => b.move_group(g, before),
         Do::Drop(Dragged::Group(_), Target::Spot(_)) => {}
+        // (The application's, which has the profile.)
+        Do::ToWindow(..) | Do::Tear(_) => {}
         Do::Name(of) => name(shell, of),
         Do::Fold(g) => b.toggle_group(g),
         Do::Ungroup(g) => b.ungroup(g),
@@ -874,6 +892,15 @@ pub fn apply(shell: &mut Shell, what: Do) {
             shell.list_scroll = 0.0;
         }
     }
+}
+
+/// The menu's ways to another window.
+fn window_rows(shell: &Shell, what: Dragged) -> Vec<Row> {
+    let mut rows = vec![row("Move to New Window", Icon::ArrowRight, Do::ToWindow(what, false))];
+    if shell.arrange.other_window {
+        rows.push(row("Move to Other Window", Icon::ArrowRight, Do::ToWindow(what, true)));
+    }
+    rows
 }
 
 #[cfg(test)]

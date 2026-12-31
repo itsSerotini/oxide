@@ -44,7 +44,7 @@ pub mod windows;
 mod woff2;
 
 pub use arrange::{GroupColor, Spot};
-pub use session::{ProfileChange, Session, SessionGroup, SessionTab, SessionWorkspace};
+pub use session::{Moved, ProfileChange, Session, SessionGroup, SessionTab, SessionWorkspace};
 
 use std::collections::HashMap;
 use std::sync::Arc;

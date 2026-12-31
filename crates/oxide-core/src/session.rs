@@ -67,6 +67,22 @@ impl Session {
     }
 }
 
+/// A tab as a session has it, not yet loaded.
+fn restored(b: &mut Browser, s: &SessionTab, groups: &[GroupId]) -> Option<Tab> {
+    if s.history.is_empty() {
+        return None;
+    }
+    let mut t = b.make_tab(&s.history[0]);
+    t.history = s.history.clone();
+    t.cursor = s.cursor.min(t.history.len() - 1);
+    t.title = if s.title.is_empty() { title_for_url(t.url()) } else { s.title.clone() };
+    t.group = s.group.and_then(|g| groups.get(g).copied());
+    t.muted = s.muted;
+    t.load = LoadState::Unloaded;
+    t.last_active = Instant::now();
+    Some(t)
+}
+
 fn snapshot_tab(t: &Tab, groups: &[TabGroup]) -> SessionTab {
     // Steps of frames are the page's own address again.
     let own = |i: &usize| *i == 0 || t.places.get(*i).is_none_or(|p| p.step.is_none());
@@ -78,6 +94,13 @@ fn snapshot_tab(t: &Tab, groups: &[TabGroup]) -> SessionTab {
         group: t.group.and_then(|g| groups.iter().position(|x| x.id == g)),
         muted: t.muted,
     }
+}
+
+/// What the user moves to another window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moved {
+    Tab(TabId),
+    Group(GroupId),
 }
 
 impl Browser {
@@ -102,6 +125,58 @@ impl Browser {
                 })
                 .collect(),
             active_workspace: self.active_workspace,
+        }
+    }
+
+    /// What goes to another window when these tabs do, as a session of one workspace, and
+    /// which tabs they are. `None`: they are pinned, not of the workspace shown, or all there is.
+    pub fn parcel(&self, what: Moved) -> Option<(Session, Vec<TabId>)> {
+        let w = self.workspace();
+        let (tabs, group): (Vec<&Tab>, Option<&TabGroup>) = match what {
+            Moved::Tab(id) => (w.tabs.iter().filter(|t| t.id == id).collect(), None),
+            Moved::Group(id) => (w.tabs.iter().filter(|t| t.group == Some(id)).collect(), w.group(id)),
+        };
+        let all: usize = self.essentials.len() + self.workspaces.iter().map(|w| w.tabs.len()).sum::<usize>();
+        if tabs.is_empty() || tabs.len() >= all {
+            return None;
+        }
+        let groups: Vec<TabGroup> = group.into_iter().cloned().collect();
+        let session = Session {
+            workspaces: vec![SessionWorkspace {
+                name: w.name.clone(),
+                groups: groups.iter().map(|g| SessionGroup { name: g.name.clone(), color: g.color, collapsed: false }).collect(),
+                tabs: tabs.iter().map(|t| snapshot_tab(t, &groups)).collect(),
+                active: Some(0),
+                split: None,
+            }],
+            ..Session::default()
+        };
+        Some((session, tabs.iter().map(|t| t.id).collect()))
+    }
+
+    /// Adds the tabs another window sent after those of the workspace shown, the first in
+    /// front.
+    pub fn take_in(&mut self, session: Session) {
+        let Some(sent) = session.workspaces.into_iter().next() else { return };
+        let groups: Vec<TabGroup> = sent
+            .groups
+            .iter()
+            .map(|g| TabGroup { id: GroupId(self.bump()), name: g.name.clone(), color: g.color, collapsed: g.collapsed })
+            .collect();
+        let ids: Vec<GroupId> = groups.iter().map(|g| g.id).collect();
+        let tabs: Vec<Tab> = sent.tabs.iter().filter_map(|s| restored(self, s, &ids)).collect();
+        let Some(first) = tabs.first().map(|t| t.id) else { return };
+        let w = self.workspace_mut();
+        w.groups.extend(groups);
+        w.tabs.extend(tabs);
+        w.tidy();
+        self.activate(first);
+    }
+
+    /// Takes away tabs that went to another window: they are not closed, and don't come back.
+    pub fn moved_away(&mut self, tabs: &[TabId]) {
+        for &id in tabs {
+            self.close_tab_any(id);
         }
     }
 
@@ -149,22 +224,8 @@ impl Browser {
             closed: Vec::new(),
             unresponsive: Default::default(),
         };
-        let restore = |b: &mut Browser, s: &SessionTab, groups: &[GroupId]| -> Option<Tab> {
-            if s.history.is_empty() {
-                return None;
-            }
-            let mut t = b.make_tab(&s.history[0]);
-            t.history = s.history.clone();
-            t.cursor = s.cursor.min(t.history.len() - 1);
-            t.title = if s.title.is_empty() { title_for_url(t.url()) } else { s.title.clone() };
-            t.group = s.group.and_then(|g| groups.get(g).copied());
-            t.muted = s.muted;
-            t.load = LoadState::Unloaded;
-            t.last_active = Instant::now();
-            Some(t)
-        };
         for s in &session.essentials {
-            if let Some(t) = restore(&mut b, s, &[]) {
+            if let Some(t) = restored(&mut b, s, &[]) {
                 b.essentials.push(t);
             }
         }
@@ -175,7 +236,7 @@ impl Browser {
                 .map(|g| TabGroup { id: GroupId(b.bump()), name: g.name.clone(), color: g.color, collapsed: g.collapsed })
                 .collect();
             let ids: Vec<GroupId> = groups.iter().map(|g| g.id).collect();
-            let tabs: Vec<Tab> = w.tabs.iter().filter_map(|s| restore(&mut b, s, &ids)).collect();
+            let tabs: Vec<Tab> = w.tabs.iter().filter_map(|s| restored(&mut b, s, &ids)).collect();
             let pick = |i: Option<usize>| i.and_then(|i| tabs.iter().chain(&b.essentials).nth(i)).map(|t| t.id);
             let (active, split) = (pick(w.active).or(tabs.first().map(|t| t.id)), pick(w.split));
             let mut ws = Workspace { name: w.name.clone(), tabs, groups, active, split: split.filter(|s| Some(*s) != active) };
