@@ -1401,6 +1401,7 @@ impl NetClient {
             }
             let kept = keeps && self.inner.cache.lock().store_for(&key, parts.status.as_u16(), &parts.headers, &body, &outgoing);
             tracing::debug!(
+                url = %url,
                 status = %parts.status,
                 version = ?parts.version,
                 bytes = body.len(),
