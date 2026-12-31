@@ -24,6 +24,13 @@ pub enum Of {
     Workspace(usize),
 }
 
+/// What the user is dragging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dragged {
+    Tab(TabId),
+    Group(GroupId),
+}
+
 /// The part of a tab's menu that is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Part {
@@ -52,9 +59,9 @@ pub enum Do {
     ToWorkspace(TabId, usize),
     ToNewWorkspace(TabId),
     Nudge(TabId, bool),
-    /// The pointer went down on a tab: it may be dragged from here on.
-    Grab(TabId, Point),
-    Drop(TabId, Target),
+    /// The pointer went down on a tab or a group: it may be dragged from here on.
+    Grab(Dragged, Point),
+    Drop(Dragged, Target),
     /// Opens the panel that names it.
     Name(Of),
     Fold(GroupId),
@@ -127,7 +134,7 @@ pub struct Naming {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Drag {
-    pub tab: TabId,
+    pub what: Dragged,
     from: Point,
     pub moving: bool,
 }
@@ -551,14 +558,17 @@ enum Mark {
     Around(Rect),
 }
 
-/// Where a tab goes that is let go at `m`.
-fn aim(places: &Places, ws: &Workspace, shown: usize, m: Point) -> Option<(Target, Mark)> {
+/// Where a dragged tab or group goes if let go at `m`.
+fn aim(places: &Places, ws: &Workspace, shown: usize, what: Dragged, m: Point) -> Option<(Target, Mark)> {
     let dots = places.items.iter().filter_map(|(r, i)| if let Item::Dot(d) = i { Some((*r, *d)) } else { None });
     if let Some((r, d)) = dots.clone().find(|(r, d)| r.contains(m) && *d != shown) {
         return Some((Target::Workspace(d), Mark::Around(r)));
     }
     let to = |spot, mark| Some((Target::Spot(spot), mark));
     if places.pins.contains(m) {
+        if matches!(what, Dragged::Group(_)) {
+            return None;
+        }
         let pins: Vec<(Rect, TabId)> =
             places.items.iter().filter_map(|(r, i)| if let Item::Pin(t) = i { Some((*r, *t)) } else { None }).collect();
         let line = |x: f32, r: Rect| Mark::Line(Rect::new(x - 1.0, r.y, 2.0, r.h));
@@ -578,10 +588,47 @@ fn aim(places: &Places, ws: &Workspace, shown: usize, m: Point) -> Option<(Targe
     let at = if across { m.x } else { m.y };
     let span = |r: Rect| if across { (r.x, r.right()) } else { (r.y, r.bottom()) };
     let line = |r: Rect, at: f32| Mark::Line(if across { Rect::new(at - 1.0, r.y, 2.0, r.h) } else { Rect::new(r.x, at - 1.0, r.w, 2.0) });
+    let last_in = |g: GroupId| ws.tabs.iter().rposition(|t| t.group == Some(g));
+    if matches!(what, Dragged::Group(_)) {
+        // Only between top-level tabs and groups (never inside a group).
+        let mut end = None;
+        let mut i = 0;
+        while i < places.items.len() {
+            let (r, item) = places.items[i];
+            i += 1;
+            match item {
+                Item::Tab(t, None) => {
+                    let (start, stop) = span(r);
+                    if at < (start + stop) * 0.5 {
+                        return to(Spot::List { before: Some(t), group: None }, line(r, start - 1.0));
+                    }
+                    end = Some((r, stop, ws.tabs.iter().position(|o| o.id == t)));
+                }
+                Item::Group(g) | Item::Tab(_, Some(g)) => {
+                    let mut last_r = r;
+                    while let Some(&(nr, Item::Tab(_, Some(ng)))) = places.items.get(i)
+                        && ng == g
+                    {
+                        last_r = nr;
+                        i += 1;
+                    }
+                    let (start, stop) = (span(r).0, span(last_r).1);
+                    if at < (start + stop) * 0.5 {
+                        let first = ws.tabs.iter().find(|t| t.group == Some(g)).map(|t| t.id);
+                        return to(Spot::List { before: first, group: None }, line(r, start - 1.0));
+                    }
+                    end = Some((last_r, stop, last_in(g)));
+                }
+                Item::Pin(_) | Item::Dot(_) => {}
+            }
+        }
+        let Some((r, stop, idx)) = end else { return to(Spot::List { before: None, group: None }, Mark::Around(places.list)) };
+        let before = idx.and_then(|idx| ws.tabs.get(idx + 1)).map(|t| t.id);
+        return to(Spot::List { before, group: None }, line(r, stop + 1.0));
+    }
     let last_of = |g: GroupId| ws.tabs.iter().rev().find(|t| t.group == Some(g) && ws.is_shown(t)).map(|t| t.id);
     // The last one before the pointer: where it ends, and its last tab in the list.
     let mut end = None;
-    let last_in = |g: GroupId| ws.tabs.iter().rposition(|t| t.group == Some(g));
     for (r, item) in &places.items {
         let (start, stop) = span(*r);
         match *item {
@@ -622,8 +669,19 @@ fn aim(places: &Places, ws: &Workspace, shown: usize, m: Point) -> Option<(Targe
 }
 
 fn dragging(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Action>) {
+    enum Ghost {
+        Tab { url: String, title: String },
+        Group { name: String, color: GroupColor },
+    }
     let Some(mut drag) = shell.arrange.drag else { return };
-    let Some(tab) = shell.browser.tab(drag.tab) else { return shell.arrange.drag = None };
+    let exists = match drag.what {
+        Dragged::Tab(t) => shell.browser.tab(t).is_some(),
+        Dragged::Group(g) => shell.browser.workspace().group(g).is_some(),
+    };
+    if !exists {
+        shell.arrange.drag = None;
+        return;
+    }
     let m = ui.input.mouse;
     if let Some(m) = m
         && !drag.moving
@@ -639,8 +697,17 @@ fn dragging(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
         }
         return;
     }
-    let (url, title) = (tab.url().to_string(), tab.title.clone());
-    let there = m.and_then(|m| aim(&shell.arrange.places, shell.browser.workspace(), shell.browser.active_workspace, m));
+    let ghost = match drag.what {
+        Dragged::Tab(t) => {
+            let Some(tab) = shell.browser.tab(t) else { return shell.arrange.drag = None };
+            Ghost::Tab { url: tab.url().to_string(), title: tab.title.clone() }
+        }
+        Dragged::Group(g) => {
+            let Some(group) = shell.browser.workspace().group(g) else { return shell.arrange.drag = None };
+            Ghost::Group { name: group.name.clone(), color: group.color }
+        }
+    };
+    let there = m.and_then(|m| aim(&shell.arrange.places, shell.browser.workspace(), shell.browser.active_workspace, drag.what, m));
     // Nothing under it reacts, pages least of all.
     ui.block(id("drag.scrim"), Rect::new(0.0, 0.0, w, h));
     if !ui.input.down {
@@ -649,7 +716,7 @@ fn dragging(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
         if ui.input.released
             && let Some((to, _)) = there
         {
-            actions.push(Action::Arrange(Do::Drop(drag.tab, to)));
+            actions.push(Action::Arrange(Do::Drop(drag.what, to)));
         }
         return;
     }
@@ -680,17 +747,24 @@ fn dragging(ui: &mut Ui, shell: &mut Shell, w: f32, h: f32, actions: &mut Vec<Ac
             ui.wants_redraw = true;
         }
     }
-    // The tab, at the pointer.
+    // The tab or group, at the pointer.
     ui.set_layer(ui.layer() + 1);
     let style = tk.type_.title;
-    let tw = ui.measure(&style, &title).width.min(160.0).ceil();
+    let label = match &ghost {
+        Ghost::Tab { title, .. } => title.as_str(),
+        Ghost::Group { name, .. } => name.as_str(),
+    };
+    let tw = ui.measure(&style, label).width.min(160.0).ceil();
     let r = Rect::new((m.x + tk.space.s2).round(), (m.y + tk.space.s2).round(), tw + tk.icon.size + tk.space.s6, tk.size.tab);
     let bg = if there.is_some() { p.bg_elevated } else { p.bg_surface };
     ui.quad(Quad::shadow(r.translate(0.0, 4.0), tk.radius.md, 12.0, p.shadow));
     ui.panel(r, bg, tk.radius.md, p.border_strong);
-    let fav = Rect::new(r.x + tk.space.s2, r.y + (r.h - tk.icon.size) * 0.5, tk.icon.size, tk.icon.size);
-    crate::chrome::favicon(ui, &url, fav, bg, 1.0);
-    ui.label(&style, &title, Rect::new(fav.right() + tk.space.s2, r.y, tw, r.h), p.text_primary, Align::Start, Some(bg));
+    let icon_r = Rect::new(r.x + tk.space.s2, r.y + (r.h - tk.icon.size) * 0.5, tk.icon.size, tk.icon.size);
+    match &ghost {
+        Ghost::Tab { url, .. } => crate::chrome::favicon(ui, url, icon_r, bg, 1.0),
+        Ghost::Group { color: c, .. } => dot(ui, icon_r, color(&p, *c)),
+    }
+    ui.label(&style, label, Rect::new(icon_r.right() + tk.space.s2, r.y, tw, r.h), p.text_primary, Align::Start, Some(bg));
     ui.set_layer(ui.layer() - 1);
 }
 
@@ -759,7 +833,8 @@ pub fn apply(shell: &mut Shell, what: Do) {
         }
         Do::ToGroup(t, g) => b.move_tab(t, Spot::List { before: None, group: Some(g) }),
         Do::LeaveGroup(t) => b.leave_group(t),
-        Do::ToWorkspace(t, i) | Do::Drop(t, Target::Workspace(i)) => b.move_to_workspace(t, i),
+        Do::ToWorkspace(t, i) | Do::Drop(Dragged::Tab(t), Target::Workspace(i)) => b.move_to_workspace(t, i),
+        Do::Drop(Dragged::Group(g), Target::Workspace(i)) => b.move_group_to_workspace(g, i),
         Do::ToNewWorkspace(t) => {
             if let Some(i) = b.add_workspace() {
                 b.move_to_workspace(t, i);
@@ -767,8 +842,10 @@ pub fn apply(shell: &mut Shell, what: Do) {
             }
         }
         Do::Nudge(t, down) => b.nudge(t, down),
-        Do::Grab(tab, from) => shell.arrange.drag = Some(Drag { tab, from, moving: false }),
-        Do::Drop(t, Target::Spot(spot)) => b.move_tab(t, spot),
+        Do::Grab(what, from) => shell.arrange.drag = Some(Drag { what, from, moving: false }),
+        Do::Drop(Dragged::Tab(t), Target::Spot(spot)) => b.move_tab(t, spot),
+        Do::Drop(Dragged::Group(g), Target::Spot(Spot::List { before, group: None })) => b.move_group(g, before),
+        Do::Drop(Dragged::Group(_), Target::Spot(_)) => {}
         Do::Name(of) => name(shell, of),
         Do::Fold(g) => b.toggle_group(g),
         Do::Ungroup(g) => b.ungroup(g),
@@ -795,6 +872,166 @@ pub fn apply(shell: &mut Shell, what: Do) {
         Do::Remove(i, keep) => {
             b.remove_workspace(i, keep);
             shell.list_scroll = 0.0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use oxide_core::Browser;
+    use oxide_gfx::{Scene, TextSystem};
+
+    use super::*;
+    use crate::tokens::ThemeMode;
+    use crate::ui::{Input, UiState};
+
+    struct Harness {
+        shell: Shell,
+        scene: Scene,
+        text: TextSystem,
+        input: Input,
+        state: UiState,
+    }
+
+    impl Harness {
+        fn new(side: &str) -> Self {
+            let mut shell = Shell::with_browser(ThemeMode::Dark, Browser::with_demo_session());
+            shell.reduced_motion = true;
+            shell.settings.set("layout.tabs", side);
+            shell.settings.set("layout.side-open", "1");
+            let mut h =
+                Self { shell, scene: Scene::default(), text: TextSystem::new(), input: Input::default(), state: UiState::default() };
+            for _ in 0..3 {
+                h.act();
+            }
+            h
+        }
+
+        fn act(&mut self) {
+            let mut actions = Vec::new();
+            let mut ui = Ui::new(&mut self.scene, &mut self.text, self.shell.theme(), &self.input, &mut self.state, Instant::now());
+            crate::chrome::build(&mut ui, &mut self.shell, 1600.0, 800.0, &mut actions);
+            ui.finish();
+            self.input.end_frame();
+            for a in actions {
+                self.shell.apply(a, Instant::now());
+            }
+        }
+
+        fn hover(&mut self, at: Point) {
+            (self.input.mouse, self.input.mouse_moved) = (Some(at), true);
+            self.act();
+            self.act();
+        }
+
+        fn click(&mut self, at: Point) {
+            self.hover(at);
+            (self.input.down, self.input.pressed) = (true, true);
+            self.act();
+            (self.input.down, self.input.released) = (false, true);
+            self.act();
+            self.act();
+        }
+
+        fn drag(&mut self, from: Point, to: Point) {
+            self.hover(from);
+            (self.input.down, self.input.pressed) = (true, true);
+            self.act();
+            self.hover(Point::new((from.x + to.x) * 0.5, (from.y + to.y) * 0.5));
+            self.hover(to);
+            assert!(self.shell.arrange.drag.is_some_and(|d| d.moving));
+            (self.input.down, self.input.released) = (false, true);
+            self.act();
+            self.act();
+            assert!(self.shell.arrange.drag.is_none());
+        }
+
+        #[track_caller]
+        fn place(&self, what: impl Fn(Item) -> bool) -> Rect {
+            self.shell.arrange.places.items.iter().find(|(_, i)| what(*i)).expect("it is drawn").0
+        }
+
+        fn list(&self) -> Vec<(TabId, Option<GroupId>)> {
+            self.shell.browser.workspace().tabs.iter().map(|t| (t.id, t.group)).collect()
+        }
+    }
+
+    #[test]
+    fn groups_are_dragged() {
+        for side in ["left", "right", "top"] {
+            let mut h = Harness::new(side);
+            let across = side == "top";
+            let near = |r: Rect, by: f32| {
+                let (x, y) = if by > 0.0 { (r.x + by, r.y + by) } else { (r.right() + by, r.bottom() + by) };
+                if across { Point::new(x, r.center().y) } else { Point::new(r.center().x, y) }
+            };
+            let g = h.shell.browser.workspace().groups[0].id;
+            let t: Vec<TabId> = h.list().iter().map(|x| x.0).collect();
+            let members: Vec<TabId> = h.list().iter().filter(|x| x.1 == Some(g)).map(|x| x.0).collect();
+            assert_eq!(members.len(), 3);
+
+            // A click without moving folds and unfolds the group.
+            h.click(h.place(|i| i == Item::Group(g)).center());
+            assert!(h.shell.browser.workspace().group(g).unwrap().collapsed, "{side}");
+            h.click(h.place(|i| i == Item::Group(g)).center());
+            assert!(!h.shell.browser.workspace().group(g).unwrap().collapsed, "{side}");
+
+            // Dragging the group before the first tab moves it whole and keeps it unfolded.
+            h.drag(h.place(|i| i == Item::Group(g)).center(), near(h.place(|i| matches!(i, Item::Tab(id, _) if id == t[0])), 5.0));
+            assert_eq!(h.list()[..3], members.iter().map(|&id| (id, Some(g))).collect::<Vec<_>>(), "{side}");
+            assert!(!h.shell.browser.workspace().group(g).unwrap().collapsed, "{side}");
+
+            // Dragging onto pinned tabs offers no drop target and leaves the list unchanged.
+            let before = h.list();
+            let pin = h.place(|i| matches!(i, Item::Pin(_)));
+            assert!(
+                aim(
+                    &h.shell.arrange.places,
+                    h.shell.browser.workspace(),
+                    h.shell.browser.active_workspace,
+                    Dragged::Group(g),
+                    pin.center()
+                )
+                .is_none()
+            );
+            h.drag(h.place(|i| i == Item::Group(g)).center(), pin.center());
+            assert_eq!(h.list(), before, "{side}");
+
+            // Make a second group of the last two ungrouped tabs and drag g onto its middle tab:
+            // aim never puts g inside g2.
+            let g2 = h.shell.browser.new_group(t[1]).unwrap();
+            h.shell.browser.move_tab(t[2], Spot::List { before: None, group: Some(g2) });
+            h.act();
+            let g2_tab = h.place(|i| matches!(i, Item::Tab(id, Some(o)) if id == t[2] && o == g2));
+            let aimed = aim(
+                &h.shell.arrange.places,
+                h.shell.browser.workspace(),
+                h.shell.browser.active_workspace,
+                Dragged::Group(g),
+                g2_tab.center(),
+            );
+            assert!(matches!(aimed, Some((Target::Spot(Spot::List { group: None, .. }), _))), "{side}: {aimed:?}");
+            h.drag(h.place(|i| i == Item::Group(g)).center(), g2_tab.center());
+            // Both groups stay contiguous and separate.
+            let g2_pos: Vec<usize> = h.list().iter().enumerate().filter(|(_, x)| x.1 == Some(g2)).map(|(i, _)| i).collect();
+            let g_pos: Vec<usize> = h.list().iter().enumerate().filter(|(_, x)| x.1 == Some(g)).map(|(i, _)| i).collect();
+            assert_eq!(g2_pos.len(), 2, "{side}");
+            assert_eq!(g2_pos[1] - g2_pos[0], 1, "{side}");
+            assert_eq!(g_pos.len(), 3, "{side}");
+            assert_eq!(g_pos[2] - g_pos[0], 2, "{side}");
+
+            // Dragging onto another workspace dot moves the whole group there, keeping metadata.
+            let color = h.shell.browser.workspace().group(g).unwrap().color;
+            let name = h.shell.browser.workspace().group(g).unwrap().name.clone();
+            h.drag(h.place(|i| i == Item::Group(g)).center(), h.place(|i| i == Item::Dot(1)).center());
+            assert!(h.shell.browser.workspace().group(g).is_none(), "{side}");
+            let dst = &h.shell.browser.workspaces[1];
+            let moved = dst.group(g).expect("group moved to workspace 1");
+            assert_eq!((moved.name.as_str(), moved.color, moved.collapsed), (name.as_str(), color, false), "{side}");
+            let moved_tabs: Vec<TabId> = dst.tabs.iter().filter(|tab| tab.group == Some(g)).map(|tab| tab.id).collect();
+            assert_eq!(moved_tabs, members, "{side}");
         }
     }
 }

@@ -491,7 +491,7 @@ mod arranging {
     use oxide_core::{GroupColor, GroupId, Spot, Tab};
 
     use super::*;
-    use crate::arrange::{Do, Item, Of, Target};
+    use crate::arrange::{Do, Dragged, Item, Of, Target};
     use crate::ui::EditKey;
 
     impl Window {
@@ -912,7 +912,7 @@ mod arranging {
                 w.act();
                 assert!(w.shell.arrange.menu.is_some());
             }
-            w.shell.apply(Action::Arrange(Do::Drop(t, Target::Spot(Spot::Pinned { before: None }))), Instant::now());
+            w.shell.apply(Action::Arrange(Do::Drop(Dragged::Tab(t), Target::Spot(Spot::Pinned { before: None }))), Instant::now());
             w.act();
             assert_eq!(pins(&w).last(), Some(&t));
         }

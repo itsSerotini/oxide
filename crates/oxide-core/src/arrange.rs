@@ -296,6 +296,30 @@ impl Browser {
         self.settle(Some(near));
     }
 
+    /// Moves a group and its tabs before another tab, or to the end of the list.
+    pub fn move_group(&mut self, id: GroupId, before: Option<TabId>) {
+        let w = self.workspace_mut();
+        if w.group(id).is_none() || before.is_some_and(|b| w.tabs.iter().any(|t| t.id == b && t.group == Some(id))) {
+            return;
+        }
+        let (own, rest): (Vec<Tab>, Vec<Tab>) = std::mem::take(&mut w.tabs).into_iter().partition(|t| t.group == Some(id));
+        if own.is_empty() {
+            w.tabs = rest;
+            return;
+        }
+        w.tabs = rest;
+        let at = match before.and_then(|b| w.position(b)) {
+            Some(b) => {
+                // Not into the middle of another group.
+                let g = w.tabs[b].group;
+                if g.is_some() { w.tabs.iter().position(|t| t.group == g).unwrap_or(b) } else { b }
+            }
+            None => w.tabs.len(),
+        };
+        w.tabs.splice(at..at, own);
+        self.settle(None);
+    }
+
     // ---- workspaces ---------------------------------------------------------------------
 
     /// Adds a workspace after the others, which has no tabs yet. Returns which one it is.
@@ -370,6 +394,29 @@ impl Browser {
         let Some(mut tab) = self.take(id) else { return };
         tab.group = None;
         self.workspaces[to].tabs.push(tab);
+        self.settle(near);
+    }
+
+    /// Moves a group and its tabs to another workspace, after those it has. The user stays
+    /// where they are.
+    pub fn move_group_to_workspace(&mut self, id: GroupId, to: usize) {
+        let Some(from) = self.workspaces.iter().position(|w| w.group(id).is_some()) else { return };
+        if to >= self.workspaces.len() || from == to {
+            return;
+        }
+        let w = &mut self.workspaces[from];
+        let near = w.tabs.iter().position(|t| t.group == Some(id)).map(|at| (from, at));
+        let Some(gi) = w.groups.iter().position(|g| g.id == id) else { return };
+        let group = w.groups.remove(gi);
+        let (own, rest): (Vec<Tab>, Vec<Tab>) = std::mem::take(&mut w.tabs).into_iter().partition(|t| t.group == Some(id));
+        w.tabs = rest;
+        if own.is_empty() {
+            self.settle(near);
+            return;
+        }
+        let dst = &mut self.workspaces[to];
+        dst.groups.push(group);
+        dst.tabs.extend(own);
         self.settle(near);
     }
 }
@@ -586,5 +633,89 @@ mod tests {
         assert!(b.apply_load_event(to("https://b.test/2", false)));
         let asked: Vec<_> = b.take_load_requests().into_iter().map(|r| (r.tab, r.url.to_string())).collect();
         assert_eq!(asked, [(t[1], "https://b.test/2".to_string())]);
+    }
+
+    #[test]
+    fn groups_go_where_they_are_put() {
+        let (mut b, t, x) = window();
+        let y = b.new_group(t[4]).unwrap();
+        b.rename_group(y, "y");
+        b.move_tab(t[5], Spot::List { before: None, group: Some(y) });
+        b.group_mut(x).unwrap().color = GroupColor::Teal;
+        b.toggle_group(x);
+        b.workspace_mut().split = Some(t[2]);
+        assert_eq!(list(&b), "a b x:c x:d y:e y:f");
+
+        // Before the start, before another group's inner tab (lands before the group), to the end.
+        b.move_group(x, Some(t[0]));
+        assert_eq!(list(&b), "x:c x:d a b y:e y:f");
+        b.move_group(x, Some(t[5]));
+        assert_eq!(list(&b), "a b x:c x:d y:e y:f");
+        b.move_group(x, None);
+        assert_eq!(list(&b), "a b y:e y:f x:c x:d");
+        // Before one of its own tabs, or an unknown group, does nothing.
+        b.move_group(x, Some(t[2]));
+        b.move_group(x, Some(t[3]));
+        b.move_group(GroupId(9999), Some(t[0]));
+        assert_eq!(list(&b), "a b y:e y:f x:c x:d");
+        // Group metadata, active tab, and split stay intact.
+        let g = b.workspace().group(x).unwrap();
+        assert_eq!((g.name.as_str(), g.color, g.collapsed), ("x", GroupColor::Teal, true));
+        assert_eq!((b.workspace().active, b.workspace().split), (Some(t[1]), Some(t[2])));
+    }
+
+    #[test]
+    fn a_group_goes_to_another_workspace() {
+        let (mut b, t, x) = window();
+        let empty = b.add_workspace().unwrap();
+        b.group_mut(x).unwrap().color = GroupColor::Violet;
+        b.toggle_group(x);
+
+        // Moving to an invalid or same workspace, or moving an unknown group, does nothing.
+        b.move_group_to_workspace(x, 0);
+        b.move_group_to_workspace(x, 99);
+        b.move_group_to_workspace(GroupId(9999), empty);
+        assert_eq!(list(&b), "a b x:c x:d e f");
+
+        // Active tab is in the group and split is outside: split takes over as active.
+        b.activate(t[2]);
+        b.workspace_mut().split = Some(t[4]);
+        b.move_group_to_workspace(x, empty);
+        assert_eq!(b.active_workspace, 0, "the user stays where they are");
+        assert_eq!((list(&b).as_str(), b.workspace().active, b.workspace().split), ("a b e f", Some(t[4]), None));
+        assert!(b.workspace().groups.is_empty());
+
+        let dst = &b.workspaces[empty];
+        let dst_ids: Vec<TabId> = dst.tabs.iter().map(|tab| tab.id).collect();
+        assert_eq!(dst_ids, [t[2], t[3]]);
+        assert_eq!(dst.active, Some(t[2]), "an empty workspace activates the group's first tab");
+        let g = dst.group(x).unwrap();
+        assert_eq!((g.name.as_str(), g.color, g.collapsed), ("x", GroupColor::Violet, true));
+
+        // Active tab is in the group without split: neighbour comes to the front and loads.
+        let mut b = Browser::from_session(b.session(), Vec::new(), Default::default());
+        b.switch_workspace(empty);
+        let g2 = b.workspace().groups[0].id;
+        b.move_group_to_workspace(g2, 0);
+        assert_eq!(b.workspace().active, None);
+        assert_eq!(b.workspaces[0].groups.len(), 1);
+
+        // Active tab is outside the group, split is inside: split clears and active stays.
+        let (mut b, t, x) = window();
+        b.workspace_mut().split = Some(t[3]);
+        b.move_group_to_workspace(x, 1);
+        assert_eq!((list(&b).as_str(), b.workspace().active, b.workspace().split), ("a b e f", Some(t[1]), None));
+        assert_eq!(b.workspaces[1].groups.len(), 1);
+
+        // Active tab is inside the group with no split: neighbour comes to the front and loads.
+        let (mut b, t, _) = window();
+        b.activate(t[2]);
+        let mut b = Browser::from_session(b.session(), Vec::new(), Default::default());
+        let gx = b.workspace().groups[0].id;
+        let active_before = b.workspace().active.unwrap();
+        b.move_group_to_workspace(gx, 1);
+        let now = b.active_tab().unwrap();
+        assert_ne!(now.id, active_before);
+        assert!(matches!(now.load, LoadState::Loading { .. }));
     }
 }

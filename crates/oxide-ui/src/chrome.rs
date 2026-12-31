@@ -4,7 +4,7 @@
 use oxide_core::{GroupId, SecurityState, Tab, TabGroup, title_for_url};
 use oxide_gfx::{Color, Quad, Rect};
 
-use crate::arrange::{self, Do, Item, Of};
+use crate::arrange::{self, Do, Dragged, Item, Of};
 use crate::commands::Command;
 use crate::icons::Icon;
 use crate::pages;
@@ -486,7 +486,7 @@ fn chosen(ui: &Ui, resp: &crate::ui::Response, t: &Tab, r: Rect, actions: &mut V
         actions.push(Action::Activate(t.id));
     }
     if let Some(m) = ui.input.mouse.filter(|_| resp.press_started) {
-        actions.push(Action::Arrange(Do::Grab(t.id, m)));
+        actions.push(Action::Arrange(Do::Grab(Dragged::Tab(t.id), m)));
     }
     arrange::wants_menu(ui, resp, Of::Tab(t.id), r, actions);
 }
@@ -576,7 +576,7 @@ fn tab_strip(ui: &mut Ui, shell: &mut Shell, r: Rect, actions: &mut Vec<Action>)
         }
         let item = match part {
             Part::Group(g) => {
-                group_row(ui, g, None, tr, actions);
+                group_row(ui, shell, g, None, tr, actions);
                 Item::Group(g.id)
             }
             Part::Tab(t) => {
@@ -754,7 +754,7 @@ fn tab_list(ui: &mut Ui, shell: &Shell, list: Rect, items: &mut Vec<(Rect, Item)
             match *row {
                 Row::Group { group, count } => {
                     items.push((rr, Item::Group(group.id)));
-                    group_row(ui, group, Some(count), rr, actions);
+                    group_row(ui, shell, group, Some(count), rr, actions);
                 }
                 Row::Tab { tab, depth, last_in_group } => {
                     items.push((rr, Item::Tab(tab.id, tab.group)));
@@ -784,7 +784,7 @@ mod smallset {
     }
 }
 
-fn group_row(ui: &mut Ui, group: &TabGroup, count: Option<usize>, r: Rect, actions: &mut Vec<Action>) {
+fn group_row(ui: &mut Ui, shell: &Shell, group: &TabGroup, count: Option<usize>, r: Rect, actions: &mut Vec<Action>) {
     let tk = ui.theme.tokens;
     let p = *ui.theme.p();
     let (g, name, collapsed) = (group.id, group.name.as_str(), group.collapsed);
@@ -811,7 +811,10 @@ fn group_row(ui: &mut Ui, group: &TabGroup, count: Option<usize>, r: Rect, actio
     if resp.focused {
         ui.focus_ring(r, tk.radius.sm);
     }
-    if resp.clicked {
+    if let Some(m) = ui.input.mouse.filter(|_| resp.press_started) {
+        actions.push(Action::Arrange(Do::Grab(Dragged::Group(g), m)));
+    }
+    if resp.clicked && !shell.arrange.drag.is_some_and(|d| d.moving) {
         actions.push(Action::ToggleGroup(g));
     }
     arrange::wants_menu(ui, &resp, Of::Group(g), r, actions);
